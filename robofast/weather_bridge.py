@@ -56,6 +56,8 @@ from robofast.weather_eval import (
     Evaluation,
     Evaluator,
     FieldLimits,
+    RainFaultAlarm,
+    RainRateGate,
     RainRule,
     SourceSpec,
 )
@@ -86,6 +88,9 @@ _SOURCE_KEYS = {
     "rain_counters",
     "rain_rates",
     "enforce_rain",
+    "enforce_rain_values",
+    "rain_rate_gate",
+    "rain_fault_alarm",
     "dynamic_limits",
     "shadow",
 }
@@ -217,6 +222,15 @@ def parse_config(raw: dict[str, Any]) -> BridgeConfig:
         enforce_rain = known.get("enforce_rain", True)
         if not isinstance(enforce_rain, bool):
             raise ValueError(f"source {name}: enforce_rain must be true or false")
+        enforce_values = known.get("enforce_rain_values", True)
+        if not isinstance(enforce_values, bool):
+            raise ValueError(f"source {name}: enforce_rain_values must be true or false")
+        gate = known.get("rain_rate_gate")
+        if gate is not None:
+            gate = RainRateGate.parse(gate, f"{name}.rain_rate_gate")
+        fault = known.get("rain_fault_alarm")
+        if fault is not None:
+            fault = RainFaultAlarm.parse(fault, f"{name}.rain_fault_alarm")
         live = known["type"] == "sun"
         sources.append(
             (
@@ -231,6 +245,9 @@ def parse_config(raw: dict[str, Any]) -> BridgeConfig:
                     rain=rain,
                     rain_rates=rain_rates,
                     enforce_rain=enforce_rain,
+                    enforce_rain_values=enforce_values,
+                    rain_rate_gate=gate,
+                    rain_fault_alarm=fault,
                     dynamic_limits={f: d for f, d in dynamic.items() if d is not None},
                     shadow=shadow,
                 ),
@@ -301,6 +318,8 @@ class WeatherBridge:
         self.clock = clock
         self.readings: dict[str, Reading | str | None] = dict.fromkeys(self.sources)
         self.last: Evaluation | None = None
+        #: Alarms already logged (each is logged once, when it first appears).
+        self._alarmed: set[str] = set()
 
     async def _fetch(self, src: WeatherSource) -> Reading | str:
         bound = src.config.timeout + 1.0
@@ -336,6 +355,10 @@ class WeatherBridge:
             log.exception("evaluation failed")
             self.evaluator.was_safe = False
             ev = Evaluation(now, UNKNOWN, "open", [f"bridge error: {exc!r}"], {})
+        for alarm in ev.alarms:
+            if alarm not in self._alarmed:
+                log.warning("ALARM: %s", alarm)
+        self._alarmed = set(ev.alarms)
         self.last = ev
         return ev
 

@@ -74,6 +74,7 @@ WEATHER = {
     "reasons": ["would close: rain (shadow)"],
     "rain_until": None,
     "would_close": ["rain (shadow)"],
+    "alarms": ["rain sensor fault? rain held since T while redis.humidity < 40%"],
     "sources": {
         "ridge": {
             "state": "safe",
@@ -361,6 +362,10 @@ async def test_aggregation_from_fake_services(make_console):
     stopped = texts["automatic fault clearing stopped: an operator must clear faults"]
     assert stopped["level"] == "critical"  # the supervisor's `critical` list
     assert "would close: rain (shadow)" in texts
+    # The bridge's own alarms (a likely rain sensor fault) are warnings here.
+    fault = "rain sensor fault? rain held since T while redis.humidity < 40%"
+    assert texts[fault]["level"] == "warning"
+    assert s["weather"]["bridge"]["alarms"] == [fault]
     assert (
         "t2 gave up for the night" in texts
         and texts["t2 gave up for the night"]["level"] == "critical"

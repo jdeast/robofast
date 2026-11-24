@@ -504,6 +504,10 @@ class Aggregator:
         would = wx.get("would_close") or []
         for w in would:
             alarm("weather", f"would close: {w}", "warning")
+        # The bridge's own alarms (e.g. a likely rain sensor fault).
+        alarms = wx.get("alarms") or []
+        for a in alarms:
+            alarm("weather", a, "warning")
         out["bridge"] = {
             "reachable": True,
             "safe": wx.get("safe"),
@@ -512,6 +516,7 @@ class Aggregator:
             "reasons": wx.get("reasons") or [],
             "rain_until": wx.get("rain_until"),
             "would_close": would,
+            "alarms": alarms,
             "time": wx.get("time"),
             "sources": sources,
         }

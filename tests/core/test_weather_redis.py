@@ -27,7 +27,14 @@ from robofast.testing.redis_feed import (
     RedisFeedState,
 )
 from robofast.weather_bridge import WeatherBridge, build_sources, load_config, parse_config
-from robofast.weather_eval import SAFE, UNKNOWN, UNSAFE
+from robofast.weather_eval import (
+    SAFE,
+    UNKNOWN,
+    UNSAFE,
+    RainFaultAlarm,
+    RainRateGate,
+    RainRule,
+)
 from robofast.weather_sources import RedisSource, SourceConfig, SourceError, convert
 from tests.core.test_weather_bridge import CLOUD_URL, NIGHT, RIDGE_URL, Clock, Pages
 
@@ -273,7 +280,7 @@ def test_shipped_config_uses_db7_and_only_reads(raw):
     (src,) = [s for s in build_sources(cfg) if s.name == "redis"]
     assert isinstance(src, RedisSource) and src.db == 7
     spec = next(sp for s, sp in cfg.sources if s.name == "redis")
-    assert spec.required and not spec.enforce_rain
+    assert spec.required and spec.enforce_rain  # JDE 2026-11-23
     # The observers' sky limit on MEarth only (JDE 2026-11-21).
     assert set(spec.dynamic_limits) == {"mearth"}
     assert spec.dynamic_limits["mearth"].field == "sky_limit"
@@ -380,6 +387,7 @@ async def test_field_goes_stale_between_polls(site):
 @pytest.mark.parametrize("fault", ["down", "drop", "hang", "error"])
 async def test_redis_failure_closes_even_with_good_pages(site, fault):
     site.raw["sources"]["redis"]["timeout"] = 0.3
+    site.raw["sources"]["redis"]["enforce_rain"] = False
     bridge = site.bridge()
     assert (await site.poll(bridge)).safe
     if fault == "down":
@@ -453,11 +461,87 @@ async def test_pages_can_be_made_required(site):
     assert ev.reasons[0].startswith("ridge: fetch failed: SourceError: GET")
 
 
-# -- rain: shadow by default ----------------------------------------------------------
+# -- rain: enforced from Redis, shadow elsewhere --------------------------------------
 
 
-async def test_rain_is_shadow_only_by_default(site):
+def shadow_redis_rain(raw: dict) -> dict:
+    """Redis rain as before 2026-11-23: shadow-only and ungated (the
+    shadow mechanism is tested on it)."""
+    raw["sources"]["redis"]["enforce_rain"] = False
+    raw["sources"]["redis"].pop("rain_rate_gate")
+    return raw
+
+
+def test_shipped_rain_settings(raw):
+    """JDE 2026-11-23, "All 3 and enforce rain": Redis enforces counter and
+    gated intensity rain, with the glitch guard and the fault alarm; the
+    ridge page and every MEarth 998 sentinel stay shadow-only; 1 h hold."""
+    cfg = parse_config(raw)
+    specs = {sp.name: sp for _, sp in cfg.sources}
+    redis = specs["redis"]
+    assert redis.enforce_rain is True and redis.enforce_rain_values is False
+    assert redis.rain_rate_gate == RainRateGate("humidity", 75.0, 3)
+    assert redis.rain_fault_alarm == RainFaultAlarm("humidity", 7200.0, 40.0)
+    assert set(redis.rain_rates) == {"rain_intensity", "hail_intensity"}
+    for name in ("rain_wxt", "rain_total"):
+        assert redis.rain[name] == RainRule(600.0, 0.1, 5.0)
+    assert specs["ridge"].enforce_rain is False
+    assert specs["cloud"].enforce_rain is False
+    assert cfg.rain_hold == 3600
+
+
+async def test_enforced_redis_counter_rain_moves_is_safe(site):
     bridge = site.bridge()
+    assert (await site.poll(bridge)).safe
+    site.db["rain_current"] = "138.03"  # +0.12 mm, at 30 % humidity
+    ev = await site.poll(bridge, 60)
+    assert ev.state == UNSAFE and not ev.safe and ev.would_close == []
+    assert any(r.startswith("rain: redis.rain_wxt +0.12 in 600 s") for r in ev.reasons)
+
+
+async def test_enforced_redis_intensity_is_gated(site):
+    """A lone dry tick is not rain (11-12 16:51 in the shadow run: one tick at
+    58 %); three polls in a row are, and so is one at high humidity."""
+    bridge = site.bridge()
+    assert (await site.poll(bridge)).safe
+    site.db["rain_intensity"] = "0.6"
+    assert (await site.poll(bridge, 60)).safe
+    assert (await site.poll(bridge, 60)).safe
+    ev = await site.poll(bridge, 60)
+    assert ev.state == UNSAFE
+    assert any("redis.rain_intensity=0.6 > 0 (3 polls in a row)" in r for r in ev.reasons)
+    # Humid air (above the open limit too, but the reasons say rain).
+    site.db["rain_intensity"] = "0.0"
+    fresh = site.bridge()
+    await site.poll(fresh, 3700)
+    site.db["humidity"] = "78.0"
+    site.db["rain_intensity"] = "0.2"
+    ev = await site.poll(fresh, 60)
+    assert any("redis.rain_intensity=0.2 > 0 (humidity 78 >= 75)" in r for r in ev.reasons)
+
+
+async def test_redis_counter_glitch_is_not_rain(site):
+    """2024-07-18: rain_current 1865.77 -> 1683.57 -> back, through the bridge."""
+    site.db["rain_current"] = site.db["rain"] = "1865.77"
+    bridge = site.bridge()
+    assert (await site.poll(bridge)).safe
+    site.db["rain_current"] = site.db["rain"] = "1683.57"
+    assert (await site.poll(bridge, 60)).safe
+    site.db["rain_current"] = site.db["rain"] = "1865.77"
+    ev = await site.poll(bridge, 60)
+    assert ev.safe, ev.reasons
+    assert any("counter jump" in n for n in ev.sources["redis"].notes)
+
+
+async def test_redis_mearth_998_stays_shadow_while_rain_is_enforced(site):
+    bridge = site.bridge()
+    site.db["m_bolt"] = "998.0"
+    ev = await site.poll(bridge)
+    assert ev.safe and any("redis reports rain" in w for w in ev.would_close)
+
+
+async def test_shadow_rain_is_reported_not_enforced(site):
+    bridge = site.bridge(shadow_redis_rain(site.raw))
     assert (await site.poll(bridge)).safe
     site.db["rain_intensity"] = "0.6"
     ev = await site.poll(bridge, 60)
@@ -477,7 +561,8 @@ async def test_rain_is_shadow_only_by_default(site):
     assert ev.safe and ev.would_close == [] and ev.reasons == []
 
 
-async def test_counter_rain_and_hail_are_shadow_too(site):
+async def test_shadow_counter_rain_and_hail(site):
+    shadow_redis_rain(site.raw)
     bridge = site.bridge()
     await site.poll(bridge)
     site.db["rain_current"] = "138.10"  # +0.19 mm
@@ -503,13 +588,17 @@ async def test_ridge_rain_is_shadow_too(site):
 
 
 async def test_enforced_rain_closes_for_an_hour(site):
-    site.raw["sources"]["redis"]["enforce_rain"] = True
-    bridge = site.bridge()
+    bridge = site.bridge()  # the shipped config: enforced, gated
     assert (await site.poll(bridge)).safe
     site.db["rain_intensity"] = "0.6"
+    await site.poll(bridge, 60)
+    await site.poll(bridge, 60)
     ev = await site.poll(bridge, 60)
     assert ev.state == UNSAFE and ev.would_close == []
-    assert any(r.startswith("rain: redis.rain_intensity=0.6 > 0 at ") for r in ev.reasons)
+    assert any(
+        r.startswith("rain: redis.rain_intensity=0.6 > 0 (3 polls in a row) at ")
+        for r in ev.reasons
+    )
     site.db["rain_intensity"] = "0.0"
     assert (await site.poll(bridge, 3500)).state == UNSAFE
     assert (await site.poll(bridge, 200)).state == SAFE
@@ -538,10 +627,11 @@ async def test_cloud_page_rain_sentinel_is_shadow_only(site):
 
 async def test_missing_rain_data_only_matters_when_enforced(site):
     del site.db["rain_intensity"]
+    site.raw["sources"]["redis"]["enforce_rain"] = False
     ev = await site.poll(site.bridge())
     assert ev.state == SAFE
     assert "rain rate rain_intensity missing" in ev.sources["redis"].notes
-    site.raw["sources"]["redis"]["enforce_rain"] = True
+    site.raw["sources"]["redis"]["enforce_rain"] = True  # as shipped
     ev = await site.poll(site.bridge())
     assert ev.state == UNKNOWN
     assert ev.reasons == ["redis: rain rate rain_intensity missing"]
@@ -693,6 +783,7 @@ def test_shadow_once_json_reports_would_close(raw, tmp_path, capsys):
     redis = RedisFeed(RedisFeedState(clock=now_utc)).start()
     try:
         raw["sources"]["redis"]["url"] = redis.url + "/7"
+        shadow_redis_rain(raw)
         raw["sources"]["ridge"]["url"] = feed.base_url + "/weather/weather.cur_cond"
         raw["sources"]["cloud"]["url"] = feed.base_url + "/temps/sky_temps_now"
         raw["sources"]["sun"]["limits"]["altitude"] = {"open": [-90, 90]}
@@ -718,6 +809,7 @@ async def test_a_failed_read_keeps_the_hysteresis_and_the_rain_hold(site):
     reading: the close limits still apply while safe, and rain seen in that
     reading is held, not repeated or dropped."""
     site.raw["sources"]["redis"]["timeout"] = 0.3
+    site.raw["sources"]["redis"]["enforce_rain"] = False
     bridge = site.bridge()
     assert (await site.poll(bridge)).safe
     site.db["humidity"] = "77.0"  # above the open limit 75, below the close limit 80
@@ -738,3 +830,24 @@ async def test_a_failed_read_keeps_the_hysteresis_and_the_rain_hold(site):
     ev = await site.poll(bridge, 10)
     # Unknown since the last verdict: the open limits apply again (77 > 75).
     assert "redis: humidity=77 > 75 (open limit)" in ev.reasons
+
+
+async def test_the_bridge_logs_each_alarm_once(site, caplog, monkeypatch):
+    """The sensor-fault alarm: a WARNING when it first appears, not every 5 s."""
+    bridge = site.bridge()
+    ev = await site.poll(bridge)
+    real = bridge.evaluator.evaluate
+
+    def with_alarm(now, readings):
+        out = real(now, readings)
+        out.alarms = ["rain sensor fault? test"]
+        return out
+
+    monkeypatch.setattr(bridge.evaluator, "evaluate", with_alarm)
+    with caplog.at_level("WARNING", logger="robofast.weather_bridge"):
+        for _ in range(3):
+            ev = bridge.evaluate()
+    assert ev.alarms == ["rain sensor fault? test"]
+    mine = [r.getMessage() for r in caplog.records if r.getMessage().startswith("ALARM")]
+    assert mine == ["ALARM: rain sensor fault? test"]
+    assert bridge.evaluate().as_dict()["alarms"] == ["rain sensor fault? test"]

@@ -12,13 +12,10 @@ site pages --HTTP--> (fetch,     (staleness,    (weather_server.py)
                                   rain)
 ```
 
-> **ACTION: validate rain false-positive rate in shadow mode before enforcing.**
-> MINERVA's WXT510 rain sensor was disabled in legacy for false positives
-> ("can be triggered by wind"). Rain from every MINERVA source (Redis, the
-> ridge page, and the cloud page's MEarth 998 sentinel) is evaluated and
-> logged as `would close: rain ...` but does not make `IsSafe` false until
-> `enforce_rain: true` is set for that source in
-> `sites/minerva/weather.yaml` (see [Rain](#rain)).
+> **Rain is enforced at MINERVA from the site Redis WXT510** (JDE
+> 2026-11-23), with the intensity gate, the counter glitch guard and the
+> sensor-fault alarm described under [Rain](#rain). The ridge page's WXT rain
+> and the MEarth 998 sentinel stay shadow-only (`would close: rain ...`).
 
 | Module | Role |
 |---|---|
@@ -174,23 +171,88 @@ systemd user unit; it never writes to Redis or anything at the site.
 
 Rain is detected three ways: the *increase* of a cumulative counter within
 `window` seconds of data time (`rain_counters: {field: {window,
-threshold}}`; a decrease is a counter reset and history restarts there,
-and each counter yields `<field>_rate` in units per hour); a rate field
+threshold, max_step}}`; a decrease is a counter reset and history restarts
+there, and each counter yields `<field>_rate` in units per hour); a rate field
 above a threshold (`rain_rates: {field: threshold}`, e.g. the WXT's
 `rain_intensity` in mm/h); or a source flagging rain itself (the cloud
 page's `rain_values` sentinel). Rain holds for `rain_hold` seconds (MINERVA:
 3600, "any rain in the last hour means closed") after the last detection.
+
+- **Counter glitch guard** (`max_step`, per counter, default 5 counter units
+  (mm); `null` turns it off). A rise above `max_step` between two samples is
+  not rain: the counter's history restarts there (a new baseline), as for a
+  reset, and the bridge logs a warning (`counter jump (+... in one sample
+  ...): new baseline, not rain`, also a note on that evaluation). Daily and
+  yearly resets (decreases) work as before. A real rise that large between
+  two samples (> 30 mm/h for 10 minutes at 60 s polls) is still caught by
+  the rate rule.
+- **Intensity gate** (`rain_rate_gate`, per source, off unless set). A
+  `rain_rates` trigger counts only if the source's humidity
+  (`humidity_field`, default `humidity`) is at least `humidity` (default
+  75 %; `null`: no humidity path) **or** the rate has been above its
+  threshold in `consecutive` polls in a row (default 3). Polls are distinct
+  readings (a repeated reading counts once); a missing value or a gap
+  longer than the source's `stale_after` restarts the count. With humidity
+  missing or stale, only the consecutive path applies. A gated trigger is a
+  note: `... not counted yet: poll 1 of 3 in a row, humidity 50 < 75`. It
+  applies to every `rain_rates` field of the source (MINERVA: rain and hail
+  intensity); the counter rule is not gated.
+- **Sensor-fault alarm** (`rain_fault_alarm`, per source, off unless set;
+  `humidity_field`, `after` default 7200 s, `humidity_below` default 40 %).
+  When *enforced* rain has been held for more than `after` seconds while
+  this source's humidity has stayed below `humidity_below` for that whole
+  time, the evaluation carries an alarm in `alarms` (status JSON, the
+  shadow-mode line, a `WARNING ALARM: ...` log line when it first appears,
+  and a warning on the console's alarm list): `rain sensor fault? rain held
+  since ... while redis.humidity < 40% since ...: check the rain and
+  humidity sensors; the rain hold stays`. **The hold is never lifted
+  automatically**: a human decides.
 
 Each source has `enforce_rain` (default true). With `enforce_rain: false`
 its rain is evaluated and held exactly the same way, but only *reported*:
 the reason reads `would close: rain: <why> at <time>; holding until <time>
 (rain not enforced)`, it is listed in the status JSON's `would_close`, and
 `IsSafe` is unaffected; missing rain data from such a source is a note, not
-"unknown". MINERVA: every source has `enforce_rain: false`. Redis and the ridge page
-are both the WXT510. The cloud page's MEarth 998.0 sentinel, which legacy
-enforced as "much more reliable than wxt510Rain", is shadow only too (JDE,
-2026-10-31): it is reported as `would close`, and the roof is not closed on
-it.
+"unknown". `enforce_rain_values: false` keeps a source's own rain flags
+(`rain_values` sentinels) shadow-only while its counters and rates are
+enforced.
+
+**MINERVA** (`sites/minerva/weather.yaml`): the Redis source enforces rain
+(`enforce_rain: true`; counters `rain_wxt`/`rain_total` >= 0.1 mm in 600 s,
+`max_step: 5`; `rain_intensity`/`hail_intensity` > 0 gated at humidity 75 %
+or 3 polls; fault alarm after 7200 s below 40 %), with
+`enforce_rain_values: false` so its MEarth 998 sentinel (`m_bolt`) stays
+shadow-only. The ridge page (the same WXT510) and the cloud page's MEarth
+998 sentinel, which legacy enforced as "much more reliable than wxt510Rain",
+are shadow-only (JDE, 2026-10-31): reported as `would close`, never closing
+the roof. Missing Redis rain data now makes that required source unknown
+(unsafe), like any missing limited field.
+
+The evidence (JDE 2026-11-23: enforce, with the gate, guard and alarm): a
+replay of 11 years of the legacy weather log (2015-06 .. 2026-11, about 8.4
+years of minute data, 1,054 rain episodes) and the 2-week shadow run
+(2026-10-31 .. 11-14).
+
+- Rain onset is often dry. In 156 night episodes (about 18 a year) the WXT
+  caught rain while the humidity limit still allowed the roof open; in 98
+  of them humidity never reached its close limit during the rain at all.
+- Ungated intensity gave 152 dry night false triggers over the record and
+  53 wind-driven ones; with the gate (75 %, 3 polls) 1 and 10. The cost: 33
+  of the 1,054 episodes missed, all drizzle of 0.56 mm or less. The
+  humidity level hardly matters between 70 and 85 %; the number of polls
+  does. Wind does make dry ticks (about 12 times the calm rate above
+  35 mph), but there is no gust gate: real monsoon cells arrive with gust
+  fronts.
+- The station sometimes restores an old counter value and then jumps back
+  (+131 to +1547 mm in one poll; e.g. 2024-07-18 1865.77 -> 1683.57 ->
+  back). That made 15 false 70-minute holds; `max_step: 5` removes all 15
+  and loses no real detection. No sentinel values ever appeared in the
+  counters; ordinary daily and yearly resets never faked rain.
+- 2021-02-25 .. 03-01 the WXT counted about 170 mm over 2 days at 9-34 %
+  humidity (a rain or humidity sensor fault); any counter rule holds the
+  roof closed through that, hence the alarm.
+- Night hours held by rain alone (humidity and wind would allow open):
+  about 50-60 per year, almost all the intended hour after real rain.
 
 ### Redis sources
 
@@ -276,8 +338,8 @@ ridge page at the same moment, so it is the same WXT510 station):
 | wind_direction | `wind_direction` | deg | |
 | rain_wxt | `rain_current` | mm, cumulative | = ridge `wxt510Rain` |
 | rain_total | `rain` | cumulative | = ridge `totalRain` |
-| rain_intensity | `rain_intensity` | mm/h | rain rate; served as RainRate |
-| hail_intensity | `hail_intensity` | | rain rate (shadow) |
+| rain_intensity | `rain_intensity` | mm/h | rain rate (enforced, gated); served as RainRate |
+| hail_intensity | `hail_intensity` | | rain rate (enforced, gated) |
 | rain_duration, hail, hail_duration | same | cumulative | logged only |
 | mearth | `m_bolt` (time `mbolt_time`) | degC | the MEarth cloud sensor (confirmed, JDE 2026-10-31); limit from `sky_limit`; -999.9 down, 998 rain |
 | aurora | `aurora` | degC | the Aurora sensor (confirmed, JDE 2026-10-31); limits as the Aurora cloud column; -999.9 down; `a_sky` equalled it |
@@ -292,7 +354,7 @@ of the 2026-10-31..11-14 shadow run).
 for MEarth and Aurora (MEarth read it from 2026-11-03 ~22 UTC; before this
 it failed the sky limit instead of falling back to Aurora), and MEarth's
 998 is its rain flag: a `rain_values` sentinel, shadow-only with the
-source's `enforce_rain: false` (JDE 2026-10-31), never a sky value.
+source's `enforce_rain_values: false` (JDE 2026-10-31), never a sky value.
 
 **The static cloud limits are uncalibrated on the Redis scale.** In the
 shadow run the best nights read about -24 (MEarth) and -19 (Aurora), so the

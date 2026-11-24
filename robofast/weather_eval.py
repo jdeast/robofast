@@ -23,12 +23,21 @@ time frozen at startup):
   offsets for the open and close limits and a sanity range; outside the
   range, or missing, the static limits apply.
 * **Rain** is detected from the *increase* of a cumulative counter within a
-  window (a decrease is a counter reset: history restarts there), from a
-  rate field above a threshold (``rain_rates``), or from a source that
-  flags rain itself. Rain holds the verdict unsafe for ``rain_hold`` seconds
-  after the last detection -- if the source *enforces* rain. A source with
+  window (a decrease is a counter reset: history restarts there; a rise
+  above ``max_step`` in one sample is a counter glitch: history restarts
+  there too, with a warning), from a rate field above a threshold
+  (``rain_rates``; optionally gated by humidity or consecutive polls,
+  :class:`RainRateGate`), or from a source that flags rain itself. Rain
+  holds the verdict unsafe for ``rain_hold`` seconds after the last
+  detection -- if the source *enforces* rain. A source with
   ``enforce_rain`` false (shadow) is evaluated and held the same way, but
   only reported: "would close: rain ..." in the reasons and ``would_close``.
+  ``enforce_rain_values`` false keeps a source's own rain flags (sentinels)
+  shadow-only while its counters and rates are enforced.
+* A **rain fault alarm** (:class:`RainFaultAlarm`) is raised in
+  ``Evaluation.alarms`` when enforced rain has been held for a long time
+  while the source's humidity stays low: a likely rain (or humidity) sensor
+  fault for a human to check. It never lifts the hold.
 
 The combiner: unsafe if any source is unsafe (advisory ones included) or rain
 is being held; unknown -- which is unsafe -- if a required source is unknown
@@ -42,6 +51,7 @@ not its state, not its reasons, not its rain.
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -49,6 +59,8 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from robofast.weather_sources import Reading
+
+log = logging.getLogger(__name__)
 
 SAFE, UNSAFE, UNKNOWN = "safe", "unsafe", "unknown"
 
@@ -98,33 +110,50 @@ class FieldLimits:
         return None
 
 
+#: Default bound on a counter's rise between two samples (counter units, mm).
+DEFAULT_MAX_STEP = 5.0
+
+
 @dataclass(frozen=True)
 class RainRule:
     #: Seconds of counter history to look back over.
     window: float
     #: Counter increase within the window that means "raining" (counter units).
     threshold: float
+    #: A rise above this between two samples is a counter glitch, not rain:
+    #: the history restarts there (a new baseline) with a warning. None: off.
+    #: MINERVA's WXT510 sometimes falls back to an old value and jumps back
+    #: (+131..+1547 mm in one poll), which the reset rule alone counted as rain.
+    max_step: float | None = DEFAULT_MAX_STEP
 
     @classmethod
     def parse(cls, spec: Mapping[str, Any], what: str) -> RainRule:
-        extra = set(spec) - {"window", "threshold"}
+        extra = set(spec) - {"window", "threshold", "max_step"}
         if extra:
             raise ValueError(f"{what}: unknown keys {sorted(extra)}")
-        rule = cls(float(spec["window"]), float(spec["threshold"]))
+        step = spec.get("max_step", DEFAULT_MAX_STEP)
+        rule = cls(
+            float(spec["window"]),
+            float(spec["threshold"]),
+            None if step is None else float(step),
+        )
         if rule.window <= 0 or rule.threshold <= 0:
             raise ValueError(f"{what}: window and threshold must be > 0")
+        if rule.max_step is not None and rule.max_step <= rule.threshold:
+            raise ValueError(f"{what}: max_step must exceed threshold (or be null)")
         return rule
 
 
 class RainCounter:
     """Rain from the increase of a cumulative counter over a window of data time."""
 
-    def __init__(self, rule: RainRule) -> None:
+    def __init__(self, rule: RainRule, name: str = "counter") -> None:
         self.rule = rule
+        self.name = name
         self.history: deque[tuple[float, float]] = deque()
 
     def add(self, when: datetime, value: float) -> str | None:
-        """Record a sample; return a note if the counter was reset."""
+        """Record a sample; return a note if the counter was reset or jumped."""
         t = when.timestamp()
         note = None
         if self.history:
@@ -133,6 +162,13 @@ class RainCounter:
                 return None  # the same reading again (or older): nothing new
             if value < last_v:
                 note = f"counter reset ({last_v:g} -> {value:g})"
+                self.history.clear()
+            elif self.rule.max_step is not None and value - last_v > self.rule.max_step:
+                note = (
+                    f"counter jump (+{value - last_v:g} in one sample, {last_v:g} -> {value:g},"
+                    f" above max_step {self.rule.max_step:g}): new baseline, not rain"
+                )
+                log.warning("%s: %s", self.name, note)
                 self.history.clear()
         self.history.append((t, value))
         while self.history and self.history[0][0] < t - self.rule.window:
@@ -153,6 +189,71 @@ class RainCounter:
 
     def raining(self) -> bool:
         return self.increase() >= self.rule.threshold
+
+
+def _keys(spec: Mapping[str, Any], allowed: set[str], what: str) -> None:
+    if not isinstance(spec, Mapping):
+        raise ValueError(f"{what}: must be a mapping")
+    extra = set(spec) - allowed
+    if extra:
+        raise ValueError(f"{what}: unknown keys {sorted(extra)}")
+
+
+@dataclass(frozen=True)
+class RainRateGate:
+    """When a ``rain_rates`` trigger (e.g. the WXT's rain_intensity > 0) counts.
+
+    It counts if the source's humidity is at least ``humidity`` **or** the
+    rate has been above its threshold in ``consecutive`` polls in a row
+    (distinct readings; a gap longer than the source's ``stale_after``, or a
+    missing value, restarts the count). Missing humidity: the consecutive
+    path only. A lone dry impact (wind, insects) is not rain.
+    """
+
+    humidity_field: str = "humidity"
+    #: Percent; None: no humidity path (consecutive polls only).
+    humidity: float | None = 75.0
+    consecutive: int = 3
+
+    @classmethod
+    def parse(cls, spec: Mapping[str, Any], what: str) -> RainRateGate:
+        _keys(spec, {"humidity_field", "humidity", "consecutive"}, what)
+        hum = spec.get("humidity", 75.0)
+        gate = cls(
+            humidity_field=str(spec.get("humidity_field", "humidity")),
+            humidity=None if hum is None else float(hum),
+            consecutive=int(spec.get("consecutive", 3)),
+        )
+        if gate.consecutive < 1:
+            raise ValueError(f"{what}: consecutive must be >= 1")
+        if gate.humidity is not None and not 0.0 <= gate.humidity <= 100.0:
+            raise ValueError(f"{what}: humidity must be 0..100 (or null)")
+        return gate
+
+
+@dataclass(frozen=True)
+class RainFaultAlarm:
+    """Alarm (never a verdict change) when enforced rain has been held for
+    more than ``after`` seconds while this source's humidity has stayed below
+    ``humidity_below`` percent that whole time: rain in air that dry for that
+    long means a faulty rain sensor (or humidity sensor) -- MINERVA's WXT510
+    counted ~170 mm over 2 days at 9-34 % humidity in 2021-02/03."""
+
+    humidity_field: str = "humidity"
+    after: float = 7200.0
+    humidity_below: float = 40.0
+
+    @classmethod
+    def parse(cls, spec: Mapping[str, Any], what: str) -> RainFaultAlarm:
+        _keys(spec, {"humidity_field", "after", "humidity_below"}, what)
+        alarm = cls(
+            humidity_field=str(spec.get("humidity_field", "humidity")),
+            after=float(spec.get("after", 7200.0)),
+            humidity_below=float(spec.get("humidity_below", 40.0)),
+        )
+        if alarm.after <= 0:
+            raise ValueError(f"{what}: after must be > 0")
+        return alarm
 
 
 @dataclass(frozen=True)
@@ -225,6 +326,13 @@ class SourceSpec:
     rain_rates: dict[str, float] = field(default_factory=dict)
     #: False: this source's rain is evaluated and reported, never made unsafe.
     enforce_rain: bool = True
+    #: False: the source's own rain flags (Reading.rain, e.g. a rain_values
+    #: sentinel) stay shadow-only even while enforce_rain is true.
+    enforce_rain_values: bool = True
+    #: Gate on the rain_rates triggers (None: every rate above threshold counts).
+    rain_rate_gate: RainRateGate | None = None
+    #: Alarm on a long rain hold in dry air (None: off).
+    rain_fault_alarm: RainFaultAlarm | None = None
     #: field -> a limit side taken from another field (see DynamicLimit).
     dynamic_limits: dict[str, DynamicLimit] = field(default_factory=dict)
     #: Logged with every evaluation, never part of the verdict.
@@ -293,6 +401,8 @@ class Evaluation:
     rain_until: datetime | None = None
     #: What would make it unsafe if it were enforced (shadow rain); also in ``reasons``.
     would_close: list[str] = field(default_factory=list)
+    #: For a human, never part of the verdict (e.g. a likely rain sensor fault).
+    alarms: list[str] = field(default_factory=list)
 
     @property
     def safe(self) -> bool:
@@ -307,6 +417,7 @@ class Evaluation:
             "reasons": self.reasons,
             "rain_until": None if self.rain_until is None else self.rain_until.isoformat(),
             "would_close": self.would_close,
+            "alarms": self.alarms,
             "sources": {k: v.as_dict() for k, v in self.sources.items()},
         }
 
@@ -322,6 +433,8 @@ class Evaluation:
             )
             tag = ",shadow" if s.shadow else ""
             parts.append(f"{s.name}[{s.state}{tag},age={age}]: {vals}".rstrip())
+        if self.alarms:
+            head += " alarms=[" + "; ".join(self.alarms) + "]"
         return f"{head} reasons=[{why}] | " + " | ".join(parts)
 
 
@@ -344,9 +457,17 @@ class Evaluator:
         self.was_safe = False
         #: enforced -> (time of the last rain detection, why); False = shadow.
         self.rain: dict[bool, tuple[datetime, str]] = {}
+        #: enforced -> the first detection of the current (or last) hold.
+        self.rain_since: dict[bool, datetime] = {}
         self._counters = {
-            (s.name, f): RainCounter(rule) for s in sources for f, rule in s.rain.items()
+            (s.name, f): RainCounter(rule, f"{s.name}.{f}")
+            for s in sources
+            for f, rule in s.rain.items()
         }
+        #: (source, rate field) -> (data time of the last poll above threshold, polls in a row).
+        self._streaks: dict[tuple[str, str], tuple[float, int]] = {}
+        #: source -> since when its humidity has been below the fault alarm's level.
+        self._dry_since: dict[str, datetime] = {}
         #: Each source's last good reading: a failed fetch is judged on it
         #: until it is older than the source's stale_after (:meth:`_source`).
         self._last_good: dict[str, Reading] = {}
@@ -392,8 +513,44 @@ class Evaluator:
             reasons.append("no sources configured")
         self.was_safe = state == SAFE
         return Evaluation(
-            now, state, "open" if use_open else "close", reasons, every, rain_until, would_close
+            now,
+            state,
+            "open" if use_open else "close",
+            reasons,
+            every,
+            rain_until,
+            would_close,
+            self._fault_alarms(now, every, rain_until),
         )
+
+    def _fault_alarms(
+        self, now: datetime, statuses: Mapping[str, SourceStatus], rain_until: datetime | None
+    ) -> list[str]:
+        """Rain held long in dry air: a likely sensor fault (the hold stays)."""
+        alarms = []
+        for name, spec in self.specs.items():
+            fa = spec.rain_fault_alarm
+            if fa is None:
+                continue
+            st = statuses[name]
+            hum = st.values.get(fa.humidity_field) if st.fresh else None
+            if hum is None or hum >= fa.humidity_below:
+                self._dry_since.pop(name, None)  # not (known to be) dry
+                continue
+            when = st.field_times.get(fa.humidity_field, st.time) or now
+            dry = self._dry_since.setdefault(name, when)
+            if rain_until is None or True not in self.rain_since:
+                continue
+            held = self.rain_since[True]
+            if (now - max(held, dry)).total_seconds() > fa.after:
+                # Stable text (no running durations): the console keys alarms on it.
+                alarms.append(
+                    f"rain sensor fault? rain held since {held:%Y-%m-%dT%H:%M:%SZ} while"
+                    f" {name}.{fa.humidity_field} < {fa.humidity_below:g}% since"
+                    f" {dry:%Y-%m-%dT%H:%M:%SZ} (over {fa.after:g} s): check the rain"
+                    " and humidity sensors; the rain hold stays"
+                )
+        return alarms
 
     @property
     def last_rain(self) -> datetime | None:
@@ -412,12 +569,27 @@ class Evaluator:
 
     # -- one source -------------------------------------------------------------
 
-    def _rain(self, spec: SourceSpec, when: datetime, why: str) -> None:
+    def _rain(
+        self, spec: SourceSpec, when: datetime, why: str, enforced: bool | None = None
+    ) -> None:
         if spec.shadow:
             return  # never held, never reported as rain
-        last = self.rain.get(spec.enforce_rain)
+        kind = spec.enforce_rain if enforced is None else enforced
+        last = self.rain.get(kind)
         if last is None or when >= last[0]:
-            self.rain[spec.enforce_rain] = (when, why)
+            if last is None or when >= last[0] + timedelta(seconds=self.rain_hold):
+                self.rain_since[kind] = when  # a new hold starts
+            self.rain[kind] = (when, why)
+
+    def _streak(self, spec: SourceSpec, name: str, when: datetime) -> int:
+        """Polls in a row (distinct readings) with ``name`` above its threshold."""
+        key, t = (spec.name, name), when.timestamp()
+        prev = self._streaks.get(key)
+        if prev is not None and t <= prev[0]:
+            return prev[1]  # the same reading again
+        n = prev[1] + 1 if prev is not None and t - prev[0] <= spec.stale_after else 1
+        self._streaks[key] = (t, n)
+        return n
 
     def _source(
         self, spec: SourceSpec, reading: Reading | str | None, now: datetime, use_open: bool
@@ -474,7 +646,12 @@ class Evaluator:
             values[name] = None
             common["notes"].append(f"{name} {stale[name]}")
         if reading.rain:
-            self._rain(spec, reading.time, f"{spec.name} reports rain")
+            self._rain(
+                spec,
+                reading.time,
+                f"{spec.name} reports rain",
+                spec.enforce_rain and spec.enforce_rain_values,
+            )
         grouped = {f for fields in spec.groups.values() for f in fields}
 
         def limits_for(name: str) -> FieldLimits:
@@ -512,16 +689,35 @@ class Evaluator:
         # Missing rain data makes an enforcing source unknown; a shadow
         # source's rain fields are only reported, so their absence is a note.
         rain_gaps = unknown if spec.enforce_rain else common["notes"]
+        gate = spec.rain_rate_gate
         for name, threshold in spec.rain_rates.items():
             value = values.get(name)
-            if value is None:
-                rain_gaps.append(f"rain rate {name} {stale.get(name, 'missing')}")
-            elif value > threshold:
-                self._rain(
-                    spec,
-                    field_times.get(name, reading.time),
-                    f"{spec.name}.{name}={value:g} > {threshold:g}",
-                )
+            if value is None or value <= threshold:
+                self._streaks.pop((spec.name, name), None)
+                if value is None:
+                    rain_gaps.append(f"rain rate {name} {stale.get(name, 'missing')}")
+                continue
+            when = field_times.get(name, reading.time)
+            why = f"{spec.name}.{name}={value:g} > {threshold:g}"
+            if gate is not None:
+                n = self._streak(spec, name, when)
+                hum = values.get(gate.humidity_field)
+                if gate.humidity is not None and hum is not None and hum >= gate.humidity:
+                    why += f" ({gate.humidity_field} {hum:g} >= {gate.humidity:g})"
+                elif n >= gate.consecutive:
+                    why += f" ({n} polls in a row)"
+                else:
+                    if hum is None:
+                        humid = f"{gate.humidity_field} missing: consecutive polls only"
+                    elif gate.humidity is None:
+                        humid = "no humidity path"
+                    else:
+                        humid = f"{gate.humidity_field} {hum:g} < {gate.humidity:g}"
+                    common["notes"].append(
+                        f"{why} not counted yet: poll {n} of {gate.consecutive} in a row, {humid}"
+                    )
+                    continue
+            self._rain(spec, when, why)
         for name in spec.rain:
             counter = self._counters[(spec.name, name)]
             value = values.get(name)

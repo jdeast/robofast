@@ -332,6 +332,22 @@ like any registry value when that read is old or failed.
   the watch stops a slew the server sent, `Slewing` raises: the slew failed,
   and nobody mistakes where it stopped for the target.
   The jog tool applies the same coast to its own limit check.
+* **The watch never ends silently** (PR #184's review): an unexpected
+  error in one watch read (a bug, a read PWI answered with something the
+  watch cannot use) is logged at ERROR with its traceback, the speeds start
+  afresh, and the watch reads again after one extra `watch_interval`; a run
+  of such errors logs again once a minute. A watch that has failed every
+  read for 5 s (at least ten `watch_interval`s) refuses motion, logged
+  CRITICAL, until a read succeeds again. If the watch's task ever ends while
+  the server runs (an exception that escaped it, or a return), the server
+  logs `LIMIT WATCH ENDED` at CRITICAL and refuses every new motion command
+  (`SlewToCoordinates*`, `SlewToAltAz*`, `Tracking` on, `FindHome`, the
+  `Offset` Action, `PulseGuide`) with "limit watch not running" until it is
+  restarted. `Park` (a fixed target inside the limits, and the safe state)
+  and `AbortSlew`/`Stop` still work. Action `Status` reports `watch_state`
+  (`running`, `not started`, or `dead: ...`) and `watch_error` (why motion
+  is refused; null when it is not). With `watch_interval` 0 the watch is off
+  by config, and nothing is refused.
 * **What a stop saw.** With every stop the watch logs, at ERROR right
   after the `LIMIT:` line, its last `limit_history` (default 10) reads:
 

@@ -556,6 +556,120 @@ async def test_regression_20261129_limit_stop_logs_its_read_history(make, caplog
     await tel.aclose()
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_regression_20261129_a_watch_error_is_logged_and_the_watch_carries_on(
+    make, caplog, backend
+):
+    """PR #184's review: the limit watch caught only PWIError, so any other
+    exception ended it silently and the server went on moving the mount
+    unwatched. An unexpected error in one read is now logged at ERROR with
+    its traceback, and the watch still stops a mount leaving the limits."""
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    sim, server = make(backend, sim_kw={"slew_rate": 15.0, "alt": 50.0})
+    mount = server.mount
+    real = mount._watch_suspend_reason
+    hit = {"n": 0}
+
+    def once(st):
+        if hit["n"] == 0:
+            hit["n"] += 1
+            raise RuntimeError("injected watch fault")
+        return real(st)
+
+    await asyncio.sleep(0.3)
+    mount._watch_suspend_reason = once
+    await until(lambda: _async(hit["n"] == 1), what="fault injected")
+    await asyncio.sleep(0.5)
+    errs = [r for r in caplog.records if r.getMessage().startswith("limit watch: unexpected")]
+    assert len(errs) == 1 and errs[0].levelname == "ERROR"
+    assert errs[0].exc_info and "injected watch fault" in str(errs[0].exc_info[1])
+    assert mount.watch_state == "running" and mount.watch_down() is None
+    # Something else slews it toward the horizon: the watch still stops it.
+    with sim.model.lock:
+        sim.model.goto_altaz(5.0, 90.0)
+    await until(lambda: _async(mount.watch_stops >= 1), timeout=8, what="watch stop")
+    await until(lambda: _async(not sim.model.state()["slewing"]), timeout=3, what="stopped")
+    assert 26.0 < sim.model.state()["alt"] < 28.6
+    tel = await device(server)
+    st = json.loads(await tel.call("Action", "Status", "", timeout=T))
+    assert st["watch_state"] == "running" and st["watch_error"] is None
+    await tel.put("SlewToAltAzAsync", Altitude=40.0, Azimuth=100.0, timeout=T)
+    await tel.aclose()
+
+
+async def test_regression_20261129_a_watch_failing_every_read_refuses_motion(
+    make, caplog, monkeypatch
+):
+    """A watch that fails every read stops nothing: after WATCH_ERROR_GRACE
+    (at least ten intervals) motion is refused, until it reads again."""
+    import robofast.devices.pwi_server as ps
+
+    monkeypatch.setattr(ps, "WATCH_ERROR_GRACE", 0.5)
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    _sim, server = make("pwi4", sim_kw={"alt": 50.0})
+    mount = server.mount
+    real = mount._watch_suspend_reason
+    broken = {"on": True}
+
+    def flaky(st):
+        if broken["on"]:
+            raise RuntimeError("injected watch fault")
+        return real(st)
+
+    tel = await device(server)
+    mount._watch_suspend_reason = flaky
+    await until(lambda: _async(mount.watch_failing is not None), what="watch failing")
+    with pytest.raises(InvalidOperationException, match="limit watch not running"):
+        await tel.put("SlewToAltAzAsync", Altitude=40.0, Azimuth=100.0, timeout=T)
+    st = json.loads(await tel.call("Action", "Status", "", timeout=T))
+    assert "limit watch failing" in st["watch_error"] and st["watch_state"] == "running"
+    # One traceback for the run, not one per read.
+    errs = [r for r in caplog.records if r.getMessage().startswith("limit watch: unexpected")]
+    assert len(errs) == 1
+    broken["on"] = False
+    await until(lambda: _async(mount.watch_failing is None), what="watch reading again")
+    await tel.put("SlewToAltAzAsync", Altitude=40.0, Azimuth=100.0, timeout=T)
+    await tel.aclose()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_regression_20261129_a_dead_watch_refuses_motion(make, caplog, backend):
+    """If the limit watch's task ever ends while the server runs, the server
+    logs CRITICAL, refuses every new motion command ("limit watch not
+    running") and reports it in Action Status; Park and AbortSlew still work."""
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    sim, server = make(backend, sim_kw={"alt": 50.0, "az": 120.0})
+    tel = await device(server)
+    await tel.set("Tracking", True, timeout=T)
+    server._watch.cancel()  # the task ends, not through stop()
+    await until(lambda: _async(server.mount.watch_state.startswith("dead")), what="dead")
+    crit = [r for r in caplog.records if r.getMessage().startswith("LIMIT WATCH ENDED")]
+    assert len(crit) == 1 and crit[0].levelname == "CRITICAL"
+    n = len(sim.model.commands)
+    lst = await tel.get("SiderealTime", timeout=T)
+    refused = "limit watch not running"
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.call("SlewToCoordinatesAsync", (lst - 1.0) % 24, 20.0, timeout=T)
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.call("Action", "Offset", '{"east": 10}', timeout=T)
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.call("PulseGuide", 0, 500, timeout=T)
+    await tel.set("Tracking", False, timeout=T)  # stopping is always allowed
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.set("Tracking", True, timeout=T)
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.put("SlewToAltAzAsync", Altitude=40.0, Azimuth=100.0, timeout=T)
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.put("FindHome", timeout=T)
+    assert not any("goto" in c or "home" in c or "offset" in c for c in sim.model.commands[n:])
+    st = json.loads(await tel.call("Action", "Status", "", timeout=T))
+    assert st["watch_state"] == "dead: cancelled" and st["watch_error"] == "dead: cancelled"
+    await tel.call("AbortSlew", timeout=T)
+    await tel.call("Park", timeout=T)
+    await until(lambda: tel.get("AtPark", timeout=T), timeout=10, what="parked")
+    await tel.aclose()
+
+
 def test_pwi_clock_reads_pwis_own_time_stamp():
     from robofast.devices.pwi_client import PWIStatus
     from robofast.devices.pwi_server import pwi_clock

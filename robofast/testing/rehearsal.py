@@ -31,6 +31,18 @@ at the real FAU's geometry (docs/demo.md).
   telescopes' altitude limits (21..83 deg) during the rehearsal. It ends
   after ``--duration`` or at morning twilight, whichever is first, or when
   every request is done.
+* **A real night** (``--requests``, ``--dispatch``, ``--calibration``;
+  docs/demo.md): the real request groups (their own exposure times;
+  filters dropped, lamp groups skipped), production's dispatch plan (its
+  state, drop box and record replaced by the rehearsal's own), and
+  production's calibration plan in the evening (Sun above 0) and the
+  morning (Sun above -12), dark frames only -- never a lamp, the slit-flat
+  LED or a sequence. The night starts at Sun -6, as production's
+  sequencer, and ends at morning twilight (``--duration`` only bounds it);
+  the end action, then the morning report (robofast.morning).
+* **Azimuth windows** (``--az-window``): the guard refuses slews outside
+  the window, and the dispatch scheduler is given it (``min_az``/``max_az``)
+  so that it never sends that telescope such a target.
 * **No autofocus**: dark frames cannot be focused (a log line says so).
 * **Real exposures are dark** (the enclosure is closed). Nothing looks at
   their content (no FWHM, no plate solving); the frames and sidecars are
@@ -117,7 +129,7 @@ from robofast.owner import DeviceOwner
 from robofast.plan import Idle, Observation
 from robofast.plan_record import read_record
 from robofast.recovery import MountAccess, RecoveryLadder
-from robofast.request_model import Status
+from robofast.request_model import Status, load_request_groups
 from robofast.sequencer import Sequencer
 from robofast.testing.mount_guard import (
     Endpoint,
@@ -148,6 +160,31 @@ MIN_ALT, MAX_ALT = 21.0, 83.0
 ALT_MARGIN = 2.0
 #: In daylight (``ignore_twilight``), no target closer to the Sun than this (deg).
 MIN_SUN_SEP = 45.0
+#: The dispatch scheduler's azimuth window for a telescope with
+#: ``--az-window`` is this far inside the guard's (deg): the guard checks the
+#: apparent place at the moment of the slew, the scheduler the J2000 place
+#: over the visit.
+AZ_MARGIN = 2.0
+#: Production's Sun conditions (deg; deploy/robofast-sequencer@.service and
+#: robofast-calibrations@.service): evening calibrations only with the Sun
+#: above 0, the night's sequencer from -6, morning calibrations only with the
+#: Sun above -12 (the dawn exit).
+EVENING_CAL_SUN, NIGHT_START_SUN, MORNING_CAL_SUN = 0.0, -6.0, -12.0
+#: Request types that are lamp frames: never in a rehearsal.
+LAMP_TYPES = ("ARC", "LAMP_FLAT")
+#: The spectrograph calibration kinds a rehearsal takes: dark frames only
+#: (no lamp, no slit-flat LED).
+DARK_KINDS = ("bias", "dark")
+#: A calibration plan's keys (robofast.plan.CalibrationPlan).
+CALIBRATION_KEYS = {
+    "_note",
+    "type",
+    "biases",
+    "darks",
+    "spectrograph",
+    "spectrograph_telescope",
+    "sequences",
+}
 
 #: Bright stars added to the example requests' targets so that, at any
 #: sidereal time, a B star and a few RV standards are up. Rounded J2000
@@ -242,9 +279,10 @@ class RehearsalSettings:
     #: ``{name: (lo, hi)}``: the mount guard refuses slews outside this
     #: azimuth window (deg) for that real telescope (``--az-window``).
     az_windows: dict[str, tuple[float, float]] = field(default_factory=dict)
-    #: Real seconds of the scheduler's clock; the rehearsal ends after this
-    #: or at morning twilight, whichever first.
-    duration: float = 2 * 3600.0
+    #: Real seconds of the scheduler's clock; the night ends after this or
+    #: at morning twilight, whichever first. None (a real night only,
+    #: ``real_night``): at morning twilight.
+    duration: float | None = 2 * 3600.0
     #: Spectra: exposure time (s; the KiwiSpec simulator's, real seconds).
     exptime: float = 60.0
     #: Imaging requests per telescope (spread over the rehearsal), each
@@ -286,11 +324,34 @@ class RehearsalSettings:
     #: Real telescopes the preflight dropped: name -> why (set by the
     #: rehearsal; they take no part in the night).
     dropped: dict[str, str] = field(default_factory=dict)
+    #: ``--requests`` (or the ``--dispatch`` file's own): the real request
+    #: groups, observed instead of the invented ones (:func:`rehearsal_requests`).
+    requests: list[dict[str, Any]] | None = None
+    #: ``--dispatch``: production's dispatch plan entry (relative paths
+    #: resolved), instead of ``sites/minerva/dispatch.example.json``.
+    dispatch: dict[str, Any] | None = None
+    #: ``--calibration``: production's calibration plan, run before and after
+    #: the night (:func:`rehearsal_calibration`).
+    calibration: dict[str, Any] | None = None
+    #: Where they came from (for the notes).
+    sources: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def real_night(self) -> bool:
+        """A real night (``--requests``/``--dispatch``/``--calibration``):
+        evening calibrations, the night from Sun -6 to morning twilight,
+        morning calibrations, the morning report (module doc)."""
+        return self.requests is not None or self.calibration is not None
 
     def __post_init__(self) -> None:
         # Any names: the night is the real telescopes given (module doc).
         if not self.real:
             raise ValueError("no real telescope: use robofast.testing.rv_night instead")
+        if self.duration is None and (not self.real_night or self.ignore_twilight):
+            raise ValueError(
+                "--duration is needed (the night ends at morning twilight only for a real night"
+                " without --ignore-twilight)"
+            )
         for name, policy in self.recovery.items():
             if name not in self.real and name not in self.dropped:
                 raise ValueError(f"--recovery {name}: not a real telescope (--telescope)")
@@ -503,6 +564,11 @@ class RehearsalOutcome(Outcome):
     preflight_recovery: list[dict[str, Any]] = field(default_factory=list)
     #: Recovery commands the guards forwarded to real mounts.
     recovery_commands: list[dict[str, Any]] = field(default_factory=list)
+    #: A real night's calibrations: "evening"/"morning" -> what happened
+    #: ("done", "skipped: ...", "failed: ...").
+    calibrations: dict[str, str] = field(default_factory=dict)
+    #: A real night's morning report (robofast.morning), if written.
+    report: Path | None = None
 
 
 # -- the plan ------------------------------------------------------------------------------
@@ -859,13 +925,228 @@ def make_requests(
     return groups
 
 
-class RehearsalEnd:
-    """A plan wrapper: the night is over (``None``) at ``end`` or once every
-    request is done. A telescope reserved for another's spectrum still
-    gets it (the leader would wait for it otherwise)."""
+# -- a real night's requests, dispatch plan and calibrations ------------------------------
 
-    def __init__(self, inner: Any, dispatch: Any, end: datetime, clock: Any) -> None:
+
+def _read_json(path: str | Path, what: str) -> Any:
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError) as exc:
+        raise RehearsalRefused(f"{what} {path}: {exc}") from exc
+
+
+def load_requests(path: str | Path, what: str = "--requests") -> list[dict[str, Any]]:
+    """The request groups of a request file (``{"groups": [...]}`` as
+    ``sites/minerva/requests.example.json`` and ``target_sheet export``
+    write it, or a bare list), checked by the request model."""
+    raw = _read_json(path, what)
+    groups = raw.get("groups") if isinstance(raw, dict) else raw
+    if not isinstance(groups, list):
+        raise RehearsalRefused(f"{what} {path}: expected {{'groups': [...]}} or a list of groups")
+    try:
+        load_request_groups(json.loads(json.dumps(groups)))
+    except ValueError as exc:
+        raise RehearsalRefused(f"{what} {path}: {exc}") from exc
+    return groups
+
+
+def rehearsal_requests(
+    groups: list[dict[str, Any]], telescopes: list[str]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Real request groups as the rehearsal observes them, and a note for
+    each change: a group with lamp frames (``ARC``, ``LAMP_FLAT``) is left
+    out (the rehearsal never fires a lamp); a filter is dropped (the
+    rehearsal's cameras have no filter wheel: the frames are taken
+    unfiltered, with the request's own exposure times); a request only for
+    telescopes not in the night is noted (it is never scheduled)."""
+    out, notes = [], []
+    for g in json.loads(json.dumps(groups)):
+        reqs = g.get("requests") or []
+        types = {c.get("type") for r in reqs for c in r.get("configurations") or []}
+        lamps = sorted(t for t in types if t in LAMP_TYPES)
+        if lamps:
+            notes.append(
+                f"request group {g.get('id')}: skipped: {', '.join(lamps)} (lamp frames; a"
+                " rehearsal never fires a lamp)"
+            )
+            continue
+        for r in reqs:
+            dropped = []
+            for c in r.get("configurations") or []:
+                for ic in c.get("instrument_configs") or []:
+                    oe = ic.get("optical_elements")
+                    if isinstance(oe, dict) and "filter" in oe:
+                        dropped.append(str(oe.pop("filter")))
+                        if not oe:
+                            del ic["optical_elements"]
+            if dropped:
+                notes.append(
+                    f"request {r.get('id')}: filter {', '.join(dict.fromkeys(dropped))} dropped:"
+                    " the rehearsal's cameras have no filter wheel (taken unfiltered, same"
+                    " exposure times)"
+                )
+            loc = (r.get("location") or {}).get("telescope")
+            want = [loc] if loc else (r.get("extra_params") or {}).get("telescopes")
+            if want and not set(want) & set(telescopes):
+                notes.append(
+                    f"request {r.get('id')}: only for {', '.join(want)}, not in tonight's"
+                    f" rehearsal ({', '.join(telescopes)}): never scheduled"
+                )
+        out.append(g)
+    return out, notes
+
+
+def request_targets(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The fixed (ICRS) targets of request groups, once each (``catalog``'s
+    shape: name, ra, dec, proper motion)."""
+    out: dict[str, dict[str, Any]] = {}
+    keep = ("proper_motion_ra", "proper_motion_dec", "epoch", "parallax")
+    for g in groups:
+        for r in g.get("requests") or []:
+            for c in r.get("configurations") or []:
+                t = c.get("target") or {}
+                if t.get("type", "ICRS") != "ICRS" or t.get("ra") is None or t.get("dec") is None:
+                    continue
+                name = str(t.get("name") or f"{t['ra']},{t['dec']}")
+                out.setdefault(
+                    name,
+                    {
+                        "name": name,
+                        "ra": float(t["ra"]),
+                        "dec": float(t["dec"]),
+                        "bstar": False,
+                        **{k: t[k] for k in keep if k in t},
+                    },
+                )
+    return list(out.values())
+
+
+def longest_exposure(groups: list[dict[str, Any]]) -> float:
+    """The longest single configuration of the groups (s: exposure time
+    times count, summed over its instrument configs)."""
+    best = 0.0
+    for g in groups:
+        for r in g.get("requests") or []:
+            for c in r.get("configurations") or []:
+                best = max(
+                    best,
+                    sum(
+                        float(ic.get("exposure_time") or 0) * int(ic.get("exposure_count") or 1)
+                        for ic in c.get("instrument_configs") or []
+                    ),
+                )
+    return best
+
+
+def load_dispatch(path: str | Path) -> dict[str, Any]:
+    """A dispatch plan entry (production's, e.g. ``/etc/robofast/dispatch.json``),
+    its relative ``requests`` and ``vetting`` resolved against its directory.
+    The rehearsal replaces its state, ToO drop box and plan record with its
+    own (never production's files)."""
+    entry = _read_json(path, "--dispatch")
+    if not isinstance(entry, dict) or entry.get("type", "dispatch") != "dispatch":
+        raise RehearsalRefused(f"--dispatch {path}: not a dispatch plan entry")
+    if not isinstance(entry.get("telescopes"), dict) or not entry["telescopes"]:
+        raise RehearsalRefused(f"--dispatch {path}: no 'telescopes'")
+    entry = json.loads(json.dumps(entry))
+    entry.pop("_note", None)
+    base = Path(path).resolve().parent
+    for key in ("requests", "vetting"):
+        if isinstance(entry.get(key), str) and not Path(entry[key]).is_absolute():
+            entry[key] = str(base / entry[key])
+    return entry
+
+
+def load_calibration(path: str | Path) -> dict[str, Any]:
+    """A calibration plan (``sites/minerva/calibration.example.json``;
+    production's ``/etc/robofast/aqawan1-calibration.json``)."""
+    entry = _read_json(path, "--calibration")
+    if not isinstance(entry, dict) or entry.get("type") != "calibration":
+        raise RehearsalRefused(f"--calibration {path}: not a calibration plan (type calibration)")
+    unknown = set(entry) - CALIBRATION_KEYS
+    if unknown:
+        raise RehearsalRefused(f"--calibration {path}: unknown keys {sorted(unknown)}")
+    return entry
+
+
+def rehearsal_calibration(
+    raw: dict[str, Any], telescopes: list[str]
+) -> tuple[dict[str, Any], list[str]]:
+    """A calibration plan as the rehearsal runs it, and a note for each
+    change: only dark frames -- the cameras' biases and darks, the
+    spectrograph's ``bias`` and ``dark`` frames. A lamp frame (``thar``,
+    ``fiberflat``), a slit flat (the slit-flat LED) and the config-defined
+    ``sequences`` (they may switch lamps) are skipped: a rehearsal never fires
+    a lamp or touches the LED or the backlight."""
+    entry = json.loads(json.dumps(raw))
+    entry.pop("_note", None)
+    notes = []
+    spec = []
+    for f in entry.get("spectrograph") or []:
+        kind = f.get("kind") if isinstance(f, dict) else None
+        if kind in DARK_KINDS:
+            spec.append(f)
+            continue
+        why = {
+            "thar": "a lamp frame",
+            "fiberflat": "a lamp frame",
+            "slitflat": "the slit-flat LED",
+        }.get(str(kind), "not a dark frame")
+        notes.append(
+            f"calibration: spectrograph {kind} frames skipped ({why}: a rehearsal takes only"
+            " biases and darks, never a lamp or the LED)"
+        )
+    entry["spectrograph"] = spec
+    if entry.pop("sequences", None):
+        notes.append(
+            "calibration: sequences skipped (a sequence may switch a lamp: a rehearsal takes"
+            " only biases and darks)"
+        )
+    st = entry.get("spectrograph_telescope")
+    if st is not None and st not in telescopes:
+        entry.pop("spectrograph_telescope")
+        notes.append(
+            f"calibration: spectrograph_telescope {st} is not in tonight's rehearsal; the"
+            f" spectrograph's calibrations go through {telescopes[0] if telescopes else '-'}"
+        )
+    return entry, notes
+
+
+def calibration_seconds(entry: dict[str, Any]) -> float:
+    """A bound on a calibration plan's run (s): every frame's exposure plus
+    a minute's readout and download each, plus a quarter of an hour."""
+    total = 60.0 * int(entry.get("biases") or 0)
+    for exptime, count in entry.get("darks") or []:
+        total += (float(exptime) + 60.0) * int(count)
+    for f in entry.get("spectrograph") or []:
+        total += (float(f.get("exptime") or 0) + 60.0) * int(f.get("n") or 1)
+    return total + 900.0
+
+
+def sun_crossing(start: datetime, limit: float) -> datetime:
+    """The first time from ``start`` with the Sun below ``limit`` (to a
+    minute; ``start`` if it already is)."""
+    t = start
+    for _ in range(24 * 60 // 10):
+        if sky.sky_now(MINERVA, t).sun_alt < limit:
+            break
+        t += timedelta(minutes=10)
+    while t > start and sky.sky_now(MINERVA, t - timedelta(minutes=1)).sun_alt < limit:
+        t -= timedelta(minutes=1)
+    return t
+
+
+class RehearsalEnd:
+    """A plan wrapper: the night is over (``None``) at ``end`` or, with
+    ``when_done``, once every request is done (a real night, as production,
+    goes on until its end). A telescope reserved for another's spectrum
+    still gets it (the leader would wait for it otherwise)."""
+
+    def __init__(
+        self, inner: Any, dispatch: Any, end: datetime, clock: Any, when_done: bool = True
+    ) -> None:
         self.inner, self.dispatch, self.end, self.clock = inner, dispatch, end, clock
+        self.when_done = when_done
         self.why: str = ""
 
     def __getattr__(self, name: str) -> Any:
@@ -877,7 +1158,7 @@ class RehearsalEnd:
         if self.clock() >= self.end:
             return f"the rehearsal's end ({self.end:%H:%M:%S} UTC)"
         configs = [c for g in self.dispatch.groups.values() for c in g.configurations()]
-        if configs and all(Status(c.status).terminal for c in configs):
+        if self.when_done and configs and all(Status(c.status).terminal for c in configs):
             return "every request done"
         return None
 
@@ -1071,13 +1352,23 @@ class Rehearsal(SimulatedNight):
             )
         if r.catalog_guide is not None:
             start = self.clock()
-            targets = observable(
-                catalog(),
-                start,
-                start + timedelta(seconds=r.duration * r.scale),
-                ignore_twilight=r.ignore_twilight,
-                az_window=_az_intersection(r),
-            )
+            if r.requests is not None:
+                # Only those up during the night (a request file lists the
+                # whole season): fewer catalog fields to fetch.
+                targets = observable(
+                    request_targets(rehearsal_requests(r.requests, r.active)[0]),
+                    start,
+                    self._night_end(start),
+                    ignore_twilight=r.ignore_twilight,
+                )
+            else:
+                targets = observable(
+                    catalog(),
+                    start,
+                    self._night_end(start),
+                    ignore_twilight=r.ignore_twilight,
+                    az_window=_az_intersection(r),
+                )
             self._note(
                 f"--catalog-guide: catalog {r.catalog_guide}; checking {len(targets)} fields"
             )
@@ -1407,29 +1698,56 @@ class Rehearsal(SimulatedNight):
 
     # -- the night -------------------------------------------------------------------
 
+    def _night_end(self, start: datetime, sun_limit: float = -12.0) -> datetime:
+        """The night's end: ``duration`` after ``start`` or morning twilight
+        (the Sun above ``sun_limit`` and rising), whichever first."""
+        r = self.r
+        end = None if r.duration is None else start + timedelta(seconds=r.duration * r.scale)
+        if not r.ignore_twilight:
+            dawn = morning_twilight(start, sun_limit)
+            if end is None or dawn < end:
+                end = dawn
+        assert end is not None  # RehearsalSettings: no duration only with twilight
+        return end
+
     def _plan(self) -> tuple[dict[str, Any], datetime]:
         r = self.r
         start = self.clock()
-        end = start + timedelta(seconds=r.duration * r.scale)
-        if not r.ignore_twilight:
-            dawn = morning_twilight(start)
-            if dawn < end:
-                end = dawn
-                self._note(f"the rehearsal ends at morning twilight, {dawn:%H:%M} UTC")
-            sun = sky.sky_now(MINERVA, start).sun_alt
-            if sun > -12.0:
-                self._note(
-                    f"the Sun is at {sun:.1f} deg: nothing is observed until it is below -12"
-                    " (--ignore-twilight observes now; the enclosure is closed)"
-                )
-        targets = observable(
-            catalog(), start, end, ignore_twilight=r.ignore_twilight, az_window=_az_intersection(r)
-        )
-        self.outcome.targets = targets
-        entry = json.loads((SITES / "dispatch.example.json").read_text())
+        if r.dispatch is not None:
+            entry = json.loads(json.dumps(r.dispatch))
+        else:
+            entry = json.loads((SITES / "dispatch.example.json").read_text())
         entry.pop("_note", None)
+        sun_limit = float(entry.get("max_sun_alt", -12.0))
+        end = self._night_end(start, sun_limit)
+        if not r.ignore_twilight:
+            if r.duration is None or end < start + timedelta(seconds=r.duration * r.scale):
+                self._note(f"the rehearsal's night ends at morning twilight, {end:%H:%M} UTC")
+            sun = sky.sky_now(MINERVA, start).sun_alt
+            if sun > sun_limit:
+                self._note(
+                    f"the Sun is at {sun:.1f} deg: nothing is observed until it is below"
+                    f" {sun_limit:g} (--ignore-twilight observes now; the enclosure is closed)"
+                )
+        if r.requests is not None:
+            groups, notes = rehearsal_requests(r.requests, r.active)
+            for n in notes:
+                self._note(n)
+            self.outcome.targets = request_targets(groups)
+        else:
+            targets = observable(
+                catalog(),
+                start,
+                end,
+                ignore_twilight=r.ignore_twilight,
+                az_window=_az_intersection(r),
+            )
+            self.outcome.targets = targets
+            groups = make_requests(r, start, end, targets, note=self._note)
+        if entry.pop("imports", None):
+            self._note("dispatch: 'imports' ignored (the rehearsal observes only its requests)")
         entry.update(
-            requests=make_requests(r, start, end, targets, note=self._note),
+            requests=groups,
             state=str(self.out / "dispatch-state.json"),
             too_dropbox=str(self.out / "too-dropbox"),
             record={"dir": str(self.out / "plans")},
@@ -1441,21 +1759,117 @@ class Rehearsal(SimulatedNight):
             entry["max_sun_alt"] = 90.0
         # Exactly the night's telescopes (the example lists Aqawan 1's).
         entry["telescopes"] = dispatch_telescopes(entry, r.active)
-        for lim in entry["telescopes"].values():
+        for name, lim in entry["telescopes"].items():
             lim.pop("filters", None)  # no filter wheel in the rehearsal
+            # Never a lamp frame or a sequence (which may switch one).
+            lim.update(lamps=[], sequences=[])
             lim.update(min_alt=MIN_ALT + ALT_MARGIN / 2, max_alt=MAX_ALT - ALT_MARGIN / 2)
+            window = r.az_windows.get(name)
+            if window is not None:
+                # The scheduler sends this telescope only targets its guard
+                # lets it slew to; another telescope takes the rest.
+                lim.update(min_az=window[0] + AZ_MARGIN, max_az=window[1] - AZ_MARGIN)
         return entry, end
 
     async def run(self) -> RehearsalOutcome:  # type: ignore[override]
+        """The night; a real night (``real_night``) as production runs it:
+        evening calibrations (Sun above 0), the wait for the Sun below -6,
+        the night (until morning twilight), morning calibrations (Sun above
+        -12). The end action follows (``close``)."""
+        r = self.r
+        o = self.outcome
+        assert isinstance(o, RehearsalOutcome)
+        if r.calibration is not None:
+            await self._calibrations("evening")
+        if r.real_night and not r.ignore_twilight:
+            await self._wait_for_dusk()
+        await self._night()
+        if r.calibration is not None:
+            await self._calibrations("morning")
+            o.t_end = time.monotonic()
+            o.dome_log = list(self.aqawan_sim.log)
+            self._collect_spectrograph_files()
+        return o
+
+    async def _calibrations(self, tag: str) -> None:
+        """The calibration plan (``--calibration``), as production's
+        ``tag`` run: only if the Sun is above its limit; dark frames only
+        (:func:`rehearsal_calibration`); through the same guarded devices.
+        A failure is a problem, and the night goes on (as production's)."""
+        r = self.r
+        o = self.outcome
+        assert isinstance(o, RehearsalOutcome) and r.calibration is not None
+        limit = EVENING_CAL_SUN if tag == "evening" else MORNING_CAL_SUN
+        sun = sky.sky_now(MINERVA, self.clock()).sun_alt
+        if not sun > limit:
+            o.calibrations[tag] = f"skipped: the Sun at {sun:.1f} deg, not above {limit:g}"
+            self._note(f"{tag} calibrations {o.calibrations[tag]} (as production)")
+            return
+        entry, notes = rehearsal_calibration(r.calibration, r.active)
+        for n in notes:
+            self._note(n)
+        bound = calibration_seconds(entry)
+        self._note(
+            f"{tag} calibrations ({r.sources.get('calibration', 'calibration plan')}): biases"
+            f" {entry.get('biases', 0)}, darks {entry.get('darks', [])}, spectrograph"
+            f" {[(f['kind'], f.get('exptime'), f.get('n')) for f in entry['spectrograph']]}"
+            f" (at most {bound / 60:.0f} min)"
+        )
+        seq = self._build(tag, entry)
+        n_errors = len(o.errors)
+        try:
+            await self._run(seq, bound)
+        except Exception as exc:
+            o.calibrations[tag] = f"failed: {exc!r}"
+            o.errors.append(f"{tag} calibrations failed: {exc!r}")
+            log.exception("%s calibrations failed", tag)
+            self._note(f"WARNING: {tag} calibrations failed ({exc!r}); going on")
+            return
+        if len(o.errors) > n_errors:  # _run's bound: cut short
+            o.calibrations[tag] = f"failed: {o.errors[-1]}"
+            self._note(f"WARNING: {tag} calibrations {o.calibrations[tag]}; going on")
+            return
+        o.calibrations[tag] = "done"
+        self._note(f"{tag} calibrations done")
+
+    async def _wait_for_dusk(self) -> None:
+        """Until the Sun is below -6 deg, as production's sequencer
+        (``robofast.when --sun-below -6``); at once if it already is."""
+        when = sun_crossing(self.clock(), NIGHT_START_SUN)
+        if when <= self.clock():
+            return
+        self._note(
+            f"waiting for the Sun below {NIGHT_START_SUN:g} deg, at {when:%H:%M} UTC (as"
+            " production's sequencer)"
+        )
+        while (left := (when - self.clock()).total_seconds()) > 0:
+            await asyncio.sleep(min(30.0, max(0.05, left / self.r.scale)))
+
+    def _collect_spectrograph_files(self) -> None:
+        if self.kiwi_sim is not None:
+            self.outcome.spectrograph_files = {
+                k: {kk: vv for kk, vv in v.items() if kk != "data"}
+                for k, v in self.kiwi_sim.files.items()
+            }
+
+    async def _night(self) -> None:
+        """The dispatch night (``RehearsalEnd``)."""
         o = self.outcome
         assert isinstance(o, RehearsalOutcome)
         entry, end = self._plan()
         o.start_utc, o.end_utc = self.clock(), end
-        n_spec = sum(1 for g in entry["requests"] if g["id"].startswith("REH"))
+        if self.r.requests is not None:
+            what = (
+                f"{len(entry['requests'])} request groups from"
+                f" {self.r.sources.get('requests', 'the request file')}"
+            )
+        else:
+            n_spec = sum(1 for g in entry["requests"] if g["id"].startswith("REH"))
+            what = f"{n_spec} spectra, {len(entry['requests']) - n_spec} imaging requests"
         self._note(
-            f"rehearsal from {o.start_utc:%Y-%m-%d %H:%M:%S} to {end:%H:%M:%S} UTC:"
-            f" {n_spec} spectra, {len(entry['requests']) - n_spec} imaging requests on"
+            f"rehearsal from {o.start_utc:%Y-%m-%d %H:%M:%S} to {end:%H:%M:%S} UTC: {what} on"
             f" {', '.join(t['name'] for t in o.targets[:8])}"
+            + (f" (and {len(o.targets) - 8} more)" if len(o.targets) > 8 else "")
         )
         for name in self.r.real:
             self._note(
@@ -1468,21 +1882,28 @@ class Rehearsal(SimulatedNight):
             base=self.out,
             clock=self.clock,
         )
-        plan = ender = RehearsalEnd(dispatch, dispatch, end, self.clock)
+        plan = ender = RehearsalEnd(
+            dispatch, dispatch, end, self.clock, when_done=not self.r.real_night
+        )
         seq = self._build("night", entry, plan=plan)
         if self.s.console_port is not None:
             await self._start_console()
         self.dispatch = dispatch
         watch = asyncio.create_task(self._watch(seq), name="rehearsal-watch")
         # The night ends by itself (RehearsalEnd); this bound is a safety net.
-        bound = (end - o.start_utc).total_seconds() / self.r.scale + max(900.0, 3 * self.r.exptime)
+        longest = max(self.r.exptime, longest_exposure(entry["requests"]))
+        bound = (end - o.start_utc).total_seconds() / self.r.scale + max(900.0, 3 * longest)
         try:
             await self._run(seq, bound)
         finally:
             watch.cancel()
             with contextlib.suppress(BaseException):
                 await watch
-        o.why_end = ender.why or "the sequencer stopped"
+        o.why_end = ender.why
+        if not o.why_end and seq.timeline.events("plan_exhausted", SEQUENCER):
+            # The dispatch scheduler's own end of the night (as production's).
+            o.why_end = "the dispatch plan ended the night (morning twilight)"
+        o.why_end = o.why_end or "the sequencer stopped"
         o.statuses = {
             c.id: str(c.status) for g in dispatch.groups.values() for c in g.configurations()
         }
@@ -1490,14 +1911,9 @@ class Rehearsal(SimulatedNight):
             await self._until(lambda: self.aqawan_sim.closed(), 60, "the simulated roof closed")
         o.t_end = time.monotonic()
         o.dome_log = list(self.aqawan_sim.log)
-        if self.kiwi_sim is not None:
-            o.spectrograph_files = {
-                k: {kk: vv for kk, vv in v.items() if kk != "data"}
-                for k, v in self.kiwi_sim.files.items()
-            }
+        self._collect_spectrograph_files()
         for f in sorted((self.out / "plans").glob("*.jsonl")):
             o.plan_record += read_record(f)
-        return o
 
     async def _watch(self, seq: Sequencer) -> None:
         """Print the night's progress (spectra, slews, frames) as it goes."""
@@ -1689,15 +2105,48 @@ def check(o: RehearsalOutcome) -> list[str]:
     # (tracking off), so "still parking" cannot happen.
     bad += [v for v in safety_violations(o) if "still parking" not in v]
     bad += output_problems(o)
+    bad += calibration_problems(o)
     return bad
 
 
-def frames(o: RehearsalOutcome) -> list[dict[str, Any]]:
-    """Every FITS frame of the night with its header's pointing and the
-    timeline's download (seconds, bytes)."""
+def calibration_problems(o: RehearsalOutcome) -> list[str]:
+    """A real night's calibrations: each run or skipped as production would
+    (Sun conditions), no lease taken, dark frames only (never a lamp or the
+    slit-flat LED)."""
+    s = o.rehearsal
+    assert s is not None
+    if s.calibration is None:
+        return []
+    bad = []
+    for tag in ("evening", "morning"):
+        what = o.calibrations.get(tag)
+        if what is None:
+            continue  # the night did not get that far (its error is reported)
+        if what.startswith("failed"):
+            bad.append(f"{tag} calibrations {what}")
+        tl = o.timelines.get(tag)
+        if tl is None:
+            continue
+        if tl.events("observe_start", SEQUENCER):
+            bad.append(f"{tag} calibrations took a lease")
+        kinds = [r.get("kind") for r in o.runs[tag].spectrum_records]
+        if any(k not in DARK_KINDS for k in kinds):
+            bad.append(f"{tag} calibrations: spectrograph frames {kinds} (dark frames only)")
+    for name, f in o.spectrograph_files.items():
+        h = f.get("header") or {}
+        kind = (h.get("TESTTYP") or h.get("IMAGETYP") or [None])[0]  # test frames: TESTTYP
+        if kind not in ("science", "bias", "dark", None):
+            bad.append(f"{name}: a {kind} frame (a rehearsal takes no lamp or LED frame)")
+    return bad
+
+
+def frames(o: RehearsalOutcome, tag: str = "night") -> list[dict[str, Any]]:
+    """Every FITS frame of the night (or of the ``tag`` run: ``evening``,
+    ``morning`` calibrations) with its header's pointing and the timeline's
+    download (seconds, bytes)."""
     from astropy.io import fits
 
-    tl = o.timelines["night"]
+    tl = o.timelines[tag]
     downloads: dict[str, list[Any]] = {}
     for e in tl.events("image_downloaded"):
         downloads.setdefault(e.detail["telescope"], []).append(e.detail)
@@ -1769,7 +2218,8 @@ def output_problems(o: RehearsalOutcome) -> list[str]:
     for name in s.real:
         if any(c.startswith(f"IMG-{name}-") for c in imaging) and name not in taken:
             bad.append(f"{name}: imaging completed but no frame on disk")
-    for f in fr:
+    calib = [f for tag in ("evening", "morning") if tag in o.timelines for f in frames(o, tag)]
+    for f in fr + calib:
         if not f.get("error") and (f.get("IMAGETYP") != "test" or ".test." not in f["file"]):
             bad.append(f"{f['file']}: a rehearsal frame not marked as a test frame")
     for f in fr:
@@ -1881,6 +2331,14 @@ def summary(o: RehearsalOutcome) -> str:
             lines.append(
                 f"  {r['telescope']} {r['device']} {r['member']} {r['params']}: {r['why']}"
             )
+    for tag, what in o.calibrations.items():
+        lines.append(f"{tag} calibrations: {what}")
+        if tag in o.timelines:
+            fr = frames(o, tag)
+            kinds = [r.get("kind") for r in o.runs[tag].spectrum_records]
+            lines.append(f"  camera frames {len(fr)}; spectrograph frames {kinds}")
+    if o.report is not None:
+        lines.append(f"morning report: {o.report}")
     moves = [c for _, c in o.dome_log if c.startswith(("OPEN", "CLOSE"))]
     lines.append(f"simulated roof: {' '.join(moves)}")
     for name, rec in sorted(o.end.items()):
@@ -1888,13 +2346,46 @@ def summary(o: RehearsalOutcome) -> str:
     return "\n".join(lines)
 
 
+def morning_report(o: RehearsalOutcome) -> Path | None:
+    """A real night's morning report (robofast.morning; docs/morning_report.md)
+    on the rehearsal's own files: ``report-<night>.md`` in its output
+    directory. None if there is no night's data; never raises."""
+    from robofast.morning import build_report, gather, render_markdown
+
+    out = o.out
+    try:
+        nights = sorted({p.name for p in (out / "data").glob("minerva/*/n2*") if p.is_dir()})
+        if not nights:
+            return None
+        night = nights[-1]
+        logs = [p for p in [out / "supervisor.log", *sorted(out.glob("sequencer-*.log"))]]
+        inp = gather(
+            night,
+            out / "data",
+            plan_records=sorted((out / "plans").glob("*.jsonl")),
+            logs=[p for p in logs if p.exists()],
+        )
+        rep = build_report(inp)
+        (out / f"report-{night}.json").write_text(json.dumps(rep, indent=1, default=str))
+        path = out / f"report-{night}.md"
+        path.write_text(render_markdown(rep))
+        return path
+    except Exception as exc:
+        log.warning("the morning report failed: %r", exc)
+        return None
+
+
 async def rehearse(out: Path, settings: RehearsalSettings) -> RehearsalOutcome:
     night = Rehearsal(out, settings)
     try:
         await night.start()
-        return await night.run()
+        outcome = await night.run()
     finally:
         await night.close()
+    if night.r.real_night:
+        assert isinstance(outcome, RehearsalOutcome)
+        outcome.report = await asyncio.to_thread(morning_report, outcome)
+    return outcome
 
 
 # -- the command line -----------------------------------------------------------------------
@@ -1936,6 +2427,8 @@ def _az_windows(specs: list[str], real: dict[str, Any]) -> dict[str, tuple[float
             raise RehearsalRefused(f"--az-window {name}: not a real telescope (--telescope)")
         if not 0 <= lo < hi <= 360:
             raise RehearsalRefused(f"--az-window {spec!r}: need 0 <= LO < HI <= 360")
+        if hi - lo <= 2 * AZ_MARGIN:
+            raise RehearsalRefused(f"--az-window {spec!r}: narrower than {2 * AZ_MARGIN:g} deg")
         out[name] = (lo, hi)
     return out
 
@@ -1993,6 +2486,31 @@ def settings_from_args(args: argparse.Namespace) -> RehearsalSettings:
         )
     for extra in sorted((set(focs) | set(rots)) - set(tels)):
         raise RehearsalRefused(f"--focuser/--rotator {extra}: not a real telescope (--telescope)")
+    sources: dict[str, str] = {}
+    dispatch = calibration = requests = None
+    if getattr(args, "dispatch", None):
+        dispatch = load_dispatch(args.dispatch)
+        sources["dispatch"] = str(args.dispatch)
+    if getattr(args, "requests", None):
+        requests = load_requests(args.requests)
+        sources["requests"] = str(args.requests)
+    elif dispatch is not None:
+        # The dispatch plan's own requests (production's request file).
+        own = dispatch.get("requests")
+        if isinstance(own, str):
+            requests = load_requests(own, "--dispatch's requests")
+            sources["requests"] = own
+        elif isinstance(own, list):
+            requests = own
+            sources["requests"] = f"{args.dispatch} (inline)"
+        else:
+            raise RehearsalRefused(f"--dispatch {args.dispatch}: no 'requests' (give --requests)")
+    if getattr(args, "calibration", None):
+        calibration = load_calibration(args.calibration)
+        sources["calibration"] = str(args.calibration)
+    duration = args.duration
+    if duration is None and requests is None and calibration is None:
+        duration = 2 * 3600.0  # the default of an invented rehearsal
     real = {}
     try:
         for name in tels:
@@ -2008,7 +2526,7 @@ def settings_from_args(args: argparse.Namespace) -> RehearsalSettings:
             real=real,
             end_action=EndAction.parse(args.end_action),
             az_windows=_az_windows(args.az_window, real),
-            duration=args.duration,
+            duration=duration,
             exptime=args.exptime,
             images=args.images,
             image_exptime=args.image_exptime,
@@ -2019,6 +2537,10 @@ def settings_from_args(args: argparse.Namespace) -> RehearsalSettings:
             catalog_guide=_catalog_config(args),
             recovery=_recovery(getattr(args, "recovery", None) or [], real),
             site_config=getattr(args, "site_config", None),
+            requests=requests,
+            dispatch=dispatch,
+            calibration=calibration,
+            sources=sources,
         )
     except ValueError as exc:
         raise RehearsalRefused(str(exc)) from exc
@@ -2068,7 +2590,34 @@ def main(argv: list[str] | None = None) -> int:
         help="refuse a real mount's slews whose target azimuth is outside LO..HI deg",
     )
     ap.add_argument(
-        "--duration", type=parse_duration, default="2h", help="e.g. 2h, 90m (default 2h)"
+        "--duration",
+        type=parse_duration,
+        default=None,
+        help="an upper bound on the night, e.g. 2h, 90m (default 2h; with --requests,"
+        " --dispatch or --calibration none: the night ends at morning twilight)",
+    )
+    ap.add_argument(
+        "--requests",
+        metavar="FILE",
+        help="observe these real request groups (requests.json, or what"
+        " 'robofast.sites.minerva.target_sheet export' writes) with their own exposure times,"
+        " instead of invented ones; lamp requests (ARC, LAMP_FLAT) are skipped and filters"
+        " dropped (no filter wheel), each with a log line. A real night: see --calibration",
+    )
+    ap.add_argument(
+        "--dispatch",
+        metavar="FILE",
+        help="production's dispatch plan entry (its limits, Sun, Moon, weights) instead of"
+        " sites/minerva/dispatch.example.json; its own requests unless --requests is given."
+        " Its state, ToO drop box and plan record are replaced by the rehearsal's own",
+    )
+    ap.add_argument(
+        "--calibration",
+        metavar="FILE",
+        help="production's calibration plan, run as production does: in the evening if the"
+        " Sun is above 0, then the night from Sun -6 to morning twilight, then in the morning"
+        " if the Sun is above -12; biases and darks only (lamp, slit-flat LED frames and"
+        " sequences are skipped with a log line); test frames",
     )
     ap.add_argument(
         "--exptime", type=float, default=60.0, help="spectrum exposure time, s (simulated)"

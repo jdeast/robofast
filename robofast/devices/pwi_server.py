@@ -126,6 +126,7 @@ import collections
 import concurrent.futures
 import contextlib
 import dataclasses
+import datetime
 import json
 import logging
 import math
@@ -289,6 +290,14 @@ class PWIConfig:
     #: predicted to stop no further than this past the target (deg): the
     #: watch is for runaways, not for a goto decelerating onto its target.
     goto_margin: float = 1.0
+    #: The limit watch keeps its last this many reads (local time, PWI's own
+    #: clock, alt, mechanical azimuth, speeds) and logs them at ERROR with
+    #: every stop, so a stop can be told apart from late or jittered reads
+    #: (MINERVA T4, dry run 2026-11-28/29: five slews stopped near targets).
+    limit_history: int = 10
+    #: Log every limit-watch read during motion of ours (slew, park, home)
+    #: at INFO, one line each: a night's full slew profiles for one mount.
+    trace_slews: bool = False
     #: A slew of ours is complete once the mount is this close to its target
     #: (deg; RA/Dec, or alt/az and mechanical azimuth) and not moving, what
     #: ever PWI's own flag says (PWI2's ``moving`` can stick True).
@@ -432,6 +441,8 @@ class PWIConfig:
             raise ValueError("need stall_time > 0 and stall_move > 0")
         if cfg.slew_settle < 0 or cfg.slew_noisy_time <= 0 or cfg.slew_arrive_timeout <= 0:
             raise ValueError("need slew_settle >= 0, slew_noisy_time > 0, slew_arrive_timeout > 0")
+        if cfg.limit_history < 1:
+            raise ValueError("limit_history must be at least 1")
         if cfg.track_speed_max <= 0 or cfg.goto_margin < 0 or cfg.slew_tolerance <= 0:
             raise ValueError("need track_speed_max > 0, goto_margin >= 0, slew_tolerance > 0")
         if cfg.m3_retries < 0 or cfg.m3_resend_after <= 0:
@@ -485,6 +496,35 @@ def same_model(a: str | None, b: str | None) -> bool:
     return ntpath.basename(a.strip()).lower() == ntpath.basename(b.strip()).lower()
 
 
+def pwi_clock(st: PWIStatus) -> tuple[str | None, float | None]:
+    """PWI's own time stamp on a status, as reported (PWI2 ``status.jd``
+    or ``status.utc``; PWI4 ``response.timestamp_utc``) and in seconds
+    (None where absent or unparsed): when PWI took the reading, as opposed
+    to when robofast received it."""
+    raw = st.raw
+    jd = raw.get("status.jd")
+    if jd:
+        try:
+            return jd, float(jd) * 86400.0
+        except ValueError:
+            return jd, None
+    for key in ("response.timestamp_utc", "status.utc"):
+        text = raw.get(key)
+        if text:
+            try:
+                d = datetime.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+            except ValueError:
+                return text, None
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=datetime.UTC)
+            return text, d.timestamp()
+    return None, None
+
+
+def _fmt_opt(x: float | None, fmt: str) -> str:
+    return "-" if x is None else format(x, fmt)
+
+
 def coast_deg(config: PWIConfig, speed: float) -> float:
     """How far (deg) a mount moving at ``speed`` (deg/s) goes before a stop
     sent now takes hold: ``stop_distance`` scaled as the square of the
@@ -536,6 +576,29 @@ def target_altaz(ra_h: float, dec: float, lst_h: float, lat: float) -> tuple[flo
 # -- the mount logic -------------------------------------------------------------------
 
 
+@dataclass
+class _WatchRead:
+    """One limit-watch read, kept for the log (``limit_history``)."""
+
+    t: float  # local monotonic, halfway between asking and the answer
+    clock: str | None  # PWI's own time stamp, as reported
+    clock_s: float | None  # the same in seconds
+    alt: float
+    mech: float | None
+    speeds: tuple[float, float] | None  # (alt, mech az) deg/s, the decision's
+    last: tuple[float, float] | None  # the last interval's
+    note: str = ""
+
+    def fields(self) -> str:
+        v, vm = self.speeds or (None, None)
+        v1, vm1 = self.last or (None, None)
+        text = (
+            f"alt {self.alt:.3f} mech {_fmt_opt(self.mech, '.3f')} v {_fmt_opt(v, '+.2f')}"
+            f" v1 {_fmt_opt(v1, '+.2f')} vm {_fmt_opt(vm, '+.2f')} vm1 {_fmt_opt(vm1, '+.2f')}"
+        )
+        return f"{text} ({self.note})" if self.note else text
+
+
 class PWIMount:
     """Telescope, focuser and rotator logic over a :class:`PWIClient` (one loop)."""
 
@@ -582,6 +645,8 @@ class PWIMount:
         #: Its alt/az target (None for RA/Dec) and mechanical azimuth target.
         self._goto_altaz: tuple[float, float] | None = None
         self._goto_mech: float | None = None
+        #: When (monotonic s) the last slew of ours was armed.
+        self._slew_armed_at: float | None = None
         self._stall_ref: tuple[float, float, float] | None = None  # (t, alt, az)
         #: An RA/Dec slew's target, apparent (precessed once, at the slew).
         self._goto_app: tuple[float, float] | None = None
@@ -797,6 +862,7 @@ class PWIMount:
     ) -> None:
         """A slew this server sends: watch it for a stall (:meth:`_check_stall`)."""
         self._slew_active = True
+        self._slew_armed_at = time.monotonic()
         self._goto_alt = target_alt
         self._goto_altaz = altaz
         self._goto_mech = mech
@@ -1684,6 +1750,49 @@ class PWIMount:
             or time.monotonic() - self._moving_since < self.config.slew_report_min
         )
 
+    def _trace_line(self, r: _WatchRead) -> str:
+        """One limit-watch read, compact (``trace_slews``): absolute local
+        monotonic time and PWI's own clock as reported, so lines difference."""
+        armed = self._slew_armed_at
+        age = None if armed is None or not self._slew_active else r.t - armed
+        return (
+            f"t {r.t:.3f} pwi {r.clock or '-'} {r.fields()}"
+            f" goto {_fmt_opt(self._goto_alt, '.3f')}/{_fmt_opt(self._goto_mech, '.3f')}"
+            f" armed {_fmt_opt(age, '.2f')} s"
+        )
+
+    def _limit_history(
+        self,
+        reads: collections.deque[_WatchRead],
+        goto_alt: float | None,
+        goto_mech: float | None,
+        ended: bool,
+    ) -> str:
+        """The read history logged with a stop: what the watch saw, newest
+        last, times relative to the newest read (local monotonic, and PWI's
+        own clock where its status carries one). ``v``/``vm`` are the speeds
+        the decision used (two intervals), ``v1``/``vm1`` the last interval's."""
+        cfg = self.config
+        armed = self._slew_armed_at
+        since = "-" if armed is None else f"{time.monotonic() - armed:.2f} s"
+        head = (
+            f"LIMIT history ({len(reads)} reads, newest last): goto alt"
+            f" {_fmt_opt(goto_alt, '.3f')} mech az {_fmt_opt(goto_mech, '.3f')}"
+            f"{' (slew just ended)' if ended else ''}, goto_margin {cfg.goto_margin:g},"
+            f" slew armed {since} ago, watch_interval {cfg.watch_interval:g}"
+        )
+        if not reads:
+            return head
+        new = reads[-1]
+        head += f"; newest read t {new.t:.3f} pwi {new.clock or '-'}"
+        lines = [head]
+        for r in reads:
+            dc = None
+            if r.clock_s is not None and new.clock_s is not None:
+                dc = r.clock_s - new.clock_s
+            lines.append(f"  dt {r.t - new.t:+7.3f} pwi {_fmt_opt(dc, '+7.3f')} {r.fields()}")
+        return "\n".join(lines)
+
     async def watch(self) -> None:
         cfg = self.config
         glitch = cfg.glitch_speed or 2.0 * cfg.slew_speed
@@ -1693,6 +1802,25 @@ class PWIMount:
         # 16 deg/s slew measured at 21.6 deg/s, "would coast to 95").
         hist: collections.deque[tuple[float, float, float | None]] = collections.deque(maxlen=3)
         confirmed = False  # fast motion of no slew of ours, confirmed by a re-read
+        # limit_history: the last reads, for the log of a stop (diagnosis only).
+        reads: collections.deque[_WatchRead] = collections.deque(maxlen=cfg.limit_history)
+
+        def keep(
+            t: float,
+            st: PWIStatus,
+            speeds: tuple[float, float] | None,
+            last: tuple[float, float] | None,
+            note: str = "",
+        ) -> None:
+            # Diagnosis only: a fault here must never end the watch itself.
+            try:
+                clock, clock_s = pwi_clock(st)
+                r = _WatchRead(t, clock, clock_s, st.alt_deg, st.az_mech_deg, speeds, last, note)
+                reads.append(r)
+                if cfg.trace_slews and self._commanded_motion():
+                    log.info("slew trace: %s", self._trace_line(r))
+            except Exception:
+                log.exception("limit watch: could not record a read")
 
         def rates(t: float, alt: float, mech: float | None, ref) -> tuple[float, float]:
             dt = t - ref[0]
@@ -1753,6 +1881,7 @@ class PWIMount:
                     vm1,
                 )
                 self.watch_glitches += 1
+                keep(t, st, None, (v1, vm1), "bad read, skipped")
                 hist.clear()
                 confirmed = False
                 continue
@@ -1780,12 +1909,16 @@ class PWIMount:
                         v2,
                     )
                     self.watch_glitches += 1
+                    keep(t, st, None, (v1, vm1), "suspect, read again")
+                    keep(t2, st2, None, (v2, vm2), "re-read: no motion")
                     hist.append((t2, alt2, mech2))
                     continue
                 if abs(v2) > glitch or abs(vm2) > glitch:
                     self.watch_glitches += 1
+                    keep(t2, st2, None, (v2, vm2), "re-read bad, skipped")
                     hist.clear()
                     continue
+                keep(t, st, None, (v1, vm1), "suspect, read again")
                 # Confirmed: the re-read is this sample (the first stays
                 # out of the speeds; it may be the one that was wrong), and
                 # this motion is not read twice again while it lasts.
@@ -1794,6 +1927,7 @@ class PWIMount:
             ref = hist[0] if hist else None
             hist.append((t, alt, mech))
             if ref is None:
+                keep(t, st, None, None, "first read")
                 continue  # one read is no speed
             v, vm = rates(t, alt, mech, ref)
             # A mount that has stopped (the last interval) coasts nowhere,
@@ -1804,12 +1938,15 @@ class PWIMount:
                 v = v1
             if abs(vm1) < cfg.moving_speed:
                 vm = vm1
+            keep(t, st, (v, vm), (v1, vm1))
             goto_alt, goto_mech = self._goto_alt, self._goto_mech
             done = self._done_goto
+            ended = False
             if not self._slew_active and done is not None and done[0] >= ref[0]:
                 # A slew just ended on its target: these speeds still hold
                 # its last reads (moving toward that target).
                 goto_alt, goto_mech = done[1], done[2]
+                ended = True
             m = cfg.limit_margin
             near, stop, rest = self._limit_check(alt, v, cfg.min_alt - m, cfg.max_alt + m, goto_alt)
             what = f"altitude {alt:.2f} deg at {v:.2f} deg/s (would coast to {rest:.2f})"
@@ -1829,12 +1966,17 @@ class PWIMount:
             elif stop and not self._watch_latched:
                 self._watch_latched = True
                 self.watch_stops += 1
+                try:
+                    history = self._limit_history(reads, goto_alt, goto_mech, ended)
+                except Exception as exc:  # diagnosis only: the stop goes out regardless
+                    history = f"LIMIT history: could not format ({exc!r})"
                 if self._slew_active:
                     # A slew of ours, stopped short: Slewing reports it failed.
                     self._fail_slew(f"LIMIT: {what}: slew stopped")
                 else:
                     self._disarm_slew()
                     log.error("LIMIT: %s: stop", what)
+                log.error("%s", history)
                 with contextlib.suppress(PWIError):
                     await self._send(self.pwi.stop, "stop (limit watch)")
 

@@ -332,6 +332,35 @@ like any registry value when that read is old or failed.
   the watch stops a slew the server sent, `Slewing` raises: the slew failed,
   and nobody mistakes where it stopped for the target.
   The jog tool applies the same coast to its own limit check.
+* **What a stop saw.** With every stop the watch logs, at ERROR right
+  after the `LIMIT:` line, its last `limit_history` (default 10) reads:
+
+      LIMIT history (10 reads, newest last): goto alt 79.230 mech az -, goto_margin 1,
+      slew armed 6.42 s ago, watch_interval 0.5; newest read t 826736.560 pwi 2461008.123456
+        dt  -0.961 pwi  -0.960 alt 65.435 mech - v +12.25 v1 +12.24 vm +0.00 vm1 +0.00
+        ...
+        dt  +0.000 pwi  +0.000 alt 80.420 mech - v +12.81 v1 +12.80 vm +0.00 vm1 +0.00
+
+  `dt` is each read's local monotonic time (halfway between asking PWI and
+  its answer) and `pwi` PWI's own time stamp (PWI2 `status.jd` or
+  `status.utc`, PWI4 `response.timestamp_utc`; `-` where the status has
+  none or it does not parse), both relative to the newest read; `v`/`vm`
+  are the altitude and mechanical-azimuth speeds the decision used (two
+  intervals), `v1`/`vm1` the last interval's (deg/s). Skipped reads carry a
+  note (`bad read, skipped`, `suspect, read again`, ...). Local and PWI
+  times that disagree say the reads came late or bunched (a long tunnel);
+  agreeing times with the altitude past the goto say the mount overshot.
+  MINERVA T4 (dry run 2026-11-28/29) had five slews stopped this way near
+  their targets ("altitude 80.42 deg at 12.81 deg/s (would coast to 92.66)"
+  on a goto to 79.23) while T1 and T2 made the same slews unstopped.
+* **`trace_slews`** (default false): log every watch read during motion of
+  ours (a slew, a park, a home) at INFO, one line each, with absolute
+  times, to record a night's full slew profiles for one mount:
+
+      slew trace: t 826748.132 pwi 2461008.053519438 alt 42.030 mech - v +15.13 v1 +15.13
+      vm +0.00 vm1 +0.00 goto 79.230/- armed 0.14 s
+
+  (one line in the log). At 0.5 s that is ~2 lines/s while slewing.
 * **The limit watch stands aside while the mount is not homed or is
   homing.** Until a CDK700 is homed its encoders count from wherever the
   controller powered up (both axes ~0 deg after a power cycle), and a home
@@ -409,6 +438,7 @@ way. Without `az_wrap_min`/`az_wrap_max` PWI chooses, as before.
 `m3_resend_after`, `m3_retries`, `max_offset`, `guide_rate`,
 `max_pulse_ms`, `limit_margin`, `watch_interval`, `stop_distance`,
 `slew_speed`, `glitch_speed`, `track_speed_max`, `goto_margin`,
+`limit_history`, `trace_slews`,
 `slew_tolerance`, `stall_time`, `stall_move`, `moving_speed`,
 `slew_report_min`, `slew_settle`, `slew_noisy_time` and
 `slew_arrive_timeout` (PWI2), `park_tolerance`, `park_timeout`, `az_wrap_min`,

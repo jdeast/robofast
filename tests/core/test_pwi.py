@@ -482,6 +482,98 @@ def test_limit_check_bounds_a_slew_toward_its_target():
     assert m._limit_check(76.0, 15.0, lo, hi, 88.0)[1]
 
 
+def _overshoot(mount, start: float, gain: float):
+    """PWI reads that run ahead of the real (simulated) altitude above
+    ``start``, by ``gain`` of the distance climbed, and carry PWI2's own
+    clock (``status.jd``): a T4-like overshoot past a target near 79 deg."""
+    real = mount.pwi.status
+
+    async def status():
+        st = await real()
+        jd = time.time() / 86400.0 + 2440587.5
+        raw = {**st.raw, "status.jd": f"{jd:.9f}"}
+        alt = st.alt_deg
+        if alt > start:
+            alt += gain * (alt - start)
+        return dataclasses.replace(st, alt_deg=alt, raw=raw)
+
+    mount.pwi.status = status
+
+
+@pytest.mark.parametrize("trace", [False, True])
+async def test_regression_20261129_limit_stop_logs_its_read_history(make, caplog, trace):
+    """MINERVA T4, dry run 2026-11-28/29: the limit watch stopped five slews
+    near their targets ("altitude 80.42 deg at 12.81 deg/s (would coast to
+    92.66) against [21.0, 83.0]" on a goto to 79.23) while T1 and T2 made
+    the same slews unstopped, and the log could not say whether T4 overshot
+    or its reads came late. A stop now logs the watch's recent reads (local
+    time, PWI's own clock, alt, mech az, speeds), the goto target, the
+    goto_margin and the time since the slew was armed; ``trace_slews`` logs
+    every read during a slew of ours, and nothing otherwise."""
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    _sim, server = make(
+        "pwi2",
+        sim_kw={"slew_rate": 15.0, "alt": 40.0, "az": 180.0},
+        min_alt=21.0,
+        max_alt=83.0,
+        trace_slews=trace,
+    )
+    mount = server.mount
+    _overshoot(mount, 60.0, 0.15)  # reads 79.23 + 2.9 when at 79.23
+    tel = await device(server)
+    await tel.put("SlewToAltAzAsync", Altitude=79.23, Azimuth=180.0, timeout=T)
+    with pytest.raises(Exception, match="LIMIT"):
+        await until(lambda: _not(tel.get("Slewing", timeout=T)), timeout=10, what="slew end")
+    assert mount.watch_stops == 1
+    msgs = [(r.levelname, r.getMessage()) for r in caplog.records]
+    stop = [i for i, (_lv, m) in enumerate(msgs) if m.startswith("LIMIT: altitude")]
+    assert len(stop) == 1 and "would coast to" in msgs[stop[0]][1]
+    level, hist = msgs[stop[0] + 1]
+    assert level == "ERROR" and hist.startswith("LIMIT history (")
+    head, *rows = hist.splitlines()
+    assert "goto alt 79.230" in head and "goto_margin 1," in head
+    assert "slew armed " in head and " s ago" in head and "pwi 24" in head
+    assert 3 <= len(rows) <= 10
+    # Newest last, at local offset 0 and PWI-clock offset 0; older reads
+    # earlier on both clocks; the stop read shows the speeds it used.
+    assert rows[-1].startswith("  dt  +0.000 pwi  +0.000 alt ")
+    assert all(" dt  -" in r and " pwi  -" in r for r in rows[:-1])
+    assert " v +" in rows[-1] and " v1 +" in rows[-1]
+    alt_new = float(rows[-1].split(" alt ")[1].split()[0])
+    assert alt_new > 79.23 + 1.0
+    traces = [m for lv, m in msgs if m.startswith("slew trace: ")]
+    if not trace:
+        assert not traces
+    else:
+        assert len(traces) >= 5
+        assert all(lv == "INFO" for lv, m in msgs if m.startswith("slew trace: "))
+        assert " pwi 24" in traces[-1] and " goto 79.230/" in traces[0]
+        # Still, after the stop: no motion of ours, no more trace lines.
+        await asyncio.sleep(0.5)
+        n = sum(r.getMessage().startswith("slew trace: ") for r in caplog.records)
+        await asyncio.sleep(0.5)
+        assert sum(r.getMessage().startswith("slew trace: ") for r in caplog.records) == n
+    await tel.aclose()
+
+
+def test_pwi_clock_reads_pwis_own_time_stamp():
+    from robofast.devices.pwi_client import PWIStatus
+    from robofast.devices.pwi_server import pwi_clock
+
+    def st(raw):
+        return PWIStatus(
+            "pwi2", True, True, True, None, False, 50.0, 180.0, 1.0, 20.0,
+            None, None, None, None, True, raw=raw,
+        )  # fmt: skip
+
+    assert pwi_clock(st({})) == (None, None)
+    assert pwi_clock(st({"status.jd": "2461008.5"})) == ("2461008.5", 2461008.5 * 86400.0)
+    assert pwi_clock(st({"status.jd": "x"})) == ("x", None)
+    text, sec = pwi_clock(st({"response.timestamp_utc": "2026-11-29 03:00:00"}))
+    assert text == "2026-11-29 03:00:00" and sec == 1795921200.0
+    assert pwi_clock(st({"status.utc": "11/29/2026 3:00 AM"})) == ("11/29/2026 3:00 AM", None)
+
+
 async def test_limit_watch_keeps_a_pwi2_slew_that_starts_late(make):
     """MINERVA T1, 2026-11-07 23:34:58: PWI2 reported the tracked mount not
     moving for a moment after a goto; the server took the slew as done,

@@ -86,6 +86,14 @@ Safety
   (PWI's ``is_finding_home``, whoever sent it): the alt/az are then not sky
   positions (MINERVA T2, 2026-11-09: it aborted PWI2's own homes). Logged
   once each way; Action ``Status`` reports ``watch_suspended``.
+* The limit watch never ends silently. An unexpected error in one read is
+  logged with its traceback and the watch reads again; failing every read
+  for ``WATCH_ERROR_GRACE`` s (at least ten intervals) refuses motion until
+  a read succeeds. If its task ever ends while the server runs, it logs
+  CRITICAL and every new motion command (slews, Tracking on, FindHome,
+  Offset, PulseGuide) is refused until the server is restarted; Park and
+  AbortSlew still work. Action ``Status`` reports ``watch_state`` and
+  ``watch_error``.
 * A slew this server sent that PWI reports slewing but that does not move
   (``stall_time``, ``stall_move``) has failed -- PWI4 accepts a goto beyond
   its own axis limits, stops at the limit and reports slewing forever: the
@@ -184,6 +192,9 @@ log = logging.getLogger(__name__)
 DRIVER_VERSION = "0.1.0"
 PARKED = 0x408
 PWI_TIMEOUT = 0x502
+#: The limit watch failing every read this long (s, at least ten
+#: ``watch_interval``) refuses motion until it reads again.
+WATCH_ERROR_GRACE = 5.0
 #: The Alpaca Action that selects an M3 port (the sequencer's ``port_action``).
 PORT_ACTION = "SelectPort"
 TELESCOPE_ACTIONS = (
@@ -636,6 +647,13 @@ class PWIMount:
         self._watch_latched = False
         #: Why the limit watch is not enforcing the sky limits now (None: it is).
         self.watch_suspended: str | None = None
+        #: The limit watch itself: "not started", "running", or why it ended
+        #: ("dead: ..."; set by the server when its task ends). Motion is
+        #: refused once it has ended, until the server is restarted.
+        self.watch_state = "not started"
+        #: Why the running watch has failed every read for a while (None: it
+        #: has not); motion is refused until it reads again.
+        self.watch_failing: str | None = None
         self._park_task: asyncio.Task | None = None
         #: The record of homes robofast commanded (a PWI4 without a homed flag).
         self.home_record = HomeRecord(config.home_record_path())
@@ -1318,7 +1336,29 @@ class PWIMount:
 
     # -- checks -------------------------------------------------------------------------
 
-    async def _ready(self, what: str, *, motion: bool = True) -> PWIStatus:
+    def watch_down(self) -> str | None:
+        """Why the limit watch cannot stop a runaway now (None: it can, or
+        it is off by config, ``watch_interval`` 0)."""
+        if self.watch_state.startswith("dead"):
+            return self.watch_state
+        return self.watch_failing
+
+    def _check_watch(self, what: str) -> None:
+        down = self.watch_down()
+        if down is not None:
+            until = "the PWI server is restarted" if down.startswith("dead") else "it reads again"
+            raise AlpacaException(
+                INVALID_OPERATION,
+                f"{what}: limit watch not running ({down}); motion refused until {until}"
+                " (Park and AbortSlew still work)",
+            )
+
+    async def _ready(self, what: str, *, motion: bool = True, watchless: bool = False) -> PWIStatus:
+        """Refuse a command PWI cannot carry out now. ``watchless``: the
+        command may run without the limit watch (Park: a fixed target inside
+        the limits, and the safe state)."""
+        if not watchless:
+            self._check_watch(what)
         st = await self.status(0)
         if not st.connected:
             raise AlpacaException(
@@ -1474,7 +1514,7 @@ class PWIMount:
     async def park(self) -> None:
         if self.park_state == "parked" and await self.at_park():
             return
-        st = await self._ready("Park")
+        st = await self._ready("Park", watchless=True)
         cfg = self.config
         mech = await self._place_azimuth(st, cfg.park_az % 360.0, "Park")
         if st.tracking:
@@ -1673,6 +1713,10 @@ class PWIMount:
             "watch_stops": self.watch_stops,
             "watch_glitches": self.watch_glitches,
             "watch_suspended": self.watch_suspended,
+            # The limit watch's own health: "running", "not started", or
+            # "dead: ..."; watch_error says why motion is refused (None: it is not).
+            "watch_state": self.watch_state,
+            "watch_error": self.watch_down(),
             "homed": self.is_homed(st),
             "homed_here": sorted(self.homed_here),
             "home_record": sorted(self.home_record.axes(st)),
@@ -1829,8 +1873,9 @@ class PWIMount:
             vm = (mech - ref[2]) / dt if mech is not None and ref[2] is not None else 0.0
             return (alt - ref[1]) / dt, vm
 
-        while True:
-            await asyncio.sleep(cfg.watch_interval)
+        async def step() -> None:
+            # One read and its verdict. ``return`` ends this read early.
+            nonlocal confirmed
             if self._model_due and self.models:
                 with contextlib.suppress(PWIError):
                     await self.check_model()
@@ -1839,7 +1884,7 @@ class PWIMount:
             except PWIError:
                 hist.clear()
                 confirmed = False
-                continue
+                return
             await self._check_stall(st)
             why = self._watch_suspend_reason(st)
             if why != self.watch_suspended:
@@ -1866,10 +1911,10 @@ class PWIMount:
                 # Speeds start afresh once the frame is the sky's again.
                 hist.clear()
                 confirmed = False
-                continue
+                return
             t, alt, mech = self._st_at, st.alt_deg, st.az_mech_deg
             if hist and t - hist[-1][0] <= 1e-3:
-                continue  # the same read again
+                return  # the same read again
             v1, vm1 = rates(t, alt, mech, hist[-1]) if hist else (0.0, 0.0)
             if abs(v1) > glitch or abs(vm1) > glitch:
                 # Measure the next read from scratch: this one is not motion.
@@ -1884,7 +1929,7 @@ class PWIMount:
                 keep(t, st, None, (v1, vm1), "bad read, skipped")
                 hist.clear()
                 confirmed = False
-                continue
+                return
             fast = max(abs(v1), abs(vm1)) > cfg.track_speed_max
             confirmed = confirmed and fast
             if hist and fast and not confirmed and not self._commanded_motion():
@@ -1894,9 +1939,9 @@ class PWIMount:
                     st2 = await self.status(0)
                 except PWIError:
                     hist.clear()
-                    continue
+                    return
                 if self._st_at - t <= 1e-3:
-                    continue  # no fresh read to be had
+                    return  # no fresh read to be had
                 t2, alt2, mech2 = self._st_at, st2.alt_deg, st2.az_mech_deg
                 v2, vm2 = rates(t2, alt2, mech2, hist[-1])
                 if max(abs(v2), abs(vm2)) <= cfg.track_speed_max:
@@ -1912,12 +1957,12 @@ class PWIMount:
                     keep(t, st, None, (v1, vm1), "suspect, read again")
                     keep(t2, st2, None, (v2, vm2), "re-read: no motion")
                     hist.append((t2, alt2, mech2))
-                    continue
+                    return
                 if abs(v2) > glitch or abs(vm2) > glitch:
                     self.watch_glitches += 1
                     keep(t2, st2, None, (v2, vm2), "re-read bad, skipped")
                     hist.clear()
-                    continue
+                    return
                 keep(t, st, None, (v1, vm1), "suspect, read again")
                 # Confirmed: the re-read is this sample (the first stays
                 # out of the speeds; it may be the one that was wrong), and
@@ -1928,7 +1973,7 @@ class PWIMount:
             hist.append((t, alt, mech))
             if ref is None:
                 keep(t, st, None, None, "first read")
-                continue  # one read is no speed
+                return  # one read is no speed
             v, vm = rates(t, alt, mech, ref)
             # A mount that has stopped (the last interval) coasts nowhere,
             # whatever the interval before it saw (a slew just ended on its
@@ -1979,6 +2024,45 @@ class PWIMount:
                 log.error("%s", history)
                 with contextlib.suppress(PWIError):
                     await self._send(self.pwi.stop, "stop (limit watch)")
+
+        self.watch_state = "running"
+        errors = 0  # unexpected exceptions in a row
+        failing_since: float | None = None
+        logged_at = -1e9
+        while True:
+            await asyncio.sleep(cfg.watch_interval)
+            try:
+                await step()
+            except Exception as exc:
+                # A bug or an unexpected read must not end the watch (it
+                # would leave the server moving the mount unwatched): log
+                # it, measure afresh, back off a little and read again.
+                errors += 1
+                now = time.monotonic()
+                if failing_since is None:
+                    failing_since = now
+                if errors == 1 or now - logged_at >= 60.0:
+                    logged_at = now
+                    log.exception(
+                        "limit watch: unexpected error (%d in a row); carrying on", errors
+                    )
+                hist.clear()
+                confirmed = False
+                grace = max(WATCH_ERROR_GRACE, 10 * cfg.watch_interval)
+                if self.watch_failing is None and now - failing_since >= grace:
+                    self.watch_failing = (
+                        f"limit watch failing for {now - failing_since:.0f} s"
+                        f" ({errors} errors in a row, latest {exc!r})"
+                    )
+                    log.critical("%s: motion refused until it reads again", self.watch_failing)
+                await asyncio.sleep(cfg.watch_interval)
+            else:
+                if failing_since is not None:
+                    log.warning("limit watch: reading again after %d error(s)", errors)
+                    if self.watch_failing is not None:
+                        log.critical("limit watch recovered: motion allowed again")
+                    self.watch_failing = None
+                errors, failing_since = 0, None
 
     # -- focuser ----------------------------------------------------------------------
 
@@ -2127,6 +2211,7 @@ class PWIServer(ThreadingHTTPServer):
         self._http_thread: threading.Thread | None = None
         self._discovery: _Discovery | None = None
         self._watch: concurrent.futures.Future | None = None
+        self._stopping = False
         self.mount: PWIMount = self._run_sync(self._build())
         self.mount.unhomed_ok = config.allow_unhomed_moves and allow_unhomed
         if self.mount.unhomed_ok:
@@ -2633,15 +2718,37 @@ class PWIServer(ThreadingHTTPServer):
         self._http_thread.start()
         if self.config.watch_interval > 0:
             self._watch = asyncio.run_coroutine_threadsafe(self.mount.watch(), self._loop)
+            self._watch.add_done_callback(self._watch_ended)
         if self.config.discovery_port is not None:
             host = self.server_address[0]
             self._discovery = _Discovery(host, self.config.discovery_port, self.server_address[1])
             self._discovery.start()
         return self
 
+    def _watch_ended(self, fut: concurrent.futures.Future) -> None:
+        """The limit watch's task ended. Only :meth:`stop` may end it: any
+        other end (an exception that escaped it, a return) leaves the mount
+        unwatched, so every new motion command is refused from now on."""
+        if self._stopping:
+            return
+        if fut.cancelled():
+            why = "cancelled"
+        elif fut.exception() is not None:
+            why = f"ended by {fut.exception()!r}"
+        else:
+            why = "returned"
+        self.mount.watch_state = f"dead: {why}"
+        log.critical(
+            "LIMIT WATCH ENDED (%s) while the server runs: nothing stops a slew leaving the"
+            " limits; motion commands are refused until the PWI server is restarted",
+            why,
+            exc_info=fut.exception() if not fut.cancelled() else None,
+        )
+
     def stop(self) -> None:
         if not self._loop.is_running():
             return  # stopped already: a second stop would wait on a dead loop
+        self._stopping = True
         if self._discovery is not None:
             self._discovery.stop()
         if self._watch is not None:

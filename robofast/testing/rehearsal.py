@@ -1899,7 +1899,11 @@ class Rehearsal(SimulatedNight):
             watch.cancel()
             with contextlib.suppress(BaseException):
                 await watch
-        o.why_end = ender.why or "the sequencer stopped"
+        o.why_end = ender.why
+        if not o.why_end and seq.timeline.events("plan_exhausted", SEQUENCER):
+            # The dispatch scheduler's own end of the night (as production's).
+            o.why_end = "the dispatch plan ended the night (morning twilight)"
+        o.why_end = o.why_end or "the sequencer stopped"
         o.statuses = {
             c.id: str(c.status) for g in dispatch.groups.values() for c in g.configurations()
         }

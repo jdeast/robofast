@@ -292,7 +292,10 @@ async def test_a_real_night_rehearsal_with_requests_and_calibrations(tmp_path):
     assert not problems, "\n".join(problems)
     assert outcome.statuses["RV1-c"] == "COMPLETED" and outcome.statuses["IMG1-c"] == "COMPLETED"
     assert "ARC1-c" not in outcome.statuses
-    assert outcome.why_end.startswith("the rehearsal's end")  # twilight, not "all done"
+    # At morning twilight (the rehearsal's end or the dispatch plan's own), not "all done".
+    assert outcome.why_end.startswith(("the rehearsal's end", "the dispatch plan ended")), (
+        outcome.why_end
+    )
     assert outcome.calibrations["evening"].startswith("skipped")  # the Sun was down
     assert outcome.calibrations["morning"] == "done"
     kinds = [r["kind"] for r in outcome.runs["morning"].spectrum_records]

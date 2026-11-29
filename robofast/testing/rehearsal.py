@@ -1353,7 +1353,14 @@ class Rehearsal(SimulatedNight):
         if r.catalog_guide is not None:
             start = self.clock()
             if r.requests is not None:
-                targets = request_targets(rehearsal_requests(r.requests, r.active)[0])
+                # Only those up during the night (a request file lists the
+                # whole season): fewer catalog fields to fetch.
+                targets = observable(
+                    request_targets(rehearsal_requests(r.requests, r.active)[0]),
+                    start,
+                    self._night_end(start),
+                    ignore_twilight=r.ignore_twilight,
+                )
             else:
                 targets = observable(
                     catalog(),

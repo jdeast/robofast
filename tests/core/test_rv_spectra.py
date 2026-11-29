@@ -727,6 +727,23 @@ async def test_dispatch_one_spectrum_at_a_time_and_busy_telescopes_are_not_fed()
     assert "spectrograph in use by t1" in cands["rv2-r"].reasons
 
 
+async def test_dispatch_feeds_a_spectrum_only_from_telescopes_whose_azimuth_window_allows():
+    """A telescope with an azimuth window (``min_az``/``max_az``; the
+    rehearsal's --az-window) does not feed a spectrum on a target outside it,
+    nor lead one; a telescope without the window still takes it."""
+    from .test_dispatch import make
+
+    both = ["imager", "spectrograph"]
+    limits = {
+        "t1": tlimits(instruments=both),
+        "t2": tlimits(instruments=both, min_az=180.0, max_az=300.0),  # west only
+    }
+    d = make([_rv_group("rv", ha=-1.0)], limits=limits, instruments=KIWISPEC)  # east
+    assert any("azimuth" in r for r in {c.request.id: c for c in d.evaluate("t2")}["rv-r"].reasons)
+    lead = await d.next_observation("t1")
+    assert lead.spectrum["feed"] == ["t1"]
+
+
 def _img_group():
     from .test_dispatch import group
 

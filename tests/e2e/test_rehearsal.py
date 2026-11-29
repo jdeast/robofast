@@ -188,3 +188,115 @@ async def test_a_rehearsal_with_an_external_kiwispec_and_catalog_guiding(tmp_pat
         log = (out / f"guider_{name}.log").read_text()
         assert "target_in_catalog': True" in log, name
     assert outcome.why_end == "every request done"
+
+
+async def test_a_real_night_rehearsal_with_requests_and_calibrations(tmp_path):
+    """A real night (docs/demo.md): real request groups (``--requests``:
+    their own exposure times; the filter dropped, the lamp group skipped),
+    the night until morning twilight (not "every request done"), then the
+    morning calibrations (the Sun above -12) with only dark frames (the
+    plan's ThAr skipped), then the end action and the morning report."""
+    from robofast import sky
+    from robofast.testing.rehearsal import MINERVA
+
+    out = Path(os.environ.get("ROBOFAST_E2E_OUT") or tmp_path) / "rehearsal-real-night"
+    out.mkdir(parents=True, exist_ok=True)
+    # 05:30 MST: about 23 minutes before morning twilight (-12 deg).
+    start = datetime(2026, 11, 10, 12, 30, tzinfo=UTC)
+    lst = sky.sky_now(MINERVA, start).lst_hours
+
+    def group(gid, type_, ic, **request):
+        cfg = {
+            "id": f"{gid}-c",
+            "type": type_,
+            "target": {"type": "ICRS", "name": gid, "ra": lst * 15.0, "dec": 10.0},
+            "instrument_configs": [ic],
+        }
+        if type_ != "SPECTRUM":
+            cfg["instrument_type"] = "imager"
+        return {
+            "id": gid,
+            "ipp_value": 5.0,
+            "observation_type": "NORMAL",
+            "requests": [{"id": f"{gid}-r", "configurations": [cfg], **request}],
+        }
+
+    requests = out / "requests.json"
+    requests.write_text(
+        json.dumps(
+            {
+                "groups": [
+                    group("RV1", "SPECTRUM", {"exposure_time": 2.0, "exposure_count": 1}),
+                    group(
+                        "IMG1",
+                        "EXPOSE",
+                        {
+                            "exposure_time": 0.5,
+                            "exposure_count": 2,
+                            "optical_elements": {"filter": "V"},
+                        },
+                        location={"telescope": "t1"},
+                    ),
+                    group(
+                        "ARC1",
+                        "ARC",
+                        {
+                            "exposure_time": 1.0,
+                            "exposure_count": 1,
+                            "optical_elements": {"lamp": "thar"},
+                        },
+                    ),
+                ]
+            }
+        )
+    )
+    calibration = {
+        "type": "calibration",
+        "biases": 1,
+        "darks": [[0.2, 1]],
+        "spectrograph": [
+            {"kind": "bias", "exptime": 0, "n": 1},
+            {"kind": "thar", "exptime": 1, "n": 1},
+            {"kind": "dark", "exptime": 0.5, "n": 1},
+        ],
+    }
+    from robofast.testing.rehearsal import load_requests
+
+    servers = []
+    real, mounts = {}, {}
+    for name in ("t1", "t2"):
+        mount, _, srvs = serve_real(name)
+        servers += srvs
+        mounts[name] = mount
+        ep = Endpoint.parse(f"{srvs[0].address}/0")
+        real[name] = RealTelescope(ep, Endpoint.parse(f"{srvs[1].address}/0"), ep, ep)
+    settings = RehearsalSettings(
+        real=real,
+        end_action=EndAction.parse("leave"),
+        duration=None,
+        console_port=None,
+        idle_poll=1.0,
+        start=start,
+        scale=10.0,
+        requests=load_requests(requests),
+        calibration=calibration,
+        sources={"requests": str(requests), "calibration": "test"},
+    )
+    try:
+        outcome = await rehearse(out, settings)
+    finally:
+        for s in servers:
+            s.stop()
+    print(summary(outcome))
+    problems = check(outcome)
+    assert not problems, "\n".join(problems)
+    assert outcome.statuses["RV1-c"] == "COMPLETED" and outcome.statuses["IMG1-c"] == "COMPLETED"
+    assert "ARC1-c" not in outcome.statuses
+    assert outcome.why_end.startswith("the rehearsal's end")  # twilight, not "all done"
+    assert outcome.calibrations["evening"].startswith("skipped")  # the Sun was down
+    assert outcome.calibrations["morning"] == "done"
+    kinds = [r["kind"] for r in outcome.runs["morning"].spectrum_records]
+    assert kinds == ["bias", "dark"]
+    assert outcome.report is not None and outcome.report.exists()
+    for mount in mounts.values():
+        assert mount.parks == 0 and mount.unparks_sent == 0 and not mount.Tracking

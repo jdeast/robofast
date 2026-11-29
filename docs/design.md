@@ -1115,6 +1115,7 @@ support is often worse. So:
 | `fault_unreadable_grace` | 15 s | a fault channel unreadable this long counts as faulted: revokes the lease and closes. Until then no new lease is granted; a fault the enclosure reports acts at once |
 | `shutter_error_backoff` | 30 min | no reopen after a shutter error, so a broken shutter is not cycled |
 | `min_alt`, `max_alt` | 21°, 83° | per-telescope altitude limits (legacy MINALT, MAXALT) |
+| `min_az`, `max_az` | 0°, 360° (none) | per-telescope azimuth window (dispatch): a light configuration's target must stay inside it for the whole visit; `min_az` > `max_az` is a window through north. The hardware rehearsal sets it from `--az-window` (docs/demo.md) |
 | `max_sun_alt` | -12° | observe light frames only with the Sun below this (legacy HORIZON) |
 | `min_moon_sep` | 10° | Moon separation limit (legacy MINMOONSEP) |
 | `w_setting`, `w_airmass`, `w_cadence` | 1, 1, 1 | dispatch score weights (section 3.7) |

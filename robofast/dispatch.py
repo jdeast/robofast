@@ -22,7 +22,9 @@ next observation, and it decides from scratch, RTS2/POCS-style:
    * for each light configuration, at the start, middle and end of its part
      of the visit: altitude within the telescope's ``[min_alt, max_alt]``,
      airmass at most ``max_airmass``; hour angle within ``[min_ha, max_ha]``
-     at its start and end; and the Moon at least ``min_moon_sep`` away
+     at its start and end; azimuth within the telescope's ``[min_az,
+     max_az]`` (if it has an azimuth window) at the start, middle and end;
+     and the Moon at least ``min_moon_sep`` away
      (a configuration's ``min_lunar_distance``) and, if the configuration
      sets ``max_lunar_phase``, at most that fraction illuminated; if it
      sets ``max_seeing``, the seeing now (the plan's seeing source,
@@ -288,6 +290,14 @@ class TelescopeLimits:
     #: Hour angle limits, hours.
     min_ha: float = -12.0
     max_ha: float = 12.0
+    #: Azimuth window, deg (N through E): every light configuration's
+    #: target must stay within ``min_az..max_az`` at the start, middle and
+    #: end of its part of the visit (a mount that may only point there, e.g.
+    #: one whose cable wrap or a neighbour limits it). ``min_az`` greater
+    #: than ``max_az`` is a window through north (e.g. 300..60). The default
+    #: 0..360 is no limit.
+    min_az: float = 0.0
+    max_az: float = 360.0
     #: M3 ports it can select (the sequencer's ``port_action``); a
     #: configuration naming another port is not for this telescope.
     ports: list[str] = field(default_factory=list)
@@ -318,7 +328,25 @@ class TelescopeLimits:
         limits = cls(**d)
         if limits.min_alt >= limits.max_alt or limits.min_ha >= limits.max_ha:
             raise ValueError(f"{what}: empty altitude or hour-angle range")
+        if not (
+            0.0 <= limits.min_az <= 360.0
+            and 0.0 <= limits.max_az <= 360.0
+            and limits.min_az != limits.max_az
+        ):
+            raise ValueError(f"{what}: min_az, max_az must be distinct, in 0..360 deg")
         return limits
+
+    @property
+    def az_limited(self) -> bool:
+        """It has an azimuth window (not the whole 0..360)."""
+        return not (self.min_az == 0.0 and self.max_az == 360.0)
+
+    def az_inside(self, az: float) -> bool:
+        """``az`` (deg) is inside the azimuth window."""
+        az %= 360.0
+        if self.min_az <= self.max_az:
+            return self.min_az <= az <= self.max_az
+        return az >= self.min_az or az <= self.max_az  # through north
 
 
 @dataclass
@@ -1525,6 +1553,16 @@ class DispatchScheduler:
             lst1 = sky_now.lst_hours + (t1 - sky_now.when).total_seconds() / 3600.0 / sky.SIDEREAL
             ha0 = sky.hour_angle(lst0, c.target.ra_hours)
             ha1 = ha0 + (lst1 - lst0)
+            if limits.az_limited:
+                azs = [
+                    sky.azimuth(ha, c.target.dec_deg, self.site.latitude)
+                    for ha in (ha0, (ha0 + ha1) / 2.0, ha1)
+                ]
+                if not all(math.isfinite(a) and limits.az_inside(a) for a in azs):
+                    shown = ", ".join(f"{a:.1f}" for a in azs)
+                    cand.reasons.append(
+                        f"{name}: azimuth {shown} outside [{limits.min_az:g}, {limits.max_az:g}]"
+                    )
             # (The full range [-12, 12] is no limit, even across the wrap.)
             if (ha_lo > -12.0 or ha_hi < 12.0) and not (ha_lo <= ha0 and ha1 <= ha_hi):
                 cand.reasons.append(

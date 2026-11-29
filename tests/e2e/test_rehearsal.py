@@ -205,7 +205,7 @@ async def test_a_real_night_rehearsal_with_requests_and_calibrations(tmp_path):
     start = datetime(2026, 11, 10, 12, 30, tzinfo=UTC)
     lst = sky.sky_now(MINERVA, start).lst_hours
 
-    def group(gid, type_, ic, **request):
+    def group(gid, type_, ic, priority=1.0, **request):
         cfg = {
             "id": f"{gid}-c",
             "type": type_,
@@ -216,7 +216,7 @@ async def test_a_real_night_rehearsal_with_requests_and_calibrations(tmp_path):
             cfg["instrument_type"] = "imager"
         return {
             "id": gid,
-            "ipp_value": 5.0,
+            "ipp_value": priority,
             "observation_type": "NORMAL",
             "requests": [{"id": f"{gid}-r", "configurations": [cfg], **request}],
         }
@@ -226,7 +226,7 @@ async def test_a_real_night_rehearsal_with_requests_and_calibrations(tmp_path):
         json.dumps(
             {
                 "groups": [
-                    group("RV1", "SPECTRUM", {"exposure_time": 2.0, "exposure_count": 1}),
+                    group("RV1", "SPECTRUM", {"exposure_time": 2.0, "exposure_count": 1}, 10.0),
                     group(
                         "IMG1",
                         "EXPOSE",

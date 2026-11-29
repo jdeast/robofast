@@ -1809,6 +1809,7 @@ class Rehearsal(SimulatedNight):
             f" (at most {bound / 60:.0f} min)"
         )
         seq = self._build(tag, entry)
+        n_errors = len(o.errors)
         try:
             await self._run(seq, bound)
         except Exception as exc:
@@ -1816,6 +1817,10 @@ class Rehearsal(SimulatedNight):
             o.errors.append(f"{tag} calibrations failed: {exc!r}")
             log.exception("%s calibrations failed", tag)
             self._note(f"WARNING: {tag} calibrations failed ({exc!r}); going on")
+            return
+        if len(o.errors) > n_errors:  # _run's bound: cut short
+            o.calibrations[tag] = f"failed: {o.errors[-1]}"
+            self._note(f"WARNING: {tag} calibrations {o.calibrations[tag]}; going on")
             return
         o.calibrations[tag] = "done"
         self._note(f"{tag} calibrations done")

@@ -191,9 +191,7 @@ async def test_an_az_window_sends_an_eastern_target_to_the_other_telescope(tmp_p
 
     def at(gid: str, ha: float) -> dict:
         g = _expose(gid)
-        g["requests"][0]["configurations"][0]["target"].update(
-            ra=(lst - ha) % 24 * 15, dec=10.0
-        )
+        g["requests"][0]["configurations"][0]["target"].update(ra=(lst - ha) % 24 * 15, dec=10.0)
         g["requests"][0]["configurations"][0]["instrument_configs"] = [
             {"exposure_time": 60.0, "exposure_count": 1}
         ]
@@ -356,3 +354,21 @@ def test_the_command_line_has_the_real_night_flags(capsys):
     text = capsys.readouterr().out
     for flag in ("--requests", "--dispatch", "--calibration", "--duration"):
         assert flag in text
+
+
+async def test_a_calibration_run_cut_short_by_its_bound_is_a_failure(tmp_path):
+    cal = _write(tmp_path / "cal.json", EVERYTHING)
+    settings = reh.settings_from_args(_args(calibration=str(cal)))
+    settings.start, settings.scale = AFTERNOON, 3600.0
+
+    class Slow(_Staged):
+        async def _run(self, seq, timeout):
+            if seq == "morning":  # as SimulatedNight._run on its bound
+                self.outcome.errors.append(f"sequencer run morning still running after {timeout} s")
+
+    night = Slow(tmp_path / "out", settings)
+    night.aqawan_sim = type("A", (), {"log": []})()
+    night.kiwi_sim = None
+    await night.run()
+    assert night.outcome.calibrations["evening"] == "done"
+    assert night.outcome.calibrations["morning"].startswith("failed: sequencer run morning")

@@ -113,6 +113,39 @@ it set, an unknown camera temperature still refuses another device's
 cycle, so a cooled CCD on a shared outlet is never cut off cold. The PDU
 server adds its own guards (below).
 
+**"A night" is the whole observing night, not one sequencer run.** The
+night is several sequencer processes (`deploy/robofast-sequencer@.service`:
+the evening calibrations, the night, its restarts after a crash, the
+morning calibrations by `robofast-calibrations@.service`), and each starts
+with a fresh ladder. The sequencer keeps the night's decisions in its
+**night state file** (`night_state` in the enclosure config; default
+`<sequencer name>-night-state.json` next to `status_file`;
+`robofast/night_state.py`), written as each is made and read at the start
+of every run of the same night:
+
+* the power cycles per device (`max_powercycles` and `min_interval` count
+  them all, whichever run made them);
+* a telescope that **gave up** for the night stays out (it is still parked
+  by the startup cleanup, and its state stays `gave_up` in the status
+  snapshot);
+* a camera **disabled** for the night stays disabled: the plan is told at
+  the start, its cooler is not touched, and its cleanup does not fail the
+  telescope when it does not answer;
+* the incident numbers go on (`t2-camera-2` after the evening's
+  `t2-camera-1`), and the agent runs (`max_per_night`) and the faults
+  already escalated count across the runs.
+
+The file names its night (the frames' night name, robofast/clock.py: a
+night runs from noon to noon local time by default); another night's file
+is ignored, so everything resets at the next night. Each run logs
+`night_state` (what it found) and, per telescope it applies to,
+`night_state_restored`. A restored decision does not make the run exit 3
+("needs an operator"): the run that made it did. MINERVA dry run
+2026-11-29: T2's camera ladder (reconnect, `powercycle` of `inst`) was
+exhausted in the evening calibrations and the camera disabled for the
+night; the morning calibrations, a new process, had forgotten it, tried the
+camera again and power-cycled its outlet a second time that night.
+
 A PWI that died or was restarted (MINERVA T1, 2026-11-06: Windows Task
 Scheduler closed PWI2) is the ladder `["reconnect", "restart", "home"]`:
 reconnect fails (PWI does not answer), the restart hook starts PWI again
@@ -275,7 +308,7 @@ Many hardware faults cannot be fixed remotely, by an agent or a person
 and observing on with the others stays the fallback.
 
 **Rate limits.** At most `max_per_night` (2) agent runs per device per
-night (the sequencer runs one night per process). A fault that comes back
+night (every run of the night: the night state file, above). A fault that comes back
 after the agent "fixed" it (the same device and error, numbers ignored)
 is not escalated again: the telescope is dropped and the summary says so.
 Each incident gets one summary; the notifier deduplicates by alarm id and

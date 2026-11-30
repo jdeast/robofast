@@ -87,7 +87,10 @@ A quiet ``escalate_window`` resets it.
 Power cycling is guarded: only outlets the policy names (and the PDU
 server marks ``cycle``: never the enclosure controller, the weather
 station, the network or anything else the safety path needs), at most
-``max_powercycles`` a night and once per ``min_interval`` s, and only with
+``max_powercycles`` a night and once per ``min_interval`` s (counted over
+the whole night, every sequencer run of it: the evening calibrations, the
+night, its restarts and the morning calibrations; robofast/night_state.py;
+MINERVA dry run 2026-11-29), and only with
 the telescope parked (``requires_parked``; the telescope's own outlet also
 when PWI is connected and reports an axis disabled -- a drive fault, which
 the cycle clears -- and the mount, stopped, holds still: ``fault_still_time``,
@@ -382,6 +385,11 @@ class RecoveryLadder:
         self.last_failure: dict[str, float] = {}
         self.cycles: dict[str, list[float]] = {}
         self.history: list[RecoveryResult] = []
+        #: Called with the device kind as each power cycle is counted (before
+        #: the PDU is asked): the sequencer keeps the night's count in its
+        #: night state file (robofast/night_state.py), so the next run of
+        #: the night (the morning calibrations, a restart) honours it.
+        self.on_cycle: Callable[[str], None] | None = None
 
     @classmethod
     def from_config(cls, telescope: str, d: dict[str, Any], **kw: Any) -> RecoveryLadder:
@@ -405,6 +413,13 @@ class RecoveryLadder:
         escalation brought it back)."""
         self.level.pop(kind, None)
         self.last_failure.pop(kind, None)
+
+    def restore_cycles(self, kind: str, ages: list[float]) -> None:
+        """Tonight's earlier power cycles of ``kind``, ``ages`` s ago (an
+        earlier run of the night: robofast/night_state.py): they count
+        towards ``max_powercycles`` and ``min_interval`` as this run's own."""
+        now = self.clock()
+        self.cycles[kind] = sorted(now - max(0.0, float(a)) for a in ages)
 
     async def verify(self, kind: str, *, reconnect, probe, call=None) -> None:
         """Check ``kind`` answers and (a PWI telescope) is usable, as after a
@@ -757,6 +772,11 @@ class RecoveryLadder:
             self.event("recovery_pwi_stop", device=kind, output=out[-200:])
         try:
             self.cycles.setdefault(kind, []).append(self.clock())
+            if self.on_cycle is not None:
+                try:
+                    self.on_cycle(kind)
+                except Exception:  # keeping the count must not stop the rung
+                    log.exception("%s %s: recording the power cycle", self.telescope, kind)
             await self.pdu(str(pc["pdu"])).cycle(
                 int(pc["switch"]), action=str(pc.get("action", POWERCYCLE_ACTION))
             )

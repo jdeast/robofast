@@ -256,7 +256,34 @@ its camera; any such observation that still comes (kinds whose
 ``camera`` is True, or any exposure on it) is reported ``unsupported``.
 Spectra (and spectrograph calibrations) need only the guide camera and the
 spectrograph, so the telescope goes on feeding them. Every telescope is
-told its camera is available at the start of the night.
+told its camera is available at the start of the night. A disabled camera
+is not exposing for robofast: its cleanup (``_make_ready`` after an
+``unsupported``, a generation's cleanup) tries to abort it, but a camera
+that does not answer is no error of the telescope's (MINERVA dry run
+2026-11-29: the calibration plan's next dark on T2, unsupported, then made
+the telescope "fail" on its silent camera, climb the camera's ladder again
+and give up).
+
+The night's decisions
+---------------------
+A night is several sequencer runs (deploy/robofast-sequencer@.service: the
+evening calibrations, the night, a restart after a crash, the morning
+calibrations), each a new :class:`Sequencer`. With a ``night_state``
+(:class:`~robofast.night_state.NightState`; the service's ``night_state``
+file), what one run decided for the night holds in the next: a telescope
+that gave up stays given up, a disabled camera stays disabled (the plan is
+told at the start; its cooler is not touched), the recovery ladders' power
+cycles count towards ``max_powercycles`` and ``min_interval`` (and the
+incidents and escalation agent runs towards theirs) across the runs. A run
+reads it at its start (``night_state_restored`` per telescope it applies to)
+and writes it as each decision is made. Another night's file is ignored:
+everything resets at the next night (the night rule of the frames).
+:attr:`Sequencer.needs_operator` counts only this run's own decisions: a
+restored one was reported by the run that made it (and stays in the status
+snapshot: ``gave_up``, ``camera_disabled``). MINERVA dry run 2026-11-29: T2's
+camera, disabled in the evening calibrations after its one allowed power
+cycle, was tried again in the morning calibrations, and its outlet cycled
+a second time.
 
 Config-defined sequences
 ------------------------
@@ -321,6 +348,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
@@ -352,6 +380,7 @@ from robofast.instruments import SpectrographBusy, SpectrographError, Spectrogra
 from robofast.kinds import OBSERVATION_KINDS, KindRun
 from robofast.lamps import LampSetup, lamps_off, switch_status
 from robofast.modes import ModeGate
+from robofast.night_state import NightState
 from robofast.orbit import Orbit
 from robofast.owner import DeviceError, DeviceOwner, Grant, GrantRevoked, Unsupported
 from robofast.plan import Idle, Observation, PlanProvider, as_plan
@@ -697,6 +726,12 @@ class TelescopeUnit:
     #: Every incident tonight, finished or not (the status snapshot carries
     #: the finished ones' summaries to the console and the notifier).
     incidents: list[Incident] = field(default_factory=list, init=False)
+    #: Incidents opened tonight by earlier runs of the night (module doc,
+    #: "The night's decisions"): this run's are numbered after them.
+    incidents_before: int = field(default=0, init=False)
+    #: Decisions restored from an earlier run of the night (``gave_up``,
+    #: ``camera_disabled``) -> why: not this run's to report.
+    restored: dict[str, str] = field(default_factory=dict, init=False)
     #: Set when an escalation ends: wakes whatever waits for it to rejoin.
     rejoin: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
@@ -920,6 +955,11 @@ class _Spectrum:
             self.pulse()
 
 
+#: Events that record a decision for the night (module doc, "The night's
+#: decisions"): the night state file is written when one is emitted.
+NIGHT_EVENTS = frozenset({"giving_up", "camera_disabled", "incident"})
+
+
 class Sequencer:
     """The sequencer of one enclosure.
 
@@ -949,6 +989,7 @@ class Sequencer:
         clock: Clock | None = None,
         sequences: dict[str, Any] | None = None,
         night_rule: NightRule | None = None,
+        night_state: str | Path | None = None,
     ) -> None:
         units = list(telescopes)
         if telescope is not None or camera is not None:
@@ -1009,6 +1050,13 @@ class Sequencer:
         self._escalations: set[asyncio.Task] = set()
         self._agent_runs: dict[tuple[str, str], int] = {}
         self._faults_escalated: dict[tuple[str, str], str] = {}
+        #: The night's decisions, kept across the night's runs (module doc,
+        #: "The night's decisions"); None: this run's only.
+        self.night_state: NightState | None = None
+        if night_state is not None:
+            self.night_state = NightState(
+                night_state, lambda when: (self.night_rule or NightRule()).name(when), lambda: self.clock()
+            )
         #: Every spectrum and spectrograph calibration frame taken tonight.
         self.spectrum_records: list[dict[str, Any]] = []
         #: Pointing models built tonight (docs/pointing_model.md).
@@ -1225,6 +1273,13 @@ class Sequencer:
 
     def _event(self, what: str, **detail: Any) -> None:
         self.timeline.event(self.name, what, **detail)
+        if what in NIGHT_EVENTS and getattr(self, "night_state", None) is not None:
+            unit = self.units.get(str(detail.get("telescope")))
+            if unit is not None:
+                why = detail.get("reason") or detail.get("error")
+                if why is None and what == "giving_up":
+                    why = f"{detail.get('errors')} errors in a row"
+                self._night_changed(unit, str(why or what))
 
     def alarm(self, telescope: str, text: str) -> None:
         """Raise an alarm about ``telescope`` (status snapshot, console, notifier)."""
@@ -1237,9 +1292,13 @@ class Sequencer:
     @property
     def needs_operator(self) -> bool:
         """Quarantined, or some telescope gave up or had its camera
-        disabled: an operator should look."""
+        disabled in this run: an operator should look. (Restored from an
+        earlier run of the night, module doc "The night's decisions": that
+        run reported it.)"""
         return self.quarantined or any(
-            u.gave_up or u.camera_disabled is not None for u in self.units.values()
+            (u.gave_up and "gave_up" not in u.restored)
+            or (u.camera_disabled is not None and "camera_disabled" not in u.restored)
+            for u in self.units.values()
         )
 
     # -- main loop --------------------------------------------------------
@@ -1257,6 +1316,7 @@ class Sequencer:
             if u.recovery is not None:
                 u.recovery.alarm = lambda text, u=u: self.alarm(u.name, text)
                 u.recovery.event = lambda what, u=u, **kw: self._event(what, telescope=u.name, **kw)
+                u.recovery.on_cycle = lambda kind, u=u: self._night_cycle(u, kind)
             if u.guider is not None and hasattr(u.guider, "on_alarm"):
                 # The guider's forwarded alarms (offset_high: docs/guider.md).
                 u.guider.on_alarm = lambda text, u=u: self.alarm(u.name, text)
@@ -1266,6 +1326,7 @@ class Sequencer:
 
     async def run(self) -> None:
         self._wire_pointing()
+        self._restore_night()
         try:
             await self._run()
         finally:
@@ -1320,7 +1381,7 @@ class Sequencer:
         connection (its ``on_connect``; docs/cooling.md). Once the mode lets
         the sequencer command (not in shadow), before the startup cleanup."""
         for u in self.units.values():
-            if u.cooling is not None:
+            if u.cooling is not None and u.camera_disabled is None:
                 u.camera.on_connect = u.cooling.on_connect
 
     async def _start_cooling(self) -> None:
@@ -1328,7 +1389,11 @@ class Sequencer:
         it starts cooling now rather than at its first frame
         (docs/cooling.md). A camera that does not answer is logged; its
         first command tries again."""
-        units = [u for u in self.units.values() if u.cooling is not None]
+        # Not a camera disabled for the night (module doc, "The night's
+        # decisions"): nothing more is asked of it tonight.
+        units = [
+            u for u in self.units.values() if u.cooling is not None and u.camera_disabled is None
+        ]
 
         async def touch(u: TelescopeUnit) -> None:
             assert u.cooling is not None
@@ -2189,6 +2254,86 @@ class Sequencer:
         )
         self._tell_plan_camera(unit, False, why)
 
+    # -- the night's decisions, across its runs (module doc) -------------------------
+
+    def _restore_night(self) -> None:
+        """Apply what earlier runs of tonight decided (module doc, "The
+        night's decisions"), before anything touches a device."""
+        ns = self.night_state
+        if ns is None:
+            return
+        ns.load()
+        self._event(
+            "night_state",
+            night=ns.night,
+            loaded=ns.loaded,
+            path=str(ns.path),
+            level="warning" if ns.loaded.startswith("unreadable") else "info",
+        )
+        now = self.clock()
+        for name, t in ns.telescopes.items():
+            unit = self.units.get(name)
+            if unit is None or t.empty():
+                continue
+            unit.incidents_before = t.incidents
+            for kind, n in t.agent_runs.items():
+                self._agent_runs[(name, kind)] = n
+            for sig, when in t.faults_escalated.items():
+                self._faults_escalated[(name, sig)] = when
+            if unit.recovery is not None:
+                for kind, times in t.powercycles.items():
+                    unit.recovery.restore_cycles(kind, [(now - w).total_seconds() for w in times])
+            if t.camera_disabled is not None:
+                unit.camera_disabled = unit.restored["camera_disabled"] = t.camera_disabled
+                self._tell_plan_camera(unit, False, t.camera_disabled)
+            if t.gave_up is not None:
+                unit.gave_up = True
+                unit.restored["gave_up"] = t.gave_up
+            self._event(
+                "night_state_restored",
+                telescope=name,
+                night=ns.night,
+                gave_up=t.gave_up,
+                camera_disabled=t.camera_disabled,
+                powercycles={k: len(v) for k, v in t.powercycles.items()},
+                incidents=t.incidents,
+                level="warning" if t.gave_up or t.camera_disabled else "info",
+            )
+            log.warning(
+                "%s: %s: tonight (%s) so far: gave up %s, camera disabled %s, power cycles %s",
+                self.name,
+                name,
+                ns.night,
+                t.gave_up,
+                t.camera_disabled,
+                {k: len(v) for k, v in t.powercycles.items()},
+            )
+
+    def _night_changed(self, unit: TelescopeUnit, why: str = "") -> None:
+        """A decision for the night on ``unit``: keep it (module doc)."""
+        ns = self.night_state
+        if ns is None:
+            return
+        t = ns.telescope(unit.name)
+        if unit.gave_up and t.gave_up is None:
+            t.gave_up = why[:500] or "gave up"
+        if unit.camera_disabled is not None:
+            t.camera_disabled = unit.camera_disabled[:500]
+        t.incidents = max(t.incidents, unit.incidents_before + len(unit.incidents))
+        t.agent_runs = {k: n for (tel, k), n in self._agent_runs.items() if tel == unit.name}
+        t.faults_escalated = {
+            sig: when for (tel, sig), when in self._faults_escalated.items() if tel == unit.name
+        }
+        ns.save()
+
+    def _night_cycle(self, unit: TelescopeUnit, kind: str) -> None:
+        """The recovery ladder counted a power cycle of ``unit``'s ``kind``."""
+        ns = self.night_state
+        if ns is None:
+            return
+        ns.telescope(unit.name).powercycles.setdefault(kind, []).append(self.clock())
+        ns.save()
+
     def _tell_plan_camera(self, unit: TelescopeUnit, available: bool, why: str) -> None:
         hook = getattr(self.plan, "set_camera_available", None)
         if hook is None:
@@ -2325,7 +2470,8 @@ class Sequencer:
         assert ladder is not None
         kind = result.device
         pol = ladder.escalation(kind)
-        inc = Incident(unit.name, kind, len(unit.incidents) + 1, error, list(result.tried))
+        number = unit.incidents_before + len(unit.incidents) + 1
+        inc = Incident(unit.name, kind, number, error, list(result.tried))
         unit.incidents.append(inc)
         key = (unit.name, kind)
         sig = (unit.name, fault_signature(kind, error))
@@ -2347,6 +2493,7 @@ class Sequencer:
         else:
             self._agent_runs[key] = runs + 1
             self._faults_escalated[sig] = inc.started
+            self._night_changed(unit)
             inc.agent = "running"
             unit.escalation = inc
             # Out of the plan until the agent ends (it wakes the waits sooner).
@@ -4756,9 +4903,22 @@ class Sequencer:
         self._event("guiding_stopped", gen=report.generation, telescope=name, why="cleanup")
 
     async def _cleanup_camera(self, name: str, cam: Grant, report: CleanupReport) -> None:
+        unit = self.units.get(name)
+        disabled = unit is not None and unit.camera_disabled is not None
         try:
             state = await cam.get("CameraState")
         except DeviceError as exc:
+            if disabled:
+                # Disabled for the night (module doc): nothing has been started
+                # on it since, and its silence is no error of the telescope's
+                # (MINERVA dry run 2026-11-29).
+                self._event(
+                    "cleanup_camera_disabled",
+                    gen=report.generation,
+                    telescope=name,
+                    error=str(exc)[:200],
+                )
+                return
             report.errors.append(f"{name}: camera state: {exc}")
             state = None  # unknown: abort anyway
         if state == CAMERA_IDLE:

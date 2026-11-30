@@ -162,6 +162,12 @@ UMask=0027
 | `robofast-sequencer@.timer` | starts that enclosure's sequencer every afternoon (14:00 local, `Persistent=true`) | `systemctl enable --now robofast-sequencer@aqawan1.timer` |
 | `robofast-sequencer@.service` | templated: one night: evening calibrations while the Sun is up, wait for the Sun, the night, exit at dawn. Restarted on failure, not after exit 3 (needs an operator) or 0. Started by the timer; **do not enable it**, only the timer | (by the timer; `systemctl start` by hand) |
 | `robofast-calibrations@.service` | templated oneshot: morning calibrations, started by the sequencer's `OnSuccess=` after a dawn exit | (by the sequencer) |
+
+The evening calibrations, the night (and its restarts) and the morning
+calibrations share the night's decisions (telescopes given up, cameras
+disabled, power cycles used) through the sequencer's night state file:
+`night_state` in the enclosure config, by default next to `status_file`
+(`/var/lib/robofast`), writable by the sequencer's user (docs/recovery.md).
 | `robofast-request-api.service` | the request API on loopback, behind the TLS proxy | `systemctl enable --now robofast-request-api` |
 | `robofast-console.service` | the observer console on loopback, behind the TLS proxy | `systemctl enable --now robofast-console` |
 | `robofast-notifier.service` | the alarm notifier (`docs/notifier.md`); its secrets by `LoadCredential=` | `systemctl enable --now robofast-notifier` |

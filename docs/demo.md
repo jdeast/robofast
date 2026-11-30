@@ -28,7 +28,7 @@ directory as the `rv-night` artifact.
 | T1, T2 | the telescopes `aqawan1.json` names (`NightSettings.telescopes`, the one place they come from): fake mounts served over Alpaca; simulated star-field imagers on simulated focusers (autofocus and imaging) |
 | guiders | one real guider service per telescope (`robofast.guider.service`, child processes): simulated FAU camera, tip/tilt and backlight |
 | KiwiSpec | the spectrograph PC simulator and the real KiwiSpec service (`kiwispec_service`, a child process) |
-| sequencer | the real sequencer service (`sequencer_service.build` and `run`) on `aqawan1.json`. It runs three times, as `deploy/robofast-sequencer@.service` does: evening calibrations, the night (the dispatch plan of `dispatch.example.json`, with autofocus triggers and the console's `operator_control`), and morning calibrations |
+| sequencer | the real sequencer service (`sequencer_service.build` and `run`) on `aqawan1.json`. It runs three times, as `deploy/robofast-sequencer@.service` does: evening calibrations, the night (the dispatch plan of `dispatch.example.json`, with autofocus triggers and the console's `operator_control`), and morning calibrations, sharing the night's decisions (telescopes given up, cameras disabled, power cycles) through its night state file in the output directory (docs/recovery.md) |
 
 One simulated clock (`clock.json` in `--out`, `robofast/clock.py`)
 gives every process its time: the scheduler, the sequencer (FITS times and

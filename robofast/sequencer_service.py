@@ -132,6 +132,13 @@ and optionally:
   JSON file every ``status_interval`` seconds (default 5), atomically. The
   request API (:mod:`robofast.request_api`) reads it; a snapshot older
   than its ``max_age`` means the sequencer is not running.
+* ``night_state`` -- the night's decisions, kept across the night's runs
+  (the evening calibrations, the night, a restart, the morning
+  calibrations; :mod:`robofast.night_state`): telescopes that gave up,
+  cameras disabled, the recovery ladders' power cycles, incidents.
+  Relative to the config file. Default: ``<sequencer name>-night-state.json``
+  next to ``status_file`` (none without one); ``false``: each run keeps
+  its own (as before 2026-11-30).
 
 ``sequencer`` holds :class:`~robofast.sequencer.SequencerConfig` fields.
 ``plan`` is a plan entry (:func:`robofast.plan.plan_from_config`): the
@@ -399,6 +406,28 @@ def load_plan(path: str | Path, names: list[str]) -> PlanProvider:
     return plan_from_config(data, names, base=path.parent)
 
 
+def night_state_path(config: dict[str, Any], base: Path | None = None) -> Path | None:
+    """The night state file (module doc, ``night_state``): the config's,
+    else ``<sequencer name>-night-state.json`` next to the ``status_file``;
+    None (``"night_state": false``, or neither): each run keeps its own."""
+    entry = config.get("night_state")
+    if entry is False:
+        return None
+    if entry is None:
+        status = config.get("status_file")
+        if not status:
+            return None
+        name = config.get("sequencer_name") or config.get("name") or "sequencer"
+        path = Path(status).with_name(f"{name}-night-state.json")
+    elif isinstance(entry, str) and entry:
+        path = Path(entry)
+    else:
+        raise ValueError(f"night_state: a file name or false, not {entry!r}")
+    if base is not None and not path.is_absolute():
+        path = base / path
+    return path
+
+
 def build(
     config: dict[str, Any],
     timeline: Timeline,
@@ -510,6 +539,7 @@ def build(
         clock=clock,
         sequences=sequences,
         night_rule=night_rule,
+        night_state=night_state_path(config, base),
     )
     if triggers is not None:
         triggers.bind(seq.registry)

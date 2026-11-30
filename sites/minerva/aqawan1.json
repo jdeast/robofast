@@ -16,7 +16,7 @@
     "camera.cooling: the camera's own config: robofast keeps each imaging camera at its setpoint (docs/cooling.md). setpoint = legacy imager_t1.ini / imager_t2.ini SETTEMP (T1 Andor -50 C; T2 Apogee +5 C, odd but legacy's), tolerance = legacy MAXTEMPERROR (max_temp_error); this is the one copy of both (instruments.json no longer repeats T1's and T2's). Set whenever robofast connects or reconnects the camera (T1's Andor driver turns its cooler off on every reconnect).",
     "limits: the observer console's manual-slew altitude limits (deg): legacy telescope_N.ini HORIZON (21) and scheduler.ini MAXALT (83).",
     "T3 and T4 are in Aqawan 2 (down) and are not listed here; their values are in instruments.json, disabled.",
-    "status_file: the sequencer's status snapshot (request API and observer console read it); operator_control: the console's pause/resume/stop directory (docs/console.md). Relative to this file here; use /var/lib/robofast in production.",
+    "status_file: the sequencer's status snapshot (request API and observer console read it); operator_control: the console's pause/resume/stop directory (docs/console.md); night_state: the night's decisions (gave up, camera disabled, power cycles), kept across the night's sequencer runs (docs/recovery.md, robofast/night_state.py). Relative to this file here; use /var/lib/robofast in production.",
     "safety.fault_auto_clear (JDE 2026-10-31): the supervisor clears a PAC fault itself only with both shutters closed, never an E-stop, at most once per fault_auto_clear_interval (s), alarming each time; a recurrence within it stops automatic clearing until an operator clears faults (docs/aqawan.md).",
     "help.no_lamps: the request API adds this to its refusal of a lamp calibration (ARC, LAMP_FLAT): MINERVA's advice, not every site's.",
     "spectrograph: the KiwiSpec service (kiwispec.example.json listens on 8130); its telescopes are named T1, T2 (docs/rv_night.md). Spectrum sidecars go under images.data_root.",
@@ -74,6 +74,7 @@
     "no_lamps": "MINERVA's KiwiSpec has no ThAr or flat lamp and no way to switch to one (it is iodine only): observe a rapidly rotating B star through the iodine cell instead (SPECTRUM with extra_params.iodine true; docs/kiwispec.md)"
   },
   "status_file": "aqawan1-status.json",
+  "night_state": "aqawan1-night-state.json",
   "operator_control": "aqawan1-control",
   "plan": {"type": "calibration", "biases": 10, "darks": [[60, 5]]}
 }

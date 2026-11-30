@@ -371,7 +371,11 @@ unit takes evening calibrations (closed) while the Sun is up, waits with
 after a restart), then runs the night. The dispatch scheduler ends the
 night once the Sun is above its `max_sun_alt` and rising; on that clean
 exit `deploy/robofast-calibrations@.service` takes the morning
-calibrations.
+calibrations. Each of these runs (and a restart after a crash) is a new
+process; what one decides for the night -- a telescope given up, a camera
+disabled, the power cycles its recovery ladders used -- holds in the next
+through the night state file (docs/recovery.md, "A night is the whole
+observing night"), and resets the next night.
 
 **Guiding.** An observation with `guide` (a request configuration's
 `"guide": true`) starts the telescope's guider once on target, which must

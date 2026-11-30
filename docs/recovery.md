@@ -102,8 +102,16 @@ Power cycling is guarded: at most `max_powercycles` (1) a night per device
 and one per `min_interval` (1800 s); only with the telescope parked
 (`requires_parked`), the camera idle (`requires_camera_idle`) and, with
 `camera_warm_above`, the CCD warmer than that -- the checks on the device
-being cycled itself are skipped when it cannot answer. The PDU server adds
-its own guards (below).
+being cycled itself are skipped when it cannot answer. A camera that cannot
+answer (disabled for the night after its own ladder failed, say) is not
+exposing, so for another device's cycle (the telescope's panel) it counts
+as idle: the cycle goes ahead and the ladder records
+`recovery_cycle_camera_silent` ("camera not answering: treated as idle";
+MINERVA T2, 2026-11-29: a dead camera had blocked the panel cycle of a
+mount whose controller dropped). `camera_warm_above` is not loosened: with
+it set, an unknown camera temperature still refuses another device's
+cycle, so a cooled CCD on a shared outlet is never cut off cold. The PDU
+server adds its own guards (below).
 
 A PWI that died or was restarted (MINERVA T1, 2026-11-06: Windows Task
 Scheduler closed PWI2) is the ladder `["reconnect", "restart", "home"]`:

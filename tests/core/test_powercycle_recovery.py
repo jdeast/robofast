@@ -214,6 +214,78 @@ async def test_regression_20261126_an_unparked_mount_whose_controller_dropped_is
     assert "cannot connect to the mount's controller" in why
 
 
+async def camera_dead(device: str, member: str):
+    """A camera disabled for the night: ASCOM Remote answers every call with
+    NotConnectedException (MINERVA T2 2026-11-29)."""
+    raise FakeDeviceError(
+        f"t2.camera.{member}: camera/0@127.0.0.1:7152 PUT Connected: "
+        "NotConnectedException (0x407): Camera Init error"
+    )
+
+
+async def test_regression_20261130_a_dead_camera_does_not_block_the_panel_cycle(rig):
+    """MINERVA dry run 2026-11-29: T2's camera was disabled for the night
+    (its ladder failed; it answered everything with NotConnectedException),
+    then the mount's controller dropped. Reconnect, restart and home failed,
+    and the panel cycle was refused without switching anything because the
+    ``requires_camera_idle`` read of the dead camera raised. A camera that
+    cannot answer is not exposing: it counts as idle, the panel is cycled
+    (the mount parked), the mount comes back."""
+    sim, _server, pdu, switched, owner, grant = rig
+    m = sim.model
+    with m.lock:
+        m.drop_controller()
+    events: list = []
+    lad = _ladder(
+        {"telescope": _policy(sim, pdu, requires_parked=True, requires_camera_idle=True)}, events
+    )
+    res = await lad.recover(
+        "telescope",
+        reconnect=lambda: owner.reconnect("recovery"),
+        probe=lambda mem: grant.get(mem),
+        others=camera_dead,
+        call=lambda mem, *a: grant.call(mem, *a),
+    )
+    assert res.recovered, res.tried
+    assert [r for r, _ in res.tried] == ["reconnect", "restart", "home", "powercycle"]
+    assert res.tried[-1][1].startswith("ok")
+    assert switched == [(PANEL, REBOOT)]
+    assert m.connected and all(m.enabled) and m.homed and not m.controller_down
+    (silent,) = [kw for w, kw in events if w == "recovery_cycle_camera_silent"]
+    assert silent["device"] == "telescope"
+    assert "treated as idle" in silent["reason"]
+    assert "NotConnectedException" in silent["error"]
+
+
+async def test_regression_20261130_camera_warm_above_still_refuses_an_unknown_temperature(rig):
+    """The dead camera counts as idle, but ``camera_warm_above`` is not
+    loosened: with it set on the telescope's cycle, a camera whose
+    temperature is unknown (it cannot answer) still refuses the cycle, so a
+    cooled CCD on a shared outlet is never cut off cold."""
+    sim, _server, pdu, switched, owner, grant = rig
+    with sim.model.lock:
+        sim.model.drop_controller()
+    pol = _policy(
+        sim,
+        pdu,
+        steps=["powercycle"],
+        requires_parked=True,
+        requires_camera_idle=True,
+        camera_warm_above=-5,
+    )
+    res = await _ladder({"telescope": pol}).recover(
+        "telescope",
+        reconnect=lambda: owner.reconnect("recovery"),
+        probe=lambda mem: grant.get(mem),
+        others=camera_dead,
+        call=lambda mem, *a: grant.call(mem, *a),
+    )
+    assert not res.recovered
+    assert [r for r, _ in res.tried] == ["powercycle"]
+    assert "NotConnectedException" in res.tried[0][1]
+    assert switched == []
+
+
 async def test_a_frozen_pwi2_reads_connected_again_once_its_clock_moves(rig):
     sim, server, _pdu, _switched, _owner, grant = rig
     server.mount.config.pwi_frozen_after = 0.2

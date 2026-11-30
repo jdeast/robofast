@@ -1055,7 +1055,9 @@ class Sequencer:
         self.night_state: NightState | None = None
         if night_state is not None:
             self.night_state = NightState(
-                night_state, lambda when: (self.night_rule or NightRule()).name(when), lambda: self.clock()
+                night_state,
+                lambda when: (self.night_rule or NightRule()).name(when),
+                lambda: self.clock(),
             )
         #: Every spectrum and spectrograph calibration frame taken tonight.
         self.spectrum_records: list[dict[str, Any]] = []

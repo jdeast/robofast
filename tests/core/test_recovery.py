@@ -187,6 +187,31 @@ async def test_a_dead_camera_can_still_be_cycled_if_the_rest_is_safe():
     assert r.recovered
 
 
+async def test_a_fenced_camera_read_still_stops_another_devices_cycle():
+    """A camera that cannot answer counts as idle for another device's cycle
+    (MINERVA dry run 2026-11-29), but a revoked grant is a fence, not a
+    silent camera: the cycle is refused and nothing is switched."""
+    from robofast.owner import GrantRevoked
+
+    dev = Device(fixed_by="powercycle")
+    dev.kind = "focuser"
+    pdu = FakePDU(dev)
+
+    async def read(device, member):
+        if device == "camera":
+            raise GrantRevoked("camera grant revoked")
+        return {"AtPark": True}[member]
+
+    lad = RecoveryLadder(
+        "t1",
+        {"focuser": DevicePolicy.from_dict({**FULL, "steps": ["powercycle"]})},
+        pdu=pdu,
+        sleep=no_sleep,
+    )
+    r = await lad.recover("focuser", reconnect=dev.reconnect, probe=dev.probe, others=read)
+    assert not r.recovered and "grant revoked" in r.tried[0][1] and pdu.cycled == []
+
+
 async def test_every_step_is_bounded():
     dev = Device()
 

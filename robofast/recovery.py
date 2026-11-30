@@ -96,7 +96,11 @@ connect to the mount's controller even after ``MountConnect``: MINERVA T4
 2026-11-26) and the camera idle and, if
 ``camera_warm_above`` is set, warmer than that (so a cooled CCD is never
 cut off cold) -- each check skipped only for the device being cycled
-itself when it cannot answer.
+itself when it cannot answer, with one exception: a camera that cannot
+answer (one disabled for the night, say) is not exposing, so it counts as
+idle for another device's cycle (``recovery_cycle_camera_silent``; MINERVA
+T2 2026-11-29). ``camera_warm_above`` still refuses another device's cycle
+when the camera's temperature is unknown.
 
 An exhausted ladder is **escalated** (robofast/escalation.py): an agent
 hook, if configured, gets the incident to try a fix, and a person always
@@ -118,6 +122,7 @@ from typing import Any
 
 from robofast.cancel import isolated
 from robofast.escalation import EscalationPolicy
+from robofast.owner import GrantRevoked
 
 log = logging.getLogger(__name__)
 
@@ -841,7 +846,32 @@ class RecoveryLadder:
             elif parked is False or (parked is None and kind != "telescope"):
                 raise RuntimeError("the telescope is not parked")
         if pol.requires_camera_idle:
-            state = await read("camera", "CameraState")
+            if kind == "camera" or others is None:
+                state = await read("camera", "CameraState")
+            else:
+                try:
+                    state = await others("camera", "CameraState")
+                except GrantRevoked:
+                    raise  # fenced, not silent: no cycle
+                except Exception as exc:
+                    # A camera that cannot answer is not exposing for robofast:
+                    # it does not hold back another device's cycle (MINERVA T2
+                    # 2026-11-29: a camera disabled for the night blocked the
+                    # panel cycle of a mount whose controller had dropped).
+                    why = str(exc) or type(exc).__name__
+                    log.warning(
+                        "%s: %s power cycle: camera not answering, treated as idle: %s",
+                        self.telescope,
+                        kind,
+                        why[:200],
+                    )
+                    self.event(
+                        "recovery_cycle_camera_silent",
+                        device=kind,
+                        reason="camera not answering: treated as idle",
+                        error=why[:200],
+                    )
+                    state = 0
             if state not in (None, 0) or (state is None and kind != "camera"):
                 raise RuntimeError(f"the camera is not idle (state {state})")
         if pol.camera_warm_above is not None:

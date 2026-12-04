@@ -156,7 +156,24 @@ telescope's error:
   (critical), the status snapshot's `spectrograph.down` (the observer
   console shows it as a critical alarm), and the plan is told
   (`set_spectrograph_available(False, why)`), so the dispatch scheduler
-  stops scheduling `SPECTRUM` configurations. Imaging goes on.
+  stops scheduling `SPECTRUM` configurations. Imaging goes on. While it is
+  down, a spectrum or spectrograph calibration the plan still hands out is
+  not tried (no slew, no further fault): a `spectrograph_skipped` event
+  (warning). A plan that is told gets it back `interrupted`; a fixed list
+  (the calibration plan, a static plan) gets it `unsupported`, so the
+  telescope takes the rest of its list and a calibration run ends.
+  MINERVA dry run 2026-12-04: the morning calibrations' spectrograph
+  calibration, re-queued by the calibration plan at the front of its queue,
+  was handed out again at once and refused, every 0.5 ms for two hours,
+  until the kernel killed the night for its memory.
+* **No spin on one target.** Whatever the cause, a telescope that tries the
+  same target 3 times in a row within 60 s (`target_quick_failures`,
+  `target_retry_window`) and each try ends with no frame holds
+  (`target_hold`, a warning; it stays in the generation, nothing is parked)
+  for `target_retry_backoff` (30 s) before it asks its plan again, doubling
+  with each hold in a row up to `target_retry_max` (600 s). A frame, a
+  completed observation or another target resets it; a preemption or the
+  spectrograph coming back up ends a hold early.
 * **Recovery.** While it is down, the sequencer reads the service's status
   (fresh, `?refresh=1`) every `spectrograph_recovery_interval` (300 s,
   `spectrograph_check` events). With `spectrograph_auto_recover` (default)
@@ -177,7 +194,9 @@ Settings (`SequencerConfig`, defaults): `spectrum_ready_timeout` 300 s,
 (the bound beyond the exposure time), `locate_fiber` true, `locate_timeout`
 60 s, `spectrograph_abort_wait` 10 s, `spectrograph_max_failures` 3,
 `spectrograph_recovery_interval` 300 s, `spectrograph_auto_recover` true,
-`spectrograph_queue_wait` 600 s.
+`spectrograph_queue_wait` 600 s, `target_quick_failures` 3,
+`target_retry_window` 60 s, `target_retry_backoff` 30 s, `target_retry_max`
+600 s.
 
 ### One clock for every night name
 

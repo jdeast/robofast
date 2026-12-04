@@ -110,6 +110,7 @@ import pytest
 from robofast import SequencerConfig
 from robofast.cooling import CameraCooling, CoolingConfig
 from robofast.doorbell import ring
+from robofast.plan import CalibrationPlan, StaticPlan
 from robofast.recovery import RecoveryLadder
 from robofast.spectra import SpectrumRecorder
 from robofast.testing.checks import assert_generations_disjoint
@@ -744,6 +745,87 @@ async def test_a_device_server_restarts_mid_night(make_rig, t2_gave_up):
     if not t2_gave_up:
         assert not t2.gave_up
         assert t2cam.exposures_started > n2, f"T2: no exposure {after}"
+
+
+#: MINERVA's calibration plan (sites/calibration.example.json's shape):
+#: biases and darks on both telescopes and the spectrograph's own biases and
+#: darks, one job, led by t1.
+MORNING_SPEC = [{"kind": "bias", "exptime": 0, "n": 5}, {"kind": "dark", "exptime": 300.0, "n": 3}]
+
+
+@pytest.mark.parametrize("plan_kind", ["calibration", "static"])
+async def test_calibrations_while_the_spectrograph_is_marked_down(make_rig, tmp_path, plan_kind):
+    """MINERVA roof-closed dry run 2026-12-04 (robofast 20c9f8e): in the
+    morning calibrations (their own sequencer run) the KiwiSpec jobs failed
+    3 times in 12 s and the spectrograph was marked down. The calibration
+    plan got its ``spectrograph calibration`` back as ``failed`` (re-queued
+    at the front), the sequencer handed it out again, refused it ("the
+    spectrograph is marked down") and so on, about every 0.5 ms for two
+    hours: a 13 GB log, the harness gave up on the run, and the kernel
+    killed the night for its memory (13.8 GB).
+
+    Here, at the shipped timings, the spectrograph fails every job from the
+    start (the calibration plan and a static plan of the same frames, both
+    with no ``set_spectrograph_available``): the run must end, with the
+    telescopes' own biases and darks taken, a bounded number of tries of
+    the spectrograph calibration, and within a bounded simulated time."""
+    darks = [[300.0, 2]]
+    spec_frames = [dict(f) for f in MORNING_SPEC]
+    if plan_kind == "calibration":
+        plan = CalibrationPlan(["t1", "t2"], biases=3, darks=darks, spectrograph=spec_frames)
+    else:
+        cal = {
+            "name": "spectrograph calibration",
+            "kind": "spectrograph_calibration",
+            "light": False,
+            "exptime": 0.0,
+            "calibration": spec_frames,
+            "telescopes": ["t1"],
+        }
+        plan = StaticPlan(
+            [cal, {"name": "bias", "exptime": 0.0, "count": 3, "light": False}], ["t1", "t2"]
+        )
+    rig = make_rig(
+        safety=SHIPPED_SAFETY, seq=SHIPPED_SEQ, command_timeout=5.0, telescopes=2, plan=plan
+    )
+    seqr = rig.sequencer
+    spec = seqr.spectrograph = OutageSpectrograph(rig.timeline)
+    # Every job fails (the service's view); once the spectrograph is marked
+    # down, the spectrograph PC's server no longer answers at all (on the
+    # night its listener died), so the recovery checks fail too.
+    spec.fail_next = "SI Image not answering"
+    mark_down = seqr._spectrograph_mark_down
+
+    def mark_down_then_die(why):
+        spec.mode = "down"
+        mark_down(why)
+
+    seqr._spectrograph_mark_down = mark_down_then_die
+    seqr.spectra = SpectrumRecorder(tmp_path / "spectra", "minerva", MTHOPKINS, "kiwispec")
+    t0 = time.monotonic()
+    await rig.start()
+    # The night's harness gives a calibration run 7800 s; this one must end
+    # well before (its own frames take ~20 min of darks).
+    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 2 * 3600.0)
+    took = time.monotonic() - t0
+    tl = rig.timeline
+    starts = [e for e in tl.events("target_start", "seq")]
+    cal_starts = [e for e in starts if e.detail["target"] == "spectrograph calibration"]
+    assert seqr.spectrograph_down is not None
+    assert len(tl.events("spectrograph_down", "seq")) == 1
+    assert len(cal_starts) <= SPEC.spectrograph_max_failures, len(cal_starts)
+    assert len(starts) < 50, f"{len(starts)} target starts"
+    assert len(tl.events("spectrograph_error", "seq")) == SPEC.spectrograph_max_failures
+    assert tl.events("spectrograph_skipped", "seq")
+    assert took < 3600.0, f"the run took {took:.0f} s"
+    # The telescopes' own calibrations were taken; nobody gave up; the
+    # roof stayed shut.
+    assert ("t1", "bias", "complete", 3) in plan.history
+    assert ("t2", "bias", "complete", 3) in plan.history
+    if plan_kind == "calibration":
+        assert ("t2", "dark300", "complete", 2) in plan.history
+    assert all(u.finished and not u.gave_up for u in seqr.units.values())
+    assert not tl.events("lease_granted")
 
 
 async def test_the_spectrograph_server_hangs_mid_night(make_rig, tmp_path):

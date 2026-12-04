@@ -28,7 +28,9 @@
     "ccd_setpoint -80, ccd_operational_temp -75 (JDE 2026-11-05; the cooler cannot reach the old -90 with the",
     "current coolant): sent to the camera's RAM at every connection; the refuse-to-expose window is -95..-78.",
     "backlight false: the backlight's servo stopped answering (2026-11); the guiders use the fiber positions in",
-    "their configs, and the service sends no backlight command."
+    "their configs, and the service sends no backlight command.",
+    "stage_fixed null: the iodine stage is driven. With the stage dead, \"stage_fixed\": \"in\" runs without it: no",
+    "stage command or reading, only iodine-in frames, I2FIXED in the header (docs/kiwispec.md, A fixed iodine stage)."
   ],
   "name": "kiwispec",
   "listen": "127.0.0.1:8130",
@@ -38,6 +40,7 @@
   "site": {"timezone": "America/Phoenix", "night_rollover_hour": 12},
   "telescopes": ["T1", "T2", "T3", "T4"],
   "stage_positions": null,
+  "stage_fixed": null,
   "slit_flat_led": false,
   "lamp_frames": [],
   "heater_setpoint": 55.0,

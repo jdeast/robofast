@@ -48,6 +48,28 @@ legacy's 10 s client timeout was too short). A move that overruns its bound
 is stopped (``MOT_MOVE_STOP``) and reported. Homing first moves to 0 when
 the stage is already homed (as legacy did: a short approach to the home
 switch).
+
+**A home that overruns** (it does not end within ``home_timeout``, or ends
+without the stage homed) is stopped, the port is closed and opened again
+(``reopen``, when the owner gives one), the controller identified again, and
+the home tried again, up to ``home_retries`` times (default 1), before the
+failure is reported. JDE: the Thorlabs stage can time out on its first home
+(APT.dll's own timeout is shorter than a full traverse), and closing and
+starting again usually fixes it. ``home_timeout`` must cover a full traverse
+of ``travel`` at the controller's homing velocity, ``home_velocity`` (mm/s),
+plus ``home_margin``: :meth:`APTConfig.check` refuses a config where
+``home_timeout < (travel[1] - travel[0]) / home_velocity + home_margin``
+(150 mm at 1 mm/s + 30 s = 180 s, the default).
+
+**Shutdown** (:meth:`APTStage.shutdown`, on the server's stop and on its
+signals): a move or home in progress is stopped (``MOT_MOVE_STOP``,
+profiled), the channel is disabled only with ``disable_on_shutdown``
+(``MOD_SET_CHANENABLESTATE``; off by default, so the motor keeps its
+holding current), and the owner closes the port. APT.dll's need for a
+graceful shutdown (``APTCleanUp``, or the stage needs a power cycle) is the
+DLL's, not the controller's: this driver holds no DLL state. A controller
+that stops answering may still need its power cycled (MINERVA: the bench
+PDU's ``i2stage`` outlet; not done here).
 """
 
 from __future__ import annotations
@@ -57,6 +79,7 @@ import contextlib
 import logging
 import struct
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -190,6 +213,16 @@ class APTConfig:
     #: Bounds on a move and on homing (generous; module doc).
     move_timeout: float = 120.0
     home_timeout: float = 180.0
+    #: The controller's homing velocity (mm/s; its MOT_SET_HOMEPARAMS, not
+    #: sent here: confirm it on the hardware) and the allowance on top of a
+    #: full traverse at it: ``home_timeout`` must cover both (module doc).
+    home_velocity: float = 1.0
+    home_margin: float = 30.0
+    #: A home that overruns or fails is retried this many times, the port
+    #: closed and opened again first (module doc).
+    home_retries: int = 1
+    #: Disable the channel (MOD_SET_CHANENABLESTATE) at shutdown.
+    disable_on_shutdown: bool = False
     #: Arrived: within this of the target (mm).
     tolerance: float = 0.05
     poll_interval: float = 0.25
@@ -199,16 +232,45 @@ class APTConfig:
     status_max_age: float = 0.2
     extra: dict[str, Any] = field(default_factory=dict)
 
+    def full_traverse_home(self) -> float:
+        """The longest a home may take: the whole travel at
+        ``home_velocity``, plus ``home_margin`` (module doc)."""
+        lo, hi = self.travel
+        return (hi - lo) / self.home_velocity + self.home_margin
+
+    def check(self) -> None:
+        if self.home_velocity <= 0 or self.home_margin < 0 or self.home_retries < 0:
+            raise ValueError("home_velocity > 0, home_margin >= 0 and home_retries >= 0")
+        need = self.full_traverse_home()
+        if self.home_timeout < need:
+            lo, hi = self.travel
+            raise ValueError(
+                f"home_timeout {self.home_timeout:g} s is shorter than a full traverse:"
+                f" {hi - lo:g} mm at {self.home_velocity:g} mm/s + {self.home_margin:g} s"
+                f" = {need:g} s"
+            )
+
 
 class APTStage:
     """One APT channel with its motion supervised (module doc). Runs on
     one event loop; one exchange at a time."""
 
-    def __init__(self, port: Port, config: APTConfig) -> None:
+    def __init__(
+        self, port: Port, config: APTConfig, *, reopen: Callable[[Port], Port] | None = None
+    ) -> None:
         if config.counts_per_mm <= 0:
             raise ValueError("counts_per_mm must be positive")
+        config.check()
         self.port = port
         self.config = config
+        #: Closes the port it is given and opens it again (module doc, "A
+        #: home that overruns"); None: a home is retried on the same port.
+        self.reopen = reopen
+        #: Retries left for the home in progress, and the retry running.
+        self._home_retries_left = 0
+        self._home_retry: asyncio.Task | None = None
+        #: Port reopenings (tests, status).
+        self.reopened = 0
         self.info: dict[str, Any] | None = None
         self.job: Job | None = None
         #: The last failed move or home, or a controller error message.
@@ -331,10 +393,14 @@ class APTStage:
     def counts(self, mm: float) -> int:
         return round(mm * self.config.counts_per_mm)
 
+    def _homing_pending(self) -> bool:
+        return any(t is not None and not t.done() for t in (self._pending_home, self._home_retry))
+
     async def moving(self) -> bool:
+        if self._home_retry is not None and not self._home_retry.done():
+            return True  # the port may be closed meanwhile
         snap = await self.snapshot()
-        pending = self._pending_home is not None and not self._pending_home.done()
-        return snap.moving or self.job is not None or pending
+        return snap.moving or self.job is not None or self._homing_pending()
 
     async def position_mm(self) -> float:
         return self.mm((await self.snapshot()).counts)
@@ -345,12 +411,27 @@ class APTStage:
         self._monitor = asyncio.ensure_future(self._run_monitor())
 
     async def shutdown(self) -> None:
-        if self._pending_home is not None:
-            self._pending_home.cancel()
-        if self._monitor is not None:
-            self._monitor.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._monitor
+        """Graceful shutdown (module doc): stop the supervision, stop a move
+        or home in progress, optionally disable the channel. Never raises;
+        bounded by the exchange timeout. The owner closes the port."""
+        for task in (self._pending_home, self._home_retry, self._monitor):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        cfg = self.config
+        try:
+            moving = self.job is not None
+            if not moving:
+                moving = (await self._read_status()).moving
+            if moving:
+                log.warning("iodine stage: stopping the motion at shutdown")
+                await self._send(self._short(MOT_MOVE_STOP, cfg.channel, 0x02))
+            self.job = None
+            if cfg.disable_on_shutdown:
+                await self._send(self._short(MOD_SET_CHANENABLESTATE, cfg.channel, 0x02))
+        except PortError as exc:
+            log.error("iodine stage: at shutdown: %s", exc)
 
     async def _run_monitor(self) -> None:
         while True:
@@ -372,10 +453,10 @@ class APTStage:
             if now > job.deadline:
                 self.job = None
                 limit = cfg.home_timeout if job.kind == "home" else cfg.move_timeout
-                self.fault = f"{job.kind} did not finish within {limit:g} s; stopped"
-                log.error("iodine stage: %s", self.fault)
+                why = f"{job.kind} did not finish within {limit:g} s; stopped"
                 with contextlib.suppress(PortError):
                     await self._send(self._short(MOT_MOVE_STOP, cfg.channel, 0x02))
+                self._failed(job, why)
             return
         if job.kind == "home":
             # A controller that was homed before may still say so for a
@@ -394,8 +475,32 @@ class APTStage:
             log.info("iodine stage: %s complete after %.1f s", job.kind, now - job.started)
         elif job.seen_moving or now - job.started > cfg.start_grace:
             self.job = None
-            self.fault = why
-            log.error("iodine stage: %s", why)
+            self._failed(job, why)
+
+    def _failed(self, job: Job, why: str) -> None:
+        """A move or home failed: report it, or, for a home with retries
+        left, close and reopen the port and home again (module doc)."""
+        if job.kind == "home" and self._home_retries_left > 0:
+            self._home_retries_left -= 1
+            log.error("iodine stage: home failed (%s); closing the port and homing again", why)
+            self._home_retry = asyncio.ensure_future(self._retry_home(why))
+            return
+        self.fault = why
+        log.error("iodine stage: %s", why)
+
+    async def _retry_home(self, why: str) -> None:
+        try:
+            if self.reopen is not None:
+                async with self._lock:
+                    self.port = self.reopen(self.port)
+                    self.reopened += 1
+                self.info = None
+            await self.connect()
+            await self._enable()
+            await self._start_home()
+        except PortError as exc:
+            self.fault = f"home failed ({why}); the retry failed too: {exc}"
+            log.error("iodine stage: %s", self.fault)
 
     async def _enable(self) -> None:
         snap = await self.snapshot(0)
@@ -434,6 +539,7 @@ class APTStage:
         snap = await self.snapshot(0)
         await self._enable()
         self.fault = None
+        self._home_retries_left = self.config.home_retries
         log.warning("iodine stage: homing")
         if snap.homed and snap.counts != 0:
             await self.move_mm(0.0)
@@ -461,8 +567,10 @@ class APTStage:
         self._snap = None
 
     async def stop(self) -> None:
-        if self._pending_home is not None:
-            self._pending_home.cancel()
+        for task in (self._pending_home, self._home_retry):
+            if task is not None:
+                task.cancel()
+        self._home_retries_left = 0
         self.job = None
         await self._send(self._short(MOT_MOVE_STOP, self.config.channel, 0x02))
         self._snap = None
@@ -489,4 +597,5 @@ class APTStage:
             },
             "controller": self.info,
             "fault": self.fault,
+            "port_reopened": self.reopened,
         }

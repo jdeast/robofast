@@ -367,6 +367,12 @@ class KiwiSpecConfig:
     stage_tolerance: float = 0.1
     stage_timeout: float = 60.0  # legacy ctrl_i2stage_move
     stage_poll: float = 1.0
+    #: The iodine stage is not driven (docs/kiwispec.md, "A fixed iodine
+    #: stage"): the named position it is assumed to rest at (``"in"``), or
+    #: None (driven, the default). Set, the service never reads or moves the
+    #: stage, takes only frames whose iodine position is this one, and writes
+    #: ``I2FIXED`` with ``UNKNOWN`` stage readings in every header.
+    stage_fixed: str | None = None
     default_iodine: str = "in"
     heater_setpoint: float = 55.0  # legacy I2SETTEMP
     heater_tolerance: float = 0.501  # legacy I2TEMPTOL
@@ -530,6 +536,14 @@ class KiwiSpecConfig:
             raise ValueError("ccd_operational_temp must be above ccd_setpoint")
         if not float(d.get("ccd_temp_min", -95.0)) < setpoint < float(d.get("ccd_temp_max", -78.0)):
             raise ValueError("ccd_setpoint must be inside ccd_temp_min..ccd_temp_max")
+        fixed = d.get("stage_fixed")
+        if fixed is not None:
+            names = set(STAGE_NAMES) | set(d.get("stage_positions") or {})
+            if not isinstance(fixed, str) or fixed not in names:
+                raise ValueError(
+                    f"stage_fixed: one of the stage's named positions {sorted(names)}"
+                    f" (or null), not {fixed!r}"
+                )
         if d.get("chiller") is not None:
             build_chiller(d["chiller"])  # fail at load, not at the first read
         if d.get("aux") is not None:
@@ -788,6 +802,8 @@ class KiwiSpec:
                 for key, method in SERVER_READINGS.items():
                     if key == "expmeter_total" and self.config.flux_source != "expmeter":
                         continue
+                    if key == "stage" and self.config.stage_fixed is not None:
+                        continue  # not driven, never read (stage_fixed)
                     await self._read(key, getattr(self.spec, method)())
                 await self._read("ccd_temp", self.camera.ccd_temperature())
                 if self.chiller is not None:
@@ -898,6 +914,7 @@ class KiwiSpec:
             "backlight_on": self.backlight,
             "heater_on": self.heater_on,
             "stage_request": self.last_stage_request,
+            "stage_fixed": self.config.stage_fixed,
             "stage_positions_live": dict(self.stage_learned),
             "frame_kinds": self.config.frame_kinds(),
             "test_frames": self.config.test_frames,
@@ -925,12 +942,57 @@ class KiwiSpec:
     def stage_names(self) -> set[str]:
         return set(STAGE_NAMES) | set(self.config.stage_positions)
 
-    async def move_stage(self, where: str | float) -> StagePosition:
+    def stage_on_legacy(self) -> bool:
+        """The iodine stage is driven through the legacy server (not the aux
+        server: docs/kiwispec_aux.md)."""
+        routes = getattr(self.spec, "routes_to_legacy", None)
+        return routes is None or routes("stage_position")
+
+    async def _stage_answers(self) -> None:
+        """Before a stage move through the legacy server: read the stage now.
+        The legacy server's ``i2stage_move`` reads the stage outside its
+        error handling, so a move to a stage that is not connected kills its
+        listener (MINERVA 2026-12-04 13:11 UTC: two hours of
+        ``i2stage_get_pos`` ``fail``, then a calibration's ``i2stage_move``,
+        and the server was dead). A read that fails refuses the move (the
+        job fails) and is the stage's alarm (``/status`` readings
+        ``stage``). ``i2stage_connect``, which power-cycles the stage's
+        outlet, is never sent."""
+        try:
+            pos = await self.spec.stage_position()
+        except (KiwiSpecError, TimeoutError) as exc:
+            read = f"{type(exc).__name__}: {exc}"
+            msg = (
+                "iodine stage not answering; not moving it: the legacy server dies on a"
+                f" move to a disconnected stage (i2stage_get_pos: {read})"
+            )
+            # As _read records it (the server's health is judged by the
+            # error's class): the reading's error is the stage's alarm.
+            self._record("stage", error=f"{read} (no stage move sent)")
+            log.error("%s", msg)
+            raise KiwiSpecFailed(msg) from exc
+        self._record("stage", {"mm": pos.mm, "name": pos.name})
+
+    async def move_stage(self, where: str | float) -> StagePosition | None:
+        """Move the iodine stage to ``where`` and wait for it to arrive.
+        With ``stage_fixed``: nothing is sent; ``where`` must be the fixed
+        position (else :class:`KiwiSpecFailed`), and None is returned (the
+        position is assumed, not read)."""
         c = self.config
+        if c.stage_fixed is not None:
+            if where != c.stage_fixed:
+                raise KiwiSpecFailed(
+                    f"the iodine stage is fixed at {c.stage_fixed!r} (stage_fixed): a frame"
+                    f" with the iodine {where!r} cannot be taken"
+                )
+            self.last_stage_request = str(where)
+            return None
         target: float | None
+        if isinstance(where, str) and where not in self.stage_names():
+            raise ValueError(f"unknown iodine position {where!r}")
+        if self.stage_on_legacy():
+            await self._stage_answers()
         if isinstance(where, str):
-            if where not in self.stage_names():
-                raise ValueError(f"unknown iodine position {where!r}")
             # The server resolves the name with its own (live) ini.
             target = c.stage_positions.get(where)
             await self.spec.stage_move(where)
@@ -1210,6 +1272,7 @@ class KiwiSpec:
                     )
         return {
             "stage": None if pos is None else {"mm": pos.mm, "name": pos.name},
+            "stage_fixed": self.config.stage_fixed,
             "led_on": self.led_on,
             "warnings": warnings,
         }
@@ -1464,6 +1527,11 @@ class KiwiSpec:
             await self.heater(True, c.heater_setpoint)
         where: str | float = stage or (f.iodine if f.iodine is not None else c.default_iodine)
         pos = await self.move_stage(where)
+        if pos is None:
+            warnings.append(
+                f"iodine stage not read: assumed fixed at {c.stage_fixed!r} (stage_fixed);"
+                " I2POSAF and I2POSAS are UNKNOWN"
+            )
         if f.kind == "science":
             w = await self.wait_heater()
             if w:
@@ -1622,7 +1690,12 @@ class KiwiSpec:
             # The midpoint for the barycentric correction: the flux-weighted
             # one, else the middle of the exposure.
             "midpoint_source": "geometric" if mid_utc is None else source,
-            "iodine": {"requested": str(where), "mm": pos.mm, "name": pos.name},
+            "iodine": {
+                "requested": str(where),
+                "mm": None if pos is None else pos.mm,
+                "name": None if pos is None else pos.name,
+                **({} if c.stage_fixed is None else {"fixed": c.stage_fixed}),
+            },
             "led_on": led,
             "heater_temp": heater_temp,
             "heater_setpoint": heater_setpoint,
@@ -1744,9 +1817,25 @@ class KiwiSpec:
                 "UNKNOWN" if r["flux_midpoint_jd"] is None else r["flux_midpoint_jd"],
                 "Flux-weighted mid exposure time (JD_UTC)",
             ],
-            "I2POSAF": [r["iodine"]["mm"], "Iodine Stage Actual Position (mm)"],
-            "I2POSAS": [r["iodine"]["name"], "Iodine Stage Actual Position [string]"],
+            "I2POSAF": [
+                "UNKNOWN" if r["iodine"]["mm"] is None else r["iodine"]["mm"],
+                "Iodine Stage Actual Position (mm)",
+            ],
+            "I2POSAS": [
+                "UNKNOWN" if r["iodine"]["name"] is None else r["iodine"]["name"],
+                "Iodine Stage Actual Position [string]",
+            ],
             "I2POSSS": [r["iodine"]["requested"], "Iodine Stage Set Position [string]"],
+            **(
+                {
+                    "I2FIXED": [
+                        r["iodine"]["fixed"],
+                        "Iodine stage not driven: position assumed",
+                    ]
+                }
+                if r["iodine"].get("fixed")
+                else {}
+            ),
             "FIBFEED": [",".join(r["telescopes"]) or "NONE", "Telescopes feeding the fiber"],
             "SWCREATE": ["robofast kiwispec_service", "Software that drove the exposure"],
             "SIMULATE": [bool(r.get("simulated")), "Simulated spectrograph: no light"],

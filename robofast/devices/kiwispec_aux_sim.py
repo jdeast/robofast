@@ -252,6 +252,9 @@ class APTSim:
         self.silent = False
         #: Test hook: moves never progress (a jammed stage).
         self.stuck = False
+        #: Test hook: the next this many homes never finish (they run on,
+        #: slowly, until stopped: a first home that overruns its timeout).
+        self.home_failures = 0
         self._lock = threading.Lock()
 
     # -- the mechanism ------------------------------------------------------------
@@ -357,7 +360,11 @@ class APTSim:
             self._emit(msg)
         elif msg_id == apt.MOT_MOVE_HOME:
             if self.enabled:
-                self._start("home", 0, self.home_time)
+                if self.home_failures > 0:
+                    self.home_failures -= 1
+                    self._start("home", 0, 1e9)
+                else:
+                    self._start("home", 0, self.home_time)
         elif msg_id == apt.MOT_MOVE_ABSOLUTE and len(body) >= 6:
             target = struct.unpack_from("<i", body, 2)[0]
             lo, hi = (round(t * self.cpm) for t in self.travel)

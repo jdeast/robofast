@@ -84,7 +84,10 @@ the config **and** ``--hardware``, unless it is a verified robofast
 simulator on loopback (:mod:`robofast.devices.kiwispec_aux_sim`).
 **Starting the server moves nothing**: connecting reads (identify, status,
 position) and turns the backlight LED off; the stage is homed only on
-``Action("Home")``. Stopping it sends nothing.
+``Action("Home")``. Stopping it (SIGTERM, SIGINT, SIGHUP) stops a stage
+move or home in progress and closes the ports; a resting stage is sent
+nothing (docs/kiwispec_aux.md, "Shutdown"). A home that overruns is retried
+once on a reopened port (:mod:`robofast.devices.thorlabs_apt`).
 
 Running
 -------
@@ -153,6 +156,7 @@ from robofast.devices.serial_url import (
     PortConfig,
     PortError,
     PortTimeout,
+    SimPort,
     open_port,
 )
 from robofast.devices.tc200 import BAUD as TC200_BAUD
@@ -226,7 +230,17 @@ class StageConfig:
     status_query: str = "update"
     timeout: float = 2.0
     move_timeout: float = 120.0
+    #: Homing (docs/kiwispec_aux.md, "Homing"): ``home_timeout`` must cover
+    #: a full traverse of ``travel`` at ``home_velocity`` (mm/s, the
+    #: controller's homing velocity) plus ``home_margin``; a home that
+    #: overruns or fails is retried ``home_retries`` times, the port closed
+    #: and opened again first.
     home_timeout: float = 180.0
+    home_velocity: float = 1.0
+    home_margin: float = 30.0
+    home_retries: int = 1
+    #: Disable the stage's channel at shutdown (the motor's holding current off).
+    disable_on_shutdown: bool = False
     tolerance: float = 0.05
     poll_interval: float = 0.25
     start_grace: float = 1.0
@@ -266,6 +280,10 @@ class StageConfig:
             ("timeout", "move_timeout", "home_timeout", "tolerance", "poll_interval"),
             "stage",
         )
+        try:
+            cfg.apt().check()
+        except ValueError as exc:
+            raise ValueError(f"stage: {exc}") from None
         return cfg
 
     def apt(self) -> APTConfig:
@@ -278,6 +296,10 @@ class StageConfig:
             timeout=self.timeout,
             move_timeout=self.move_timeout,
             home_timeout=self.home_timeout,
+            home_velocity=self.home_velocity,
+            home_margin=self.home_margin,
+            home_retries=self.home_retries,
+            disable_on_shutdown=self.disable_on_shutdown,
             tolerance=self.tolerance,
             poll_interval=self.poll_interval,
             start_grace=self.start_grace,
@@ -839,6 +861,7 @@ class KiwiSpecAuxServer(ThreadingHTTPServer):
     def __init__(self, config: KiwiSpecAuxConfig, *, hardware: bool = False) -> None:
         allow = config.allow_hardware and hardware
         self.config = config
+        self._allow = allow
         self._ports: list[Port] = []
         sims = {
             "heater": TC200Sim,
@@ -912,7 +935,8 @@ class KiwiSpecAuxServer(ThreadingHTTPServer):
             self.heater = Heater(TC200(op["heater"], timeout=cfg.heater.timeout), cfg.heater)
             self.switch_owner[devs.pop(0)] = self.heater
         if cfg.stage is not None:
-            self.stage = Stage(APTStage(op["stage"], cfg.stage.apt()), cfg.stage)
+            apt_stage = APTStage(op["stage"], cfg.stage.apt(), reopen=self._reopen_stage)
+            self.stage = Stage(apt_stage, cfg.stage)
             self.stage.apt.start()
             devs.pop(0)
         if cfg.backlight is not None:
@@ -931,6 +955,22 @@ class KiwiSpecAuxServer(ThreadingHTTPServer):
             chiller = OasisChiller(op["chiller"]) if t.chiller is not None else None
             self.telemetry = Telemetry(gauges, chiller, t.max_age)
             self.switch_owner[devs.pop(0)] = self.telemetry
+
+    def _reopen_stage(self, old: Port) -> Port:
+        """Close the stage's port and open it again (a home that overran:
+        :mod:`robofast.devices.thorlabs_apt`). A simulator keeps its state."""
+        old.close()
+        assert self.config.stage is not None
+        if isinstance(old, SimPort):
+            new: Port = SimPort(old.sim, name=old.name)
+        else:
+            new = open_port(
+                self.config.stage.port, APTSim, allow_hardware=self._allow, what="stage"
+            )
+        self._ports = [new if p is old else p for p in self._ports]
+        self.opened["stage"] = new
+        log.warning("iodine stage: port closed and opened again")
+        return new
 
     def _run_sync(self, coro: Awaitable[Any]) -> Any:
         if not self._loop_thread.is_alive():
@@ -1233,7 +1273,9 @@ class KiwiSpecAuxServer(ThreadingHTTPServer):
         return self
 
     def stop(self) -> None:
-        """Stop serving. Sends nothing (a stage move in progress completes)."""
+        """Stop serving: a stage move or home in progress is stopped
+        (:meth:`~robofast.devices.thorlabs_apt.APTStage.shutdown`), the
+        backlight shut down, then every port closed."""
         if self._stopped:
             return
         self._stopped = True
@@ -1251,7 +1293,7 @@ class KiwiSpecAuxServer(ThreadingHTTPServer):
                 await self.backlight.shutdown()
 
         with contextlib.suppress(Exception):
-            asyncio.run_coroutine_threadsafe(down(), self._loop).result(5)
+            asyncio.run_coroutine_threadsafe(down(), self._loop).result(15)
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._loop_thread.join(timeout=5)
         for p in self._ports:
@@ -1289,10 +1331,14 @@ def main(argv: list[str] | None = None) -> None:
     server.start()
     print(json.dumps({"url": f"http://{server.address}", "devices": server.devices}), flush=True)
     stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    # Every way the service is stopped ends in server.stop(): the stage's
+    # motion is stopped and its port closed (docs/kiwispec_aux.md, "Shutdown").
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: stop.set())
-    stop.wait()
-    server.stop()
+    try:
+        stop.wait()
+    finally:
+        server.stop()
 
 
 if __name__ == "__main__":

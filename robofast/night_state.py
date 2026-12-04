@@ -16,7 +16,10 @@ calibrations, and its outlet power-cycled a second time):
   the runs;
 * the **incidents** go on numbering (``t2-camera-2``, not ``-1`` again),
   and the escalation agent's runs per device (``max_per_night``) and the
-  faults it has been given count across the runs.
+  faults it has been given count across the runs;
+* the **spectrograph restarts** (the sequencer's restart rung for the
+  spectrograph PC's server: ``max_restarts`` a night, ``min_interval``
+  between them) count across the runs.
 
 The sequencer writes them to its night state file (the enclosure config's
 ``night_state``; by default ``<sequencer name>-night-state.json`` next to
@@ -103,6 +106,9 @@ class NightState:
         #: The night the state is for (set by :meth:`load`).
         self.night: str | None = None
         self.telescopes: dict[str, TelescopeNight] = {}
+        #: Tonight's restarts of the spectrograph PC's server (the
+        #: sequencer's clock, UTC).
+        self.spectrograph_restarts: list[datetime] = []
         #: What :meth:`load` found: "restored", "new night" (none, or another
         #: night's), or "unreadable: ..." (moved aside).
         self.loaded = ""
@@ -111,6 +117,7 @@ class NightState:
         """Read the file for tonight (module doc); returns self."""
         self.night = self.night_of(self.clock())
         self.telescopes = {}
+        self.spectrograph_restarts = []
         if not self.path.exists():
             self.loaded = "new night"
             return self
@@ -122,6 +129,8 @@ class NightState:
                 self.loaded = f"new night (the file is {d.get('night')}'s)"
                 return self
             tels = {str(k): TelescopeNight(v) for k, v in (d.get("telescopes") or {}).items()}
+            spec = d.get("spectrograph") or {}
+            restarts = [datetime.fromisoformat(t) for t in spec.get("restarts") or []]
         except (OSError, ValueError, TypeError, AttributeError) as exc:
             aside = self.path.with_name(
                 f"{self.path.name}.corrupt-{self.clock().strftime('%Y%m%dT%H%M%S')}"
@@ -134,6 +143,7 @@ class NightState:
             log.error("night state %s unreadable (%r); moved to %s", self.path, exc, aside)
             return self
         self.telescopes = tels
+        self.spectrograph_restarts = restarts
         self.loaded = "restored"
         return self
 
@@ -150,6 +160,7 @@ class NightState:
             "night": self.night,
             "saved": self.clock().isoformat(),
             "telescopes": {k: v.to_dict() for k, v in sorted(self.telescopes.items())},
+            "spectrograph": {"restarts": [t.isoformat() for t in self.spectrograph_restarts]},
         }
         tmp = self.path.with_name(self.path.name + ".tmp")
         try:

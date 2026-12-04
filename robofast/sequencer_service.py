@@ -103,7 +103,12 @@ and optionally:
   rest of the entry: ``"kiwispec"``
   (:class:`~robofast.devices.kiwispec_service.KiwiSpecRemote`;
   ``docs/kiwispec.md``, ``docs/rv_night.md``) takes ``"url"``,
-  ``"timeout"``, ``"abort_timeout"`` and ``"queue_wait"`` (s).
+  ``"timeout"``, ``"abort_timeout"``, ``"refresh_timeout"`` (a status read
+  fresh) and ``"queue_wait"`` (s). ``restart`` (any type; optional):
+  the restart rung for the spectrograph PC's server,
+  ``{"command": [...], "timeout": 300, "settle": 10, "max_restarts": 1,
+  "min_interval": 1800}`` (:class:`~robofast.sequencer.SpectrographRestart`;
+  docs/kiwispec.md, "Restarting the spectrograph PC's server").
   ``instrument``, the sidecars' instrument name, is required with a data
   root. ``queue_wait`` (default ``sequencer.spectrograph_queue_wait``) is how
   long a request waits in the service's queue while another enclosure
@@ -209,7 +214,7 @@ from robofast.lease_client import RemoteSupervisor
 from robofast.owner import DeviceOwner
 from robofast.plan import CalibrationPlan, PlanProvider, StaticPlan, plan_from_config
 from robofast.plugins import load_config_plugins
-from robofast.sequencer import Sequencer, SequencerConfig, TelescopeUnit
+from robofast.sequencer import Sequencer, SequencerConfig, SpectrographRestart, TelescopeUnit
 from robofast.sequences import check_request_sequences, sequences_from_config
 from robofast.spectra import SpectrumRecorder
 from robofast.timeline import Timeline
@@ -540,6 +545,7 @@ def build(
         sequences=sequences,
         night_rule=night_rule,
         night_state=night_state_path(config, base),
+        spectrograph_restart=spectrograph_restart_from_config(config),
     )
     if triggers is not None:
         triggers.bind(seq.registry)
@@ -597,7 +603,7 @@ def check_plan_sequences(plan: PlanProvider, sequences: dict[str, Any]) -> None:
 
 #: A ``spectrograph`` entry's keys for any type (its type's client takes
 #: the rest: :attr:`~robofast.instruments.InstrumentType.client_keys`).
-SPECTROGRAPH_KEYS = {"type", "telescopes", "data_root", "instrument"}
+SPECTROGRAPH_KEYS = {"type", "telescopes", "data_root", "instrument", "restart"}
 
 
 def spectrograph_from_config(
@@ -646,6 +652,14 @@ def spectrograph_from_config(
             rule=NightRule.from_site(site),
         )
     return remote, names, recorder
+
+
+def spectrograph_restart_from_config(config: dict[str, Any]) -> SpectrographRestart | None:
+    """The ``spectrograph`` entry's ``restart`` (module doc), or None."""
+    entry = config.get("spectrograph")
+    if not isinstance(entry, dict) or entry.get("restart") is None:
+        return None
+    return SpectrographRestart.from_dict(entry["restart"])
 
 
 #: Timeline entries in each status snapshot.
@@ -715,6 +729,9 @@ def snapshot(seq: Sequencer, interval: float = 5.0) -> dict[str, Any]:
             "down": seq.spectrograph_down,
             "failures": seq.spectrograph_failures,
         }
+        if seq.spectrograph_restart is not None:
+            out["spectrograph"]["restarts"] = len(seq.spectrograph_restarts)
+            out["spectrograph"]["max_restarts"] = seq.spectrograph_restart.max_restarts
     if seq.imaging is not None:
         # The value registry (design.md 3.8), and frames lost per telescope.
         out["values"] = seq.imaging.registry.as_json()

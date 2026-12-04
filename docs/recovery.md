@@ -439,6 +439,13 @@ site's deployment, outside this repository, with their host names and
 credentials. `tests/e2e/pwi2_restart.py` is the hook the tests use: it
 restarts a PWI2 simulator process.
 
+The spectrograph has a restart hook of its own, with the same contract:
+the enclosure config's `spectrograph.restart` restarts the spectrograph
+PC's server when the sequencer's recovery check finds it unreachable (at
+most `max_restarts` a night, `min_interval` apart, counted in the night
+state; exhausted, a critical `spectrograph_restart_exhausted` asks a
+person). docs/kiwispec.md, "Restarting the spectrograph PC's server".
+
 ## In the rehearsal
 
 `python -m robofast.testing.rehearsal --recovery t1=t1-recovery.json`

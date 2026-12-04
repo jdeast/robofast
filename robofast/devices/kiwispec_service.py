@@ -15,8 +15,9 @@ All bodies are JSON; errors are ``{"error": ...}`` with 400 (bad request),
 (the spectrograph PC did not answer).
 
 * ``GET /status`` -- the last reading of every sensor, each with its age and
-  any error, the current job, and ``alarms`` (``?refresh=1`` reads now,
-  bounded).
+  any error, the current job, ``alarms``, and ``server_unreachable``
+  (below) (``?refresh=1`` reads now, bounded by ``status_timeout``:
+  :class:`KiwiSpecRemote` waits ``refresh_timeout`` for it).
 * ``POST /configure`` ``{"iodine": "in"|"out"|"flat"|mm, "led": bool,
   "heater": bool, "heater_setpoint": C}`` (every key optional) -- waits
   (bounded) for the iodine stage to arrive and the slit-flat LED to warm up.
@@ -114,6 +115,19 @@ it, the night of this service's clock by the config's ``site`` night rule
 (``{"timezone": "America/Phoenix", "night_rollover_hour": 12}``,
 :class:`robofast.clock.NightRule`, the rule every night name comes from);
 never the bare UT date, which would split a MINERVA night at 17:00 MST.
+
+The spectrograph PC's server
+----------------------------
+Every refresh judges whether the legacy ``spectrograph_server.py`` answered
+at all: ``/status`` ``server_unreachable`` says why it looks unreachable
+(every read of it in the last refresh failed at the transport -- refused,
+reset, no reply, a garbled reply -- or the refresh ran out of time before
+any answered), with ``server_unreachable_since``; None once it answers. A
+``fail`` reply is an answer. MINERVA 2026-12-02/04: the server's listener
+hung silently in a site network outage while its process stayed alive, and
+every command got ``[Errno 104] Connection reset by peer``. The sequencer's
+spectrograph check uses it to decide whether to restart the server through
+a site hook (docs/kiwispec.md, "Restarting the spectrograph PC's server").
 
 Safety
 ------
@@ -233,6 +247,25 @@ DEFAULT_OBJECT = {
 _OBJECT = re.compile(r"^[A-Za-z0-9_+-]{1,60}$")
 _NIGHT = re.compile(r"^n\d{8}$")
 _CLIENT = re.compile(r"^[A-Za-z0-9_.:/+-]{0,80}$")
+#: The status readings that come from the spectrograph PC's server, and
+#: the client method each is read with (in this order).
+SERVER_READINGS = {
+    "heater_temp": "cell_heater_temp",
+    "heater_setpoint": "cell_heater_get_set_temp",
+    "stage": "stage_position",
+    "spec_pressure": "spec_pressure",
+    "pump_pressure": "pump_pressure",
+    "expmeter_total": "expmeter_total",
+}
+#: A reading's error that means no reply came at all (``_read`` records
+#: ``"<exception class>: <message>"``): the server is unreachable or hung,
+#: not answering ``fail``.
+TRANSPORT_ERRORS = (
+    "KiwiSpecUnreachable:",
+    "KiwiSpecTimeout:",
+    "KiwiSpecProtocolError:",
+    "TimeoutError:",
+)
 JD_UNIX_EPOCH = 2440587.5
 
 
@@ -714,6 +747,12 @@ class KiwiSpec:
         #: Camera failures since the last good frame, and SI Image restarts.
         self.camera_failures = 0
         self.camera_restarts: list[dict[str, Any]] = []
+        #: The last refresh ran out of time (an alarm until one completes).
+        self.refresh_fault: str | None = None
+        #: Why the spectrograph PC's server looks unreachable, from the last
+        #: refresh (None: it answered), and since when (Unix time).
+        self.server_unreachable: str | None = None
+        self.server_unreachable_since: float | None = None
 
     # -- status -------------------------------------------------------------------
 
@@ -737,23 +776,57 @@ class KiwiSpec:
         return value
 
     async def refresh(self) -> None:
-        """Read every sensor once (each read bounded)."""
+        """Read every sensor once (the whole refresh bounded by
+        ``status_timeout``), then judge whether the spectrograph PC's server
+        answered at all (:attr:`server_unreachable`)."""
         if self._acquisition is not None and not self._acquisition.finished:
             return  # keep the wire free for the exposure meter
+        started = time.time()
+        timed_out = False
         try:
             async with asyncio.timeout(self.config.status_timeout):
-                await self._read("heater_temp", self.spec.cell_heater_temp())
-                await self._read("heater_setpoint", self.spec.cell_heater_get_set_temp())
-                await self._read("stage", self.spec.stage_position())
-                await self._read("spec_pressure", self.spec.spec_pressure())
-                await self._read("pump_pressure", self.spec.pump_pressure())
-                if self.config.flux_source == "expmeter":
-                    await self._read("expmeter_total", self.spec.expmeter_total())
+                for key, method in SERVER_READINGS.items():
+                    if key == "expmeter_total" and self.config.flux_source != "expmeter":
+                        continue
+                    await self._read(key, getattr(self.spec, method)())
                 await self._read("ccd_temp", self.camera.ccd_temperature())
                 if self.chiller is not None:
                     await self._read_chiller()
         except TimeoutError:
-            self.faults.append("status refresh timed out")
+            timed_out = True
+        self.refresh_fault = "status refresh timed out" if timed_out else None
+        self._judge_server(started, timed_out)
+
+    def _judge_server(self, started: float, timed_out: bool) -> None:
+        """Set :attr:`server_unreachable` from this refresh's reads of the
+        spectrograph PC's server (module doc, "The spectrograph PC's server"):
+        unreachable when none of them answered and each failed at the
+        transport (refused, reset, no reply, garbled), or the refresh ran out
+        of time before any answered. A ``fail`` reply (``i2stage_get_pos:
+        fail``) is an answer: the server is up. Reads the aux server serves
+        are not the server's."""
+        routes = getattr(self.spec, "routes_to_legacy", None)
+        transport, answered = [], False
+        for key, method in SERVER_READINGS.items():
+            if routes is not None and not routes(method):
+                continue
+            r = self.readings.get(key)
+            if r is None or r.get("at", 0.0) < started:
+                continue  # not read in this refresh
+            err = r.get("error")
+            if err is None or not err.startswith(TRANSPORT_ERRORS):
+                answered = True
+            else:
+                transport.append(f"{key}: {err}")
+        if answered or not (transport or (timed_out and routes is None)):
+            self.server_unreachable = None
+            self.server_unreachable_since = None
+            return
+        if timed_out:
+            transport.append("status refresh timed out")
+        self.server_unreachable = "; ".join(transport)[:500]
+        if self.server_unreachable_since is None:
+            self.server_unreachable_since = time.time()
 
     async def _read_chiller(self) -> None:
         assert self.chiller is not None
@@ -803,6 +876,8 @@ class KiwiSpec:
         for key, r in self.readings.items():
             if r.get("error"):
                 (warns if key in self.WARNING_READINGS else alarms).append(f"{key}: {r['error']}")
+        if self.refresh_fault:
+            alarms.append(self.refresh_fault)
         return alarms + self.faults[-5:], warns
 
     def alarms(self) -> list[str]:
@@ -829,6 +904,8 @@ class KiwiSpec:
             "flux_source": self.config.flux_source,
             "flux_reports": self.flux.status(),
             "camera_restarts": self.camera_restarts[-5:],
+            "server_unreachable": self.server_unreachable,
+            "server_unreachable_since": self.server_unreachable_since,
             "alarms": alarms,
             "warnings": warns,
         }
@@ -1950,11 +2027,19 @@ class KiwiSpecRemote:
         *,
         timeout: float = 10.0,
         abort_timeout: float = 45.0,
+        refresh_timeout: float = 45.0,
         client: str = "",
         queue_wait: float = 0.0,
     ) -> None:
         self.url = url.rstrip("/")
         self.timeout = timeout
+        #: How long ``status(refresh=True)`` waits: the service reads every
+        #: sensor first, bounded by its ``status_timeout`` (default 15 s). On
+        #: the real spectrograph PC each command is a new connection through
+        #: a tunnel, 1-2 s, so a refresh takes 8-15 s: longer than
+        #: ``timeout`` (MINERVA 2026-12-04: every recovery check ended in a
+        #: ReadTimeout, healthy server or not).
+        self.refresh_timeout = refresh_timeout
         self.abort_timeout = abort_timeout
         #: Who this is (the service's queue and job views show it), and how
         #: long ``expose`` and ``calibrate`` wait in the service's queue
@@ -1979,7 +2064,9 @@ class KiwiSpecRemote:
 
     async def status(self, refresh: bool = False) -> dict[str, Any]:
         """The service's status (``refresh``: read every sensor now, bounded)."""
-        return await self._call("GET", "/status?refresh=1" if refresh else "/status")
+        if refresh:
+            return await self._call("GET", "/status?refresh=1", timeout=self.refresh_timeout)
+        return await self._call("GET", "/status")
 
     def _queue(self, body: dict[str, Any]) -> tuple[dict[str, Any], float]:
         body = {**body}

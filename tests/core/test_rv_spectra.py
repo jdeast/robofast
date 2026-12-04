@@ -174,6 +174,10 @@ class FakeGuider:
         return True
 
 
+#: How a command to a hung spectrograph server fails (MINERVA 2026-12-04).
+LOST = "KiwiSpecProtocolError: led_turn_off: connection lost: [Errno 104] Connection reset by peer"
+
+
 class OutageSpectrograph(FakeSpectrograph):
     """A :class:`FakeSpectrograph` behind a KiwiSpec service that can stop
     answering, as :class:`~robofast.devices.kiwispec_service.KiwiSpecRemote`
@@ -183,7 +187,12 @@ class OutageSpectrograph(FakeSpectrograph):
       (``wait`` + ``timeout`` for a job poll) and raises ``KiwiSpecError``;
       ``abort`` gives up after ``abort_timeout`` (False);
     * ``mode = "down"``: every request is refused at once
-      (``KiwiSpecError``); ``abort`` answers False at once.
+      (``KiwiSpecError``); ``abort`` answers False at once;
+    * ``mode = "unreachable"``: the service answers but the spectrograph
+      PC's server does not (its listener hung, every command reset: MINERVA
+      2026-12-02/04; :meth:`lose_server`): ``expose`` and ``calibrate``
+      fail (503), ``status`` answers with the reads' transport errors as
+      alarms and ``server_unreachable``; ``job`` and ``abort`` answer.
 
     A job already running goes on (the spectrograph PC still exposes). A new
     ``expose`` while a job runs is ``KiwiSpecBusy`` (the service's 409).
@@ -196,6 +205,8 @@ class OutageSpectrograph(FakeSpectrograph):
         self.refused = 0
 
     async def _out(self, what: str, wait: float = 0.0) -> None:
+        if self.mode == "unreachable":
+            raise KiwiSpecError(f"{what}: 503 {LOST}")
         if self.mode == "hang":
             await asyncio.sleep(wait + self.timeout)
             raise KiwiSpecError(f"{what}: ReadTimeout: timed out")
@@ -219,17 +230,36 @@ class OutageSpectrograph(FakeSpectrograph):
         return await super().calibrate(frames, night)
 
     async def job(self, job_id, wait=0.0):
-        if self.mode is not None:
+        if self.mode in ("hang", "down"):
             await self._out(f"GET /jobs/{job_id}", wait)
         return await super().job(job_id, wait)
 
     async def status(self, refresh=False):
+        if self.mode == "unreachable":
+            st = await super().status(refresh)
+            return {
+                **st,
+                "busy": None,
+                "alarms": [f"stage: {LOST}", f"spec_pressure: {LOST}"],
+                "server_unreachable": f"stage: {LOST}; spec_pressure: {LOST}",
+            }
         if self.mode is not None:
             await self._out("GET /status")
         return await super().status(refresh)
 
+    async def lose_server(self) -> None:
+        """The spectrograph PC's server stops answering (``unreachable``):
+        a job running fails, as the service's does."""
+        self.mode = "unreachable"
+        job = self.jobs.get(self.current) if self.current else None
+        if job is not None and job["state"] == "running":
+            task = self.tasks[job["id"]]
+            task.cancel()
+            await asyncio.wait({task})
+            job["state"], job["error"] = "failed", LOST
+
     async def abort(self, reason, *, timeout=None):
-        if self.mode is not None:
+        if self.mode in ("hang", "down"):
             self._log("abort_unanswered", reason=reason, mode=self.mode)
             if self.mode == "hang":
                 await asyncio.sleep(self.abort_timeout if timeout is None else timeout)

@@ -857,7 +857,7 @@ class SpectrographRestart:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> SpectrographRestart:
         if not isinstance(d, dict):
-            raise ValueError("spectrograph.restart: {'command': [...], ...} (docs/kiwispec.md)")
+            raise ValueError("spectrograph.restart: {'command': [...], ...}")
         d = {k: v for k, v in d.items() if not k.startswith("_")}
         hook = {k: v for k, v in d.items() if k not in cls.KEYS}
         unknown = set(hook) - {"command", "url", "method"}

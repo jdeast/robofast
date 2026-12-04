@@ -230,11 +230,30 @@ a plan that has ``set_spectrograph_available`` (else ``failed``) and
 counted. After ``spectrograph_max_failures`` faults in a row the
 spectrograph is marked down (``spectrograph_down``, critical; the status
 snapshot's ``spectrograph.down``), the plan is told, and spectrum and
-spectrograph-calibration observations fail at once without slewing; imaging
-goes on. While down its status is checked every
+spectrograph-calibration observations are not tried (no slew, no new
+fault: ``spectrograph_skipped``); imaging goes on. A plan that is told gets
+them back (``interrupted``) and holds them until the spectrograph is up; a
+fixed list (a calibration or static plan: no ``set_spectrograph_available``)
+gets them ``unsupported``, so the telescope goes on with the rest of its
+list and a calibration run ends. MINERVA dry run 2026-12-04: the morning
+calibrations' spectrograph calibration, reported ``failed`` to the
+calibration plan, went back to the front of its queue and was handed out
+again at once, about every 0.5 ms for two hours (a 13 GB log, then the
+kernel killed the night for its memory). While down its status is checked every
 ``spectrograph_recovery_interval``; a passing check (with
 ``spectrograph_auto_recover``) or the operator's :meth:`Sequencer.clear_spectrograph`
 marks it up. docs/rv_night.md.
+
+A target that fails at once
+---------------------------
+No plan can spin a telescope on one target: after
+``target_quick_failures`` (3) tries of the same target in a row that ended
+with no frame (failed or interrupted) within ``target_retry_window`` (60 s),
+the telescope holds (``target_hold``, a warning; still in the generation,
+nothing parked) for ``target_retry_backoff`` (30 s) before it asks the plan
+again, doubling with each hold in a row up to ``target_retry_max`` (600 s).
+A frame taken, a completed observation, or another target resets it. A
+preemption, or the spectrograph coming back up, ends a hold early.
 
 A camera that cannot reach its setpoint
 ---------------------------------------
@@ -734,6 +753,17 @@ class TelescopeUnit:
     restored: dict[str, str] = field(default_factory=dict, init=False)
     #: Set when an escalation ends: wakes whatever waits for it to rejoin.
     rejoin: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    #: The observation being tried (its name, ``time.monotonic()`` at its
+    #: start) until it is reported: the target retry guard (module doc, "A
+    #: target that fails at once") counts its outcome.
+    attempt: tuple[str, float] | None = field(default=None, init=False)
+    #: That guard's state: the target that last ended with no frame, when
+    #: its tries did (``time.monotonic()``, within ``target_retry_window``),
+    #: how many holds it caused in a row, and the end of the current hold.
+    quick_target: str | None = field(default=None, init=False)
+    quick_fails: list[float] = field(default_factory=list, init=False)
+    target_holds: int = field(default=0, init=False)
+    hold_until: float = field(default=0.0, init=False)
 
     @property
     def active(self) -> bool:
@@ -809,6 +839,15 @@ class SequencerConfig:
     #: Config-defined sequences (docs/sequences.md): how long a sequence's
     #: cleanup (lamps off, the calibration stage out, ...) may take.
     sequence_cleanup_timeout: float = 120.0
+    #: The target retry guard (module doc, "A target that fails at once"):
+    #: after ``target_quick_failures`` tries of one target in a row that
+    #: ended with no frame within ``target_retry_window`` s, the telescope
+    #: holds ``target_retry_backoff`` s before it asks the plan again,
+    #: doubling with every hold in a row, up to ``target_retry_max``.
+    target_quick_failures: int = 3
+    target_retry_window: float = 60.0
+    target_retry_backoff: float = 30.0
+    target_retry_max: float = 600.0
 
 
 @dataclass
@@ -1716,6 +1755,10 @@ class Sequencer:
             while await self._wait_out_backoff(state, unit):
                 if state.idle_release.is_set():
                     return  # every telescope idle: the generation is ending
+                if unit.hold_until > time.monotonic():
+                    await self._target_hold(state, unit)
+                    if state.idle_release.is_set():
+                        return
                 # A preemption asked for before this point is served by the
                 # plan's answer (a ToO is already queued there).
                 unit.preempt_policy = None
@@ -1765,6 +1808,10 @@ class Sequencer:
                 if state.closed and obs.light:
                     self._give_back(unit, obs)  # the plan changed its mind
                     return
+                unit.attempt = (obs.name, time.monotonic())
+                if self._spectrograph_refuses(unit, obs):
+                    self._spectrograph_skip(state, unit, obs)
+                    continue
                 taken: list[Any] = []
                 try:
                     await self._observe_preemptible(state, unit, tel, cam, obs, taken)
@@ -1834,7 +1881,98 @@ class Sequencer:
                 unit.last_unsupported = None
         finally:
             unit.idle = unit.exposing = False
+            unit.attempt = None
             state.leave(unit.name)
+
+    def _spectrograph_refuses(self, unit: TelescopeUnit, obs: Observation) -> bool:
+        """``obs`` needs the spectrograph and it is marked down (a member of
+        another telescope's spectrum only feeds it: not refused here)."""
+        handler = OBSERVATION_KINDS.get(obs.kind)
+        return (
+            handler is not None
+            and handler.spectrograph
+            and self.spectrograph_down is not None
+            and not (obs.spectrum and obs.spectrum.get("leader") not in (None, unit.name))
+        )
+
+    def _spectrograph_skip(self, state: _Generation, unit: TelescopeUnit, obs: Observation) -> None:
+        """An observation that needs the spectrograph while it is marked
+        down (module doc, "Spectrograph health"): not tried, not another
+        fault. A plan that is told (``set_spectrograph_available``) gets it
+        back (``interrupted``: it holds it until the spectrograph is up); a
+        fixed list (a calibration plan, a static plan) gets it
+        ``unsupported``, so the telescope goes on with the rest of its list
+        and the run ends rather than ask for it again and again."""
+        why = f"the spectrograph is marked down: {self.spectrograph_down}"
+        told = getattr(self.plan, "set_spectrograph_available", None) is not None
+        if told:
+            self._report(unit, obs, "interrupted", [])
+        else:
+            hook = getattr(self.plan, "unsupported", None)
+            if hook is not None:
+                try:
+                    hook(unit.name, obs, why)
+                except Exception:  # the plan's bug must not end this telescope's night
+                    log.exception("%s: plan.unsupported(%s, %s)", self.name, unit.name, obs.name)
+            self._report(unit, obs, "unsupported", [])
+        self._event(
+            "spectrograph_skipped",
+            gen=state.gen,
+            telescope=unit.name,
+            target=obs.name,
+            reason=why,
+            requeued=told,
+            level="warning",
+        )
+        log.warning("%s: %s: %s skipped: %s", self.name, unit.name, obs.name, why)
+
+    def _note_attempt(
+        self, unit: TelescopeUnit, obs: Observation, outcome: str, frames: int
+    ) -> None:
+        """The target retry guard (module doc, "A target that fails at
+        once"): count a try that ended with no frame; after
+        ``target_quick_failures`` of one target in a row within
+        ``target_retry_window``, hold the telescope before it asks again."""
+        cfg = self.config
+        now = time.monotonic()
+        if outcome in ("complete", "unsupported") or frames > 0:
+            unit.quick_target, unit.quick_fails, unit.target_holds = None, [], 0
+            return
+        if unit.quick_target != obs.name:
+            unit.quick_target, unit.quick_fails, unit.target_holds = obs.name, [], 0
+        unit.quick_fails = [t for t in unit.quick_fails if now - t < cfg.target_retry_window]
+        unit.quick_fails.append(now)
+        if len(unit.quick_fails) < max(1, cfg.target_quick_failures):
+            return
+        seconds = min(cfg.target_retry_backoff * 2.0**unit.target_holds, cfg.target_retry_max)
+        unit.target_holds += 1
+        unit.quick_fails = []
+        unit.hold_until = max(unit.hold_until, now + seconds)
+        self._event(
+            "target_hold",
+            telescope=unit.name,
+            target=obs.name,
+            outcome=outcome,
+            holds=unit.target_holds,
+            seconds=seconds,
+            level="warning",
+        )
+        log.warning(
+            "%s: %s: %s ended with no frame %d times in %.0f s; holding %.0f s",
+            self.name,
+            unit.name,
+            obs.name,
+            cfg.target_quick_failures,
+            cfg.target_retry_window,
+            seconds,
+        )
+
+    async def _target_hold(self, state: _Generation, unit: TelescopeUnit) -> None:
+        """Wait out the target retry guard's hold (still in the generation;
+        a preemption, the spectrograph coming back up or the generation's
+        idle release ends it early)."""
+        await _wait_any([unit.wake, state.idle_release], unit.hold_until - time.monotonic())
+        unit.hold_until = 0.0
 
     async def _unsupported(
         self,
@@ -2102,6 +2240,9 @@ class Sequencer:
         )
 
     def _report(self, unit: TelescopeUnit, obs: Observation, outcome: str, taken: list) -> None:
+        if unit.attempt is not None and unit.attempt[0] == obs.name:
+            unit.attempt = None
+            self._note_attempt(unit, obs, outcome, len(taken))
         files = [
             f.path
             for f in taken

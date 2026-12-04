@@ -19,7 +19,7 @@ import pytest
 
 from robofast.console.hold import OperatorHold, send_command
 from robofast.devices.kiwispec_client import KiwiSpecBusy
-from robofast.plan import Observation, StaticPlan
+from robofast.plan import CalibrationPlan, Observation, StaticPlan
 from robofast.testing.checks import wait_until
 
 from .test_rv_spectra import FakeSpectrograph, events, run_to_end, rv_rig, spectrum_target
@@ -257,3 +257,105 @@ async def test_the_console_parks_one_telescope_now(make_rig, tmp_path):
         assert plan.holds == {}
     finally:
         serve.cancel()
+
+
+# -- a spectrograph marked down during calibrations (MINERVA dry run 2026-12-04) ---------
+
+CAL_FRAMES = [{"kind": "bias", "exptime": 0, "n": 1}, {"kind": "dark", "exptime": 0.1, "n": 1}]
+
+
+def _starts(rig, target):
+    return [e for e in events(rig, "target_start") if e.detail["target"] == target]
+
+
+async def test_a_calibration_run_ends_when_the_spectrograph_is_marked_down(make_rig, tmp_path):
+    """MINERVA dry run 2026-12-04: the morning calibrations' spectrograph
+    jobs failed 3 times and the spectrograph was marked down; the calibration
+    plan got the observation back (``failed``: re-queued at the front), and
+    the sequencer handed it out again at once, refused it ("marked down")
+    and so on, every 0.5 ms for two hours, until the kernel killed the
+    night. Now the run skips it, takes the rest of the list, and ends."""
+    plan = CalibrationPlan(["t1", "t2"], biases=1, spectrograph=CAL_FRAMES)
+    rig = health_rig(make_rig, tmp_path, plan, spectrograph_recovery_interval=60.0)
+    await run_to_end(rig, timeout=60.0)
+    seq = rig.sequencer
+    assert seq.spectrograph_down and "2 faults in a row" in seq.spectrograph_down
+    # Two tries (the faults that marked it down), then one skip: no spin.
+    assert len(_starts(rig, "spectrograph calibration")) == 2
+    assert len([c for c in rig.spec.calls if c[0] == "calibrate"]) == 2
+    [skip] = events(rig, "spectrograph_skipped")
+    assert skip.detail["target"] == "spectrograph calibration"
+    assert skip.detail["requeued"] is False
+    assert [e.detail["failures"] for e in events(rig, "spectrograph_error")] == [1, 2]
+    assert [u[1] for u in plan.unsupported_log] == ["spectrograph calibration"]
+    # The telescopes' own darks were still taken; nobody's error.
+    assert ("t1", "bias", "complete", 1) in plan.history
+    assert ("t2", "bias", "complete", 1) in plan.history
+    assert not events(rig, "telescope_error")
+    assert all(u.finished and not u.gave_up for u in seq.units.values())
+
+
+class StubbornPlan(SpecPlan):
+    """Told the spectrograph is down, but hands out the same spectrum anyway
+    (a plan's bug): the sequencer must not spin on it."""
+
+    n = 0
+
+    def _obs(self):
+        return Observation.from_dict(spectrum_target("rv", feed=["t1"], id=f"rv-{self.n}"))
+
+    async def next_observation(self, telescope):
+        if telescope != "t1":
+            return None
+        self.n += 1
+        return self._obs()
+
+    async def peek(self, telescope):
+        return None if telescope != "t1" else self._obs()
+
+
+async def test_a_target_handed_out_again_at_once_is_held(make_rig, tmp_path):
+    """The target retry guard (sequencer module doc, "A target that fails
+    at once"): 3 quick no-frame tries of one target, then a hold of 30 s,
+    60 s, 120 s, ... (at most 600 s); never a spin."""
+    plan = StubbornPlan()
+    rig = health_rig(
+        make_rig,
+        tmp_path,
+        plan,
+        spectrograph_recovery_interval=10**6,
+        idle_release_after=None,
+        **NO_WALL_CLOCK["seq"],
+    )
+    await rig.start()
+    await asyncio.sleep(1800.0)  # virtual
+    starts = _starts(rig, "rv")
+    skips = events(rig, "spectrograph_skipped")
+    holds = events(rig, "target_hold")
+    assert rig.sequencer.spectrograph_down is not None
+    assert len(starts) < 50, f"{len(starts)} starts in 30 min"
+    assert [h.detail["seconds"] for h in holds[:5]] == [30.0, 60.0, 120.0, 240.0, 480.0]
+    assert all(h.detail["seconds"] <= 600.0 for h in holds)
+    assert all(s.detail["requeued"] is True for s in skips)
+    assert len(events(rig, "spectrograph_error")) == 2  # a skip is not another fault
+    assert not events(rig, "telescope_error")
+
+
+async def test_a_frame_resets_the_target_retry_guard(make_rig, tmp_path):
+    seq = health_rig(make_rig, tmp_path, SpecPlan()).sequencer
+    unit = seq.units["t1"]
+    obs = Observation.from_dict(IMAGE)
+    for outcome, frames in [("failed", 0), ("interrupted", 0), ("failed", 1), ("failed", 0)]:
+        unit.attempt = (obs.name, 0.0)
+        seq._report(unit, obs, outcome, [object()] * frames)
+    assert unit.hold_until == 0.0 and unit.quick_fails and len(unit.quick_fails) == 1
+    other = Observation.from_dict({**IMAGE, "name": "other"})
+    for _ in range(2):
+        unit.attempt = (other.name, 0.0)
+        seq._report(unit, other, "failed", [])
+    assert unit.hold_until == 0.0  # another target starts its own count
+    unit.attempt = (other.name, 0.0)
+    seq._report(unit, other, "failed", [])
+    assert unit.hold_until > 0.0 and unit.target_holds == 1
+    [hold] = seq.timeline.events("target_hold")
+    assert hold.detail["target"] == "other" and hold.detail["seconds"] == 30.0

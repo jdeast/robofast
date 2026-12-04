@@ -323,7 +323,9 @@ FilterWheel (`Names`) and the wheel moved to it, bounded by
 `filter_timeout`; the port is selected with the telescope's Alpaca
 `Action(port_action, port)` (configurable per telescope: PWI4 on the
 CDK700s), bounded by `port_timeout`. Both happen before the exposures,
-while the enclosure opens. A telescope without a filter wheel or a
+while the enclosure opens. A spectrum names no port; a telescope's
+`spectrum_port` (docs/rv_night.md) is selected the same way for each
+spectrum it takes. A telescope without a filter wheel or a
 `port_action`, or a filter its wheel lacks, reports that observation
 `unsupported` (not an error of that telescope: it goes on with its next
 target, and the dispatch scheduler offers that configuration only to the

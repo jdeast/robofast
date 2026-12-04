@@ -296,6 +296,16 @@ async def test_example_calibration_plan_and_telescope_options():
         assert seq.config.idle_release_after == 900
     finally:
         await remote.aclose()
+    entry = {"telescope": "127.0.0.1:1", "camera": "127.0.0.1:1"}
+    [unit] = build_units(
+        {"telescopes": {"t1": {**entry, "port_action": "SelectPort", "spectrum_port": "fau"}}},
+        Timeline(),
+        1.0,
+    )
+    assert unit.spectrum_port == "fau" and unit.port_action == "SelectPort"
+    for bad in ({"spectrum_port": "fau"}, {"port_action": "SelectPort", "spectrum_port": ""}):
+        with pytest.raises(ValueError, match="spectrum_port"):
+            build_units({"telescopes": {"t1": {**entry, **bad}}}, Timeline(), 1.0)
     for bad in ({"port_action": ""}, {"autoguider": "127.0.0.1:1"}):
         entry = {"telescope": "127.0.0.1:1", "camera": "127.0.0.1:1", **bad}
         with pytest.raises(ValueError):

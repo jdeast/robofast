@@ -20,7 +20,8 @@ example; its shape::
                "lamps": {"switch": "host:port/N", ...},  # optional: docs/pulizzi.md
                "adc": "host:port/N",              # optional: docs/adc.md
                "limits": {"min_alt": 21, "max_alt": 83},  # manual-slew limits, deg
-               "port_action": "..."},             # optional: M3 port Action
+               "port_action": "...",              # optional: M3 port Action
+               "spectrum_port": "fau"},           # optional: the port spectra use
         "t2": {...}
       },
       "safety": {...SafetyConfig fields...},

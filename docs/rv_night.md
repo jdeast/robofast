@@ -183,6 +183,11 @@ telescope's error:
   enclosure's `operator_control` directory, like the console's pause).
   Marked up (`spectrograph_up`), the plan is told, the count is reset and
   idle telescopes are woken.
+* **Restart.** With a restart hook (the spectrograph entry's `restart`),
+  a check that finds the spectrograph PC's server unreachable (the
+  service's `server_unreachable`) runs the hook, at most `max_restarts` a
+  night, and checks again at once (`spectrograph_restart` events;
+  docs/kiwispec.md, "Restarting the spectrograph PC's server").
 
 Settings (`SequencerConfig`, defaults): `spectrum_ready_timeout` 300 s,
 `spectrum_check_interval` 2 s, `spectrum_poll` 2 s, `spectrum_margin` 180 s

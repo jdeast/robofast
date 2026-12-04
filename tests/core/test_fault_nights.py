@@ -826,3 +826,114 @@ async def test_calibrations_while_the_spectrograph_is_marked_down(make_rig, tmp_
         assert ("t2", "dark300", "complete", 2) in plan.history
     assert all(u.finished and not u.gave_up for u in seqr.units.values())
     assert not tl.events("lease_granted")
+
+
+async def test_the_spectrograph_server_hangs_mid_night(make_rig, tmp_path):
+    """MINERVA 2026-12-03/04: the legacy ``spectrograph_server.py`` on the
+    spectrograph PC hung (its listener stopped in a site network outage, the
+    process alive): every command got ``[Errno 104] Connection reset by
+    peer``, three spectra failed, the sequencer marked the spectrograph down
+    and re-checked it every 5 min, and only a person (killing the process,
+    running its scheduled task) brought it back.
+
+    Here, at the shipped timings, MINERVA's RV night with the spectrograph's
+    restart hook (one a night): the server hangs 2 h in. Spectroscopy is
+    taken offline, the hook runs once (never while a spectrum exposes), the
+    check passes, spectra resume and complete. It hangs again 2 h later: its
+    one restart is used, so the hook does not run again, a person is asked
+    (critical), the spectrograph stays down and imaging goes on."""
+    from robofast.sequencer import SpectrographRestart
+
+    forever = {"min_interval": 0}
+    born = time.monotonic()
+    rv = _rv_group("rv", priority=2.0)
+    rv["requests"][0].setdefault("extra_params", {}).update(cadence=forever, max_attempts=10**6)
+    plan = make(
+        [
+            group(
+                "a", telescopes=["t1"], exptime=300.0, count=3, cadence=forever, max_attempts=10**6
+            ),
+            group(
+                "b", telescopes=["t2"], exptime=300.0, count=3, cadence=forever, max_attempts=10**6
+            ),
+            rv,
+        ],
+        limits=_limits(),
+        instruments=KIWISPEC,
+        clock=lambda: MIDNIGHT + timedelta(seconds=(time.monotonic() - born) / 100.0),
+    )
+    rig = make_rig(safety=SHIPPED_SAFETY, seq=SHIPPED_SEQ, command_timeout=5.0, telescopes=2,
+                   plan=plan)  # fmt: skip
+    rig.dome._travel = TRAVEL
+    for tel in rig.tels:
+        tel._slew_time, tel._park_time = 30.0, 40.0
+    seqr = rig.sequencer
+    spec = seqr.spectrograph = OutageSpectrograph(rig.timeline)
+    seqr.spectra = SpectrumRecorder(tmp_path / "spectra", "minerva", MTHOPKINS, "kiwispec")
+    for name in ("t1", "t2"):
+        seqr.units[name].guider = CloudyGuider(rig.timeline, name)
+    # MINERVA's (sites/minerva/aqawan1.json): one restart a night.
+    seqr.spectrograph_restart = SpectrographRestart(
+        {"command": ["/usr/local/lib/robofast/hooks/kiwispec-restart"]},
+        timeout=300.0,
+        settle=10.0,
+        max_restarts=1,
+        min_interval=1800.0,
+    )
+    hooks: list[tuple[float, dict | None]] = []
+
+    async def hook(spec_hook, timeout):
+        # The site hook: kill the hung process, run the scheduled task, and
+        # exit once the server listens again (it re-initializes the iodine
+        # stage: ~50 s).
+        hooks.append((time.monotonic(), spec.running()))
+        await asyncio.sleep(50.0)
+        spec.mode = None
+        return "spectrograph_server.py listening on 44445"
+
+    seqr.restart_hook = hook
+    tl = rig.timeline
+    serve = asyncio.create_task(plan.serve())
+    await rig.start()
+    t0 = time.monotonic()
+    try:
+        await asyncio.sleep(2 * 3600.0)
+        assert rig.dome_open() and tl.events("spectrum_done", "seq")
+        await spec.lose_server()
+        t_hang = time.monotonic()
+        await asyncio.sleep(2 * 3600.0)
+        assert spec.mode is None and seqr.spectrograph_down is None
+        refused_first = spec.refused
+        await spec.lose_server()
+        t_hang2 = time.monotonic()
+        images = rig.cams[0].exposures_started + rig.cams[1].exposures_started
+        await asyncio.sleep(3600.0)
+    finally:
+        serve.cancel()
+    rel = lambda t: f"{t - t0:.0f}s"  # noqa: E731
+    downs = [e.t for e in tl.events("spectrograph_down", "seq")]
+    ups = [e.t for e in tl.events("spectrograph_up", "seq")]
+    restarts = tl.events("spectrograph_restart", "seq")
+    done = [e.t for e in tl.events("spectrum_done", "seq")]
+    # Offline after at most spectrograph_max_failures spectra.
+    assert refused_first <= SPEC.spectrograph_max_failures
+    assert len(downs) == 2 and t_hang < downs[0] < t_hang2 < downs[1]
+    # The hook ran once, at a check after it was marked down, with nothing
+    # exposing; the check after it passed (no person).
+    assert len(hooks) == 1, [rel(t) for t, _ in hooks]
+    when, running = hooks[0]
+    assert downs[0] < when < downs[0] + SPEC.spectrograph_recovery_interval + 60
+    assert running is None
+    [r] = restarts
+    assert r.detail["ok"] is True and "listening" in r.detail["output"]
+    assert "Errno 104" in r.detail["why"]
+    assert len(ups) == 1 and r.t < ups[0] < r.t + 60, (rel(r.t), [rel(t) for t in ups])
+    # Spectra resume and complete after the restart.
+    assert [t for t in done if ups[0] < t < t_hang2], f"no spectrum after {rel(ups[0])}"
+    # The second hang: no second restart; a person is asked, once; it stays
+    # down, and imaging goes on.
+    [ex] = tl.events("spectrograph_restart_exhausted", "seq")
+    assert ex.t > downs[1] and ex.detail["level"] == "critical"
+    assert seqr.spectrograph_down is not None
+    assert not [t for t in done if t > downs[1] + 60]
+    assert rig.cams[0].exposures_started + rig.cams[1].exposures_started > images

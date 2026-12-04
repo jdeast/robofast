@@ -44,7 +44,10 @@ the same port. The backlight is an LED on an arm (``backlight_arm``:
 Faults (:meth:`set_fault`): ``hang`` (the spectrograph server reads a command
 and never answers, blocking every later one, as the real single-threaded
 server would), ``garble`` (replies are noise), ``drop`` (connections close
-without a reply), ``camera_hang`` (acquisitions and terminations never
+without a reply, which the client reads as the server's ``fail``),
+``reset`` (every connection is reset once its command is read: ``[Errno
+104] Connection reset by peer``, as from MINERVA's hung server on
+2026-12-02/04), ``camera_hang`` (acquisitions and terminations never
 finish), ``camera_wedged`` (SI Image takes commands and never answers them,
 until it is killed), ``ccd_warm`` (the CCD reads ``ccd_warm_temp``),
 ``stage_stuck`` (moves are accepted but the stage does not move). :meth:`crash` stops the
@@ -72,6 +75,7 @@ import ipaddress
 import json
 import logging
 import math
+import socket
 import struct
 import time
 from collections.abc import Callable
@@ -121,7 +125,16 @@ UNDEFINED = frozenset(
     }
 )
 FAULTS = frozenset(
-    {"hang", "garble", "drop", "camera_hang", "camera_wedged", "ccd_warm", "stage_stuck"}
+    {
+        "hang",
+        "garble",
+        "drop",
+        "reset",
+        "camera_hang",
+        "camera_wedged",
+        "ccd_warm",
+        "stage_stuck",
+    }
 )
 
 
@@ -455,6 +468,15 @@ class KiwiSpecSim:
                     await self._unhang.wait()
                     return
                 if "drop" in self.faults:
+                    return
+                if "reset" in self.faults:
+                    # SO_LINGER 0: close() sends RST, not FIN.
+                    sock = writer.get_extra_info("socket")
+                    if sock is not None:
+                        sock.setsockopt(
+                            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                        )
+                    writer.transport.abort()
                     return
                 if self.config.latency:
                     await asyncio.sleep(self.config.latency)

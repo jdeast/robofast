@@ -913,6 +913,12 @@ class PWISim(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    #: The listen backlog (socketserver's default is 5). The PWI server's
+    #: status watch, its requests and the test's own share it; under load
+    #: the accept thread runs late, a full backlog drops new connections,
+    #: and the server's 2 s connect times out (CI 2026-12-04:
+    #: test_pwi4_without_homed_flag_counts_as_unhomed_until_homed_here).
+    request_queue_size = 64
 
     def __init__(
         self,

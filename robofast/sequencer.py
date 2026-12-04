@@ -255,6 +255,25 @@ again, doubling with each hold in a row up to ``target_retry_max`` (600 s).
 A frame taken, a completed observation, or another target resets it. A
 preemption, or the spectrograph coming back up, ends a hold early.
 
+The restart rung (``spectrograph_restart``, the enclosure config's
+``spectrograph.restart``; :class:`SpectrographRestart`): a failed check
+whose status says the spectrograph PC's server is unreachable
+(``server_unreachable``: every read of it failed at the transport, while
+the spectrograph service itself answers) runs the site's restart hook
+(:func:`robofast.recovery.run_hook`; it must kill the hung server and start
+it, and exit 0 only once it listens again), waits ``settle`` and checks
+again at once; a passing check marks the spectrograph up as above. Never for
+an alarm the server reports (a pressure out of range, ``i2stage_get_pos:
+fail``), never while the spectrograph is busy or a job is running (another
+enclosure's), at most ``max_restarts`` a night (kept in the night state,
+below) and ``min_interval`` s apart. Each restart is a
+``spectrograph_restart`` event (``ok``, ``output`` or ``error``); with the
+restarts used up and the server still unreachable ``min_interval`` after
+the last, ``spectrograph_restart_exhausted`` (critical, once: a person must
+restart it), and the checks go on. MINERVA 2026-12-03/04: the legacy server hung
+in a site network outage (its process alive, every command reset), three
+spectra failed, and only a person could bring it back. docs/kiwispec.md.
+
 A camera that cannot reach its setpoint
 ---------------------------------------
 A cooled camera (docs/cooling.md) whose cooler is on but whose CCD is still
@@ -293,7 +312,8 @@ file), what one run decided for the night holds in the next: a telescope
 that gave up stays given up, a disabled camera stays disabled (the plan is
 told at the start; its cooler is not touched), the recovery ladders' power
 cycles count towards ``max_powercycles`` and ``min_interval`` (and the
-incidents and escalation agent runs towards theirs) across the runs. A run
+incidents and escalation agent runs towards theirs, the spectrograph's
+restarts towards ``max_restarts``) across the runs. A run
 reads it at its start (``night_state_restored`` per telescope it applies to)
 and writes it as each decision is made. Another night's file is ignored:
 everything resets at the next night (the night rule of the frames).
@@ -404,7 +424,7 @@ from robofast.orbit import Orbit
 from robofast.owner import DeviceError, DeviceOwner, Grant, GrantRevoked, Unsupported
 from robofast.plan import Idle, Observation, PlanProvider, as_plan
 from robofast.pointmodel import PointingCorrector
-from robofast.recovery import MountAccess, RecoveryLadder, RecoveryResult
+from robofast.recovery import MountAccess, RecoveryLadder, RecoveryResult, run_hook
 from robofast.registry import ValueRegistry
 from robofast.rotcal import RotatorSetup
 from robofast.safety import LeaseRevoked, OpenLease, RecoveryRefused, SafetySupervisor
@@ -427,6 +447,7 @@ __all__ = [
     "SpectrographError",
     "SpectrographFault",
     "SpectrographHook",
+    "SpectrographRestart",
     "SpectrumFailed",
     "TelescopeUnit",
     "Unsupported",
@@ -850,6 +871,52 @@ class SequencerConfig:
     target_retry_max: float = 600.0
 
 
+#: Job states that mean the spectrograph is exposing (no restart then).
+_JOB_ACTIVE = ("queued", "running")
+
+
+@dataclass
+class SpectrographRestart:
+    """The spectrograph's restart rung (module doc, "Spectrograph health";
+    the enclosure config's ``spectrograph.restart``, docs/kiwispec.md):
+    ``hook`` (``{"command": [...]}`` or ``{"url": ..., "method"?}``, run by
+    :func:`robofast.recovery.run_hook`, bounded by ``timeout``; it exits 0
+    only once the spectrograph PC's server listens again), then ``settle``
+    s; at most ``max_restarts`` a night, ``min_interval`` s apart."""
+
+    hook: dict[str, Any]
+    timeout: float = 300.0
+    settle: float = 10.0
+    max_restarts: int = 1
+    min_interval: float = 1800.0
+
+    #: The config keys besides the hook's own.
+    KEYS = ("timeout", "settle", "max_restarts", "min_interval")
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> SpectrographRestart:
+        if not isinstance(d, dict):
+            raise ValueError("spectrograph.restart: {'command': [...], ...}")
+        d = {k: v for k, v in d.items() if not k.startswith("_")}
+        hook = {k: v for k, v in d.items() if k not in cls.KEYS}
+        unknown = set(hook) - {"command", "url", "method"}
+        if unknown:
+            raise ValueError(f"spectrograph.restart: unknown keys {sorted(unknown)}")
+        cmd = hook.get("command")
+        if cmd is not None and (not isinstance(cmd, list) or not cmd):
+            raise ValueError("spectrograph.restart.command: a list (no shell)")
+        if not (cmd or hook.get("url")):
+            raise ValueError("spectrograph.restart: a command or a url")
+        r = cls(hook, **{k: d[k] for k in cls.KEYS if k in d})
+        r.timeout, r.settle = float(r.timeout), float(r.settle)
+        r.max_restarts, r.min_interval = int(r.max_restarts), float(r.min_interval)
+        if r.timeout <= 0 or r.settle < 0 or r.max_restarts < 0 or r.min_interval < 0:
+            raise ValueError(
+                "spectrograph.restart: timeout > 0; settle, max_restarts, min_interval >= 0"
+            )
+        return r
+
+
 @dataclass
 class CleanupReport:
     """What a cleanup achieved, by telescope name."""
@@ -1029,6 +1096,7 @@ class Sequencer:
         sequences: dict[str, Any] | None = None,
         night_rule: NightRule | None = None,
         night_state: str | Path | None = None,
+        spectrograph_restart: SpectrographRestart | None = None,
     ) -> None:
         units = list(telescopes)
         if telescope is not None or camera is not None:
@@ -1084,6 +1152,14 @@ class Sequencer:
         self.spectrograph_failures = 0
         self.spectrograph_down: str | None = None
         self._spec_recovery: asyncio.Task | None = None
+        #: The restart rung (module doc, "Spectrograph health"; None: none),
+        #: the hook runner (tests pass fakes), tonight's restarts
+        #: (``time.monotonic``; kept in the night state by the sequencer's
+        #: clock), and whether their running out has been escalated.
+        self.spectrograph_restart = spectrograph_restart
+        self.restart_hook: Callable[[dict[str, Any], float], Awaitable[str]] = run_hook
+        self.spectrograph_restarts: list[float] = []
+        self._spec_restarts_escalated = False
         #: Escalations running (an agent at work; docs/recovery.md), agent
         #: runs per (telescope, device) and the faults escalated tonight.
         self._escalations: set[asyncio.Task] = set()
@@ -1292,16 +1368,22 @@ class Sequencer:
         a passing check marks it up."""
         cfg = self.config
         me = asyncio.current_task()
+        delay = cfg.spectrograph_recovery_interval
         # Also ends once it is no longer the current check, even if its
         # cancel was lost (robofast.cancel).
         while self.spectrograph_down is not None and self._spec_recovery is me:
-            await asyncio.sleep(cfg.spectrograph_recovery_interval)
+            await asyncio.sleep(delay)
+            delay = cfg.spectrograph_recovery_interval
             if self.spectrograph is None or self._spec_recovery is not me:
                 return
+            # A fresh status reads every sensor first (KiwiSpecRemote's
+            # refresh_timeout, longer than its plain timeout).
+            bound = max(
+                cfg.spectrum_poll + 30.0,
+                float(getattr(self.spectrograph, "refresh_timeout", 0.0)) + 5.0,
+            )
             try:
-                st = await asyncio.wait_for(
-                    self.spectrograph.status(refresh=True), cfg.spectrum_poll + 30.0
-                )
+                st = await asyncio.wait_for(self.spectrograph.status(refresh=True), bound)
             except Exception as exc:
                 self._event("spectrograph_check", ok=False, error=repr(exc))
                 continue
@@ -1311,6 +1393,78 @@ class Sequencer:
             if ok and cfg.spectrograph_auto_recover:
                 self._spectrograph_up("recovery check passed")
                 return
+            if not ok and await self._spectrograph_restart(st):
+                delay = 0.0  # check again at once: the hook waited for it
+
+    async def _spectrograph_restart(self, st: dict[str, Any]) -> bool:
+        """The restart rung (module doc, "Spectrograph health"), after a
+        failed check whose status ``st`` says the spectrograph PC's server
+        is unreachable (``server_unreachable``). True if the hook ran and
+        succeeded (then check again at once)."""
+        r = self.spectrograph_restart
+        why = st.get("server_unreachable")
+        if r is None or not why:
+            return False  # no rung, or an alarm the server itself reports
+        job = st.get("job") or {}
+        if st.get("busy") or job.get("state") in _JOB_ACTIVE:
+            log.warning("%s: spectrograph restart not now: it is busy", self.name)
+            return False
+        n = len(self.spectrograph_restarts)
+        if n and time.monotonic() - self.spectrograph_restarts[-1] < r.min_interval:
+            return False  # the last one may yet bring it back
+        if n >= r.max_restarts:
+            if not self._spec_restarts_escalated:
+                self._spec_restarts_escalated = True
+                self._event(
+                    "spectrograph_restart_exhausted",
+                    why=str(why)[:300],
+                    restarts=n,
+                    max_restarts=r.max_restarts,
+                    level="critical",
+                )
+                log.critical(
+                    "%s: the spectrograph PC's server is unreachable and its %d restart(s)"
+                    " tonight are used up: a person must restart it",
+                    self.name,
+                    n,
+                )
+            return False
+        self.spectrograph_restarts.append(time.monotonic())
+        self._night_spectrograph()
+        log.warning(
+            "%s: restarting the spectrograph PC's server (%d/%d): %s",
+            self.name,
+            n + 1,
+            r.max_restarts,
+            why,
+        )
+        t0 = time.monotonic()
+        # Shielded: a restart is never left halfway (killed, not started).
+        task = asyncio.ensure_future(self.restart_hook(r.hook, r.timeout))
+        try:
+            out = await shielded(task)
+        except Exception as exc:
+            self._event(
+                "spectrograph_restart",
+                ok=False,
+                n=n + 1,
+                why=str(why)[:300],
+                error=str(exc)[-300:],
+                seconds=round(time.monotonic() - t0, 1),
+                level="alarm",
+            )
+            return False
+        self._event(
+            "spectrograph_restart",
+            ok=True,
+            n=n + 1,
+            why=str(why)[:300],
+            output=str(out)[-300:],
+            seconds=round(time.monotonic() - t0, 1),
+            level="warning",
+        )
+        await asyncio.sleep(r.settle)
+        return True
 
     def _event(self, what: str, **detail: Any) -> None:
         self.timeline.event(self.name, what, **detail)
@@ -2414,6 +2568,16 @@ class Sequencer:
             level="warning" if ns.loaded.startswith("unreadable") else "info",
         )
         now = self.clock()
+        if ns.spectrograph_restarts:
+            # As the ladders' power cycles: by age, on this run's clock.
+            self.spectrograph_restarts = sorted(
+                time.monotonic() - (now - w).total_seconds() for w in ns.spectrograph_restarts
+            )
+            self._event(
+                "spectrograph_restarts_restored",
+                restarts=len(ns.spectrograph_restarts),
+                night=ns.night,
+            )
         for name, t in ns.telescopes.items():
             unit = self.units.get(name)
             if unit is None or t.empty():
@@ -2475,6 +2639,14 @@ class Sequencer:
         if ns is None:
             return
         ns.telescope(unit.name).powercycles.setdefault(kind, []).append(self.clock())
+        ns.save()
+
+    def _night_spectrograph(self) -> None:
+        """A spectrograph restart was counted (module doc)."""
+        ns = self.night_state
+        if ns is None:
+            return
+        ns.spectrograph_restarts.append(self.clock())
         ns.save()
 
     def _tell_plan_camera(self, unit: TelescopeUnit, available: bool, why: str) -> None:

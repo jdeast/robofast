@@ -14,8 +14,8 @@ built-in plug-in (:func:`robofast.devices.register`):
   ``slitflat``, ``fiberflat``, ``bias``, ``dark``; it refuses the ones the
   spectrograph cannot take -- MINERVA's takes only biases and darks);
 * the sequencer: an enclosure config's ``"spectrograph": {"type":
-  "kiwispec", "url": ..., "timeout": s, "abort_timeout": s, "queue_wait":
-  s, ...}`` builds a
+  "kiwispec", "url": ..., "timeout": s, "abort_timeout": s,
+  "refresh_timeout": s, "queue_wait": s, ...}`` builds a
   :class:`~robofast.devices.kiwispec_service.KiwiSpecRemote`
   (whose ``record_keys`` put the iodine stage each frame was taken with at
   the top of its sidecar record);
@@ -44,6 +44,7 @@ def _client(entry: dict[str, Any], *, name: str, queue_wait: float) -> Any:
         str(entry["url"]),
         timeout=float(entry.get("timeout", 10.0)),
         abort_timeout=float(entry.get("abort_timeout", 45.0)),
+        refresh_timeout=float(entry.get("refresh_timeout", 45.0)),
         client=name,
         queue_wait=float(entry.get("queue_wait", queue_wait)),
     )
@@ -69,7 +70,7 @@ KIWISPEC = InstrumentType(
     },
     calibration_kinds=CALIBRATION_KINDS,
     client_factory=_client,
-    client_keys=frozenset({"url", "timeout", "abort_timeout", "queue_wait"}),
+    client_keys=frozenset({"url", "timeout", "abort_timeout", "refresh_timeout", "queue_wait"}),
     status_fields=(
         ("exp. meter", "expmeter_total", 0, ""),
         ("CCD", "ccd_temp", 1, "C"),

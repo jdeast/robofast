@@ -341,6 +341,18 @@ class AuxRouted:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)
 
+    def routes_to_legacy(self, method: str) -> bool:
+        """Whether a status read with ``method`` goes to the legacy server
+        (the service judges the legacy server's health only by those)."""
+        aux = {
+            "cell_heater_temp": self.aux.heater,
+            "cell_heater_get_set_temp": self.aux.heater,
+            "spec_pressure": self.aux.telemetry,
+            "pump_pressure": self.aux.telemetry,
+            "stage_position": self.aux.stage,
+        }
+        return aux.get(method) is None
+
     async def cell_heater_temp(self) -> float:
         if self.aux.heater is None:
             return await self._legacy.cell_heater_temp()

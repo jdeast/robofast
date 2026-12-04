@@ -769,3 +769,143 @@ async def test_the_flat_position_needs_the_slit_flat_lamp(legacy_sim):
             assert r.status_code == 400 and "slit-flat" in r.text
     finally:
         await service.stop()
+
+
+# -- the iodine stage: a first home that overruns, and shutdown (JDE 2026-12-04) --------
+
+#: A home bound that still covers a full traverse (150 mm at 1000 mm/s + 0.2 s).
+QUICK_HOME = dict(home_timeout=0.5, home_velocity=1000.0, home_margin=0.2)
+
+
+def reopening(sim: APTSim, opened: list):
+    def reopen(old):
+        old.close()
+        new = SimPort(sim)
+        opened.append(new)
+        return new
+
+    return reopen
+
+
+async def test_apt_home_that_overruns_is_retried_on_a_reopened_port():
+    """JDE: the Thorlabs stage can time out on its first home (APT's timeout
+    is shorter than a full traverse); closing and starting again usually
+    fixes it. The first home here never finishes: it is stopped, the port
+    closed and opened again, and the second home succeeds."""
+    sim = APTSim(counts_per_mm=CPM, homed=False, home_time=0.1)
+    sim.home_failures = 1
+    opened: list = []
+    cfg = apt.APTConfig(
+        counts_per_mm=CPM, poll_interval=0.02, status_max_age=0.0, timeout=0.5, **QUICK_HOME
+    )
+    first = SimPort(sim)
+    stage = apt.APTStage(first, cfg, reopen=reopening(sim, opened))
+    stage.start()
+    try:
+        await stage.connect()
+        await stage.home()
+        await wait_until(lambda: sim.homed, 5.0, what="homed on the retry")
+        await wait_until(lambda: stage.job is None and not stage._homing_pending(), 3.0)
+        assert stage.fault is None
+        assert stage.reopened == 1 and first.closed and stage.port is opened[0]
+        assert sim.commands.count(apt.MOT_MOVE_HOME) == 2
+        assert apt.MOT_MOVE_STOP in sim.commands  # the overrunning home was stopped
+        assert (await stage.status())["port_reopened"] == 1
+    finally:
+        await stage.shutdown()
+
+
+@pytest.mark.parametrize("retries, failures", [(0, 1), (1, 2)])
+async def test_apt_home_that_keeps_overrunning_is_reported(retries, failures):
+    sim = APTSim(counts_per_mm=CPM, homed=False, home_time=0.1)
+    sim.home_failures = failures
+    cfg = apt.APTConfig(
+        counts_per_mm=CPM,
+        poll_interval=0.02,
+        status_max_age=0.0,
+        timeout=0.5,
+        home_retries=retries,
+        **QUICK_HOME,
+    )
+    stage = apt.APTStage(SimPort(sim), cfg, reopen=reopening(sim, []))
+    stage.start()
+    try:
+        await stage.connect()
+        await stage.home()
+        await wait_until(lambda: stage.fault is not None, 5.0, what="the home reported failed")
+        assert "home did not finish within 0.5 s" in stage.fault
+        assert stage.reopened == retries
+        assert sim.commands.count(apt.MOT_MOVE_HOME) == retries + 1
+        assert not sim.homed
+    finally:
+        await stage.shutdown()
+
+
+def test_home_timeout_must_cover_a_full_traverse():
+    # 150 mm at 1 mm/s + 30 s: 180 s is the least home_timeout.
+    apt.APTConfig(counts_per_mm=CPM).check()
+    assert apt.APTConfig(counts_per_mm=CPM).full_traverse_home() == 180.0
+    with pytest.raises(ValueError, match=r"150 mm at 1 mm/s \+ 30 s = 180 s"):
+        apt.APTConfig(counts_per_mm=CPM, home_timeout=120.0).check()
+    with pytest.raises(ValueError, match="shorter than a full traverse"):
+        apt.APTStage(SimPort(APTSim()), apt.APTConfig(counts_per_mm=CPM, home_velocity=0.5))
+    with pytest.raises(ValueError, match="stage: home_timeout"):
+        aux_config(
+            stage={"port": "sim", "positions": STAGE, "counts_per_mm": CPM, "home_timeout": 60}
+        )
+
+
+@pytest.mark.parametrize("disable", [False, True])
+async def test_apt_shutdown_stops_the_motion(disable):
+    sim = APTSim(counts_per_mm=CPM, position=11.0, velocity=5.0)
+    stage = apt_stage(sim, disable_on_shutdown=disable)
+    await stage.connect()
+    await stage.move_mm(140.0)
+    assert sim.moving
+    await stage.shutdown()
+    assert not sim.moving and apt.MOT_MOVE_STOP in sim.commands
+    assert sim.enabled is not disable
+    assert 11.0 < sim.position_mm < 140.0
+
+
+async def test_apt_shutdown_of_a_resting_stage_sends_no_stop():
+    sim = APTSim(counts_per_mm=CPM, position=11.0)
+    stage = apt_stage(sim)
+    await stage.connect()
+    await stage.shutdown()
+    assert apt.MOT_MOVE_STOP not in sim.commands
+    assert apt.MOD_SET_CHANENABLESTATE not in sim.commands
+
+
+async def test_aux_server_reopens_the_stage_port_and_stops_the_stage_at_shutdown():
+    stage_cfg = {
+        "port": {
+            "url": "sim",
+            "sim": {"counts_per_mm": CPM, "velocity": 300.0, "home_time": 0.1},
+        },
+        "positions": STAGE,
+        "counts_per_mm": CPM,
+        "poll_interval": 0.02,
+        "status_max_age": 0.0,
+        **QUICK_HOME,
+    }
+    server = KiwiSpecAuxServer(aux_config(stage=stage_cfg)).start()
+    sim = server.sim("stage")
+    first = server.opened["stage"]
+    try:
+        sim.home_failures = 1
+        server._run_sync(server.stage.home())
+        await wait_until(
+            lambda: server.stage.apt.reopened == 1 and sim.homed and server.stage.apt.job is None,
+            5.0,
+        )
+        assert server.stage.apt.fault is None
+        assert first.closed and server.opened["stage"] is not first
+        assert server.sim("stage") is sim  # the simulator keeps its state
+        sim.velocity = 1.0
+        server._run_sync(server.stage.move_mm(140.0))
+        assert sim.moving
+    finally:
+        server.stop()
+    assert not sim.moving and apt.MOT_MOVE_STOP in sim.commands
+    assert server.opened["stage"].closed

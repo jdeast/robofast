@@ -81,7 +81,7 @@ last move's failure). Actions:
 * `Home`: **moves the stage.** Needed once after the controller powers up
   (until then every move is refused). As legacy did, a stage that is
   already homed first moves to 0, then homes. Bounded by `home_timeout`
-  (180 s; homing alone takes about 13 s).
+  (180 s; homing alone takes about 13 s; see "Homing" below).
 * `MoveMM` (`Parameters`: mm): any position in `travel` (0..150 mm, legacy's
   bound).
 * `Stop`: a profiled stop.
@@ -89,6 +89,33 @@ last move's failure). Actions:
 A move is bounded by `move_timeout` (120 s); one that overruns is stopped
 and reported. The server never homes or moves the stage on its own (legacy
 power-cycled, homed and moved it on every connect).
+
+**Homing.** JDE: the Thorlabs stage can time out on its first home (the
+APT.dll timeout is shorter than a full traverse), and closing and starting
+again usually fixes it. So a home that overruns `home_timeout` (or ends
+without the stage homed) is stopped, the stage's port is closed and opened
+again, the controller identified again, and the home tried again, up to
+`home_retries` times (default 1), before it is reported (`Status`
+`fault`; `port_reopened` counts the reopenings). `home_timeout` must cover a
+full traverse at the controller's homing velocity: the config is refused
+unless `home_timeout >= (travel[1] - travel[0]) / home_velocity +
+home_margin`. The defaults: 150 mm at `home_velocity` 1 mm/s is 150 s, plus
+`home_margin` 30 s, is 180 s, the default `home_timeout`. The homing
+velocity is the controller's own setting (robofast does not send
+`MOT_SET_HOMEPARAMS`); confirm it on the hardware (section 5) and raise
+`home_timeout` if it is slower.
+
+**Shutdown.** The server's stop (SIGTERM, SIGINT, SIGHUP, or its process
+ending) stops a stage move or home in progress (`MOT_MOVE_STOP`, profiled),
+disables the channel only with `disable_on_shutdown` (default false: the
+motor keeps its holding current), and closes the port. The graceful
+shutdown legacy needed (`i2stage_disconnect`, APT.dll's clean-up, else the
+DLL could crash python.exe and the stage needed a power cycle) is a
+problem of APT.dll, which robofast does not use: it speaks the APT protocol
+to the controller directly and holds no DLL state. A controller that stops
+answering may still need a power cycle: MINERVA's bench PDU, outlet 8,
+`i2stage`. robofast does not power-cycle it (the bench PDU is never touched
+by robofast); a person does.
 
 ### `switch/1`: the fiber backlight
 

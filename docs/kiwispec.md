@@ -160,7 +160,7 @@ something. robofast's client sends only the allowlisted ones
 
 | Action | Moves | Powers | robofast |
 |---|---|---|---|
-| iodine stage to a named position / to mm (`i2stage_move`, `i2stage_movef`) | **yes** (Thorlabs stage, up to 150 mm) | | allowed; arrival polled (stopped -- two consecutive readings agree -- and at the position the live server names as the one asked for, or within `stage_tolerance` of a millimetre target), bounded by `stage_timeout` |
+| iodine stage to a named position / to mm (`i2stage_move`, `i2stage_movef`) | **yes** (Thorlabs stage, up to 150 mm) | | allowed; through the legacy server only right after an `i2stage_get_pos` that answered (else the job fails: "A stage that does not answer"); never with `stage_fixed`; arrival polled (stopped -- two consecutive readings agree -- and at the position the live server names as the one asked for, or within `stage_tolerance` of a millimetre target), bounded by `stage_timeout` |
 | home the iodine stage (`i2stage_home`) | **yes** | | allowed (client only; the service does not home on its own) |
 | reconnect the stage (`i2stage_connect`) | **yes** (home, out, in) | **yes** (PDU outlet off/on) | allowed in the client; **the service never sends it** (legacy did, automatically, after a stuck move) |
 | `i2stage_disconnect` | | | allowed (client only) |
@@ -277,6 +277,48 @@ spectrograph PC are correct. So the service hard-codes neither:
   by more than `stage_tolerance`, `/status` raises an alarm saying the
   server is authoritative. Set it only with values confirmed on the
   spectrograph PC, before any hardware use (`sites/minerva/README.md`).
+
+### A stage that does not answer: no move through the legacy server
+
+The legacy server's `i2stage_move` (and `i2stage_movef`) reads the stage
+(`self.motorI2.getPos()`) **outside** its `try` block, and the server has
+no exception handling around its dispatch: with the stage not connected
+that read raises (or blocks), the accept loop ends, and the listener is dead
+while the process stays alive. MINERVA 2026-12-04 13:11 UTC: the server had
+answered `i2stage_get_pos` with `fail` ("The Iodine stage isn't connected")
+for two hours when a calibration job sent `i2stage_move`; the server died.
+
+So, with the stage on the legacy server (no `"aux"` stage), the service
+reads the stage (`i2stage_get_pos`) right before every move. A read that
+fails (a `fail` reply, no reply) refuses the move: the job fails with
+"iodine stage not answering; not moving it: the legacy server dies on a
+move to a disconnected stage (...)", and the reading's error is the stage's
+alarm in `/status` (until a read answers again). The service never sends
+`i2stage_home`, and never `i2stage_connect` (it power-cycles the stage's
+outlet on the bench PDU): reconnecting the stage is a person's job. Through
+the aux server (docs/kiwispec_aux.md) a stage that does not answer fails
+the move without killing anything.
+
+### A fixed iodine stage
+
+For a night with the stage dead (JDE, 2026-12-04), the service can run with
+the stage not driven at all, assumed to rest at one named position:
+
+    "stage_fixed": "in"
+
+With it the service never sends a stage command and never reads the stage
+(so there is no stage alarm). It takes only frames whose iodine position is
+the fixed one: biases and darks (always `in`), science frames asking for
+`in` (or naming none, with `default_iodine` `in`), `/configure` `iodine:
+"in"`; any other position (`out` for a template, `flat`, millimetres) fails
+the job (or `/configure`) with "the iodine stage is fixed at 'in'
+(stage_fixed): a frame with the iodine 'out' cannot be taken". Every
+frame's header has `I2POSAF` and `I2POSAS` `UNKNOWN`, `I2POSSS` the
+requested position, and `I2FIXED = 'in'` ("Iodine stage not driven:
+position assumed"); the frame's result has `iodine.fixed` and a warning.
+`/status` reports `stage_fixed`. Set it only once the stage is known to be
+at that position (seen on the PC, or its last good reading). Default:
+`null` (the stage is driven).
 
 ### Sharing the spectrograph between enclosures
 
@@ -623,6 +665,7 @@ switch the pump or its valves.
 | undefined command / lamp-off `time_tracker_check` | the simulator's listener dies, as the real one does; robofast never sends these |
 | CCD temperature out of range | the exposure is refused before `Acquire`; `/status` alarms |
 | iodine stage stuck | the job fails after `stage_timeout`; nothing is exposed |
+| iodine stage not connected (`i2stage_get_pos` `fail`) | no move is sent (the legacy server would die); the job fails at once; `/status` alarms; the server lives on |
 | spectrograph server restart mid-exposure | the camera finishes the frame; it is saved once the server is back (within `save_timeout`); the meter is reported lost |
 | camera restart mid-exposure | the job fails at once; the next exposure reconnects |
 | SI Image wedged (takes commands, never answers) | each exposure fails within its bound; after `camera_restart_after` failures SI Image is killed and started again at once, and the next exposure works |

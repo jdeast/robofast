@@ -19,7 +19,8 @@ import pytest
 
 from robofast.console.hold import OperatorHold, send_command
 from robofast.devices.kiwispec_client import KiwiSpecBusy
-from robofast.plan import Observation, StaticPlan
+from robofast.plan import CalibrationPlan, Observation, StaticPlan
+from robofast.sequencer import SpectrographRestart
 from robofast.testing.checks import wait_until
 
 from .test_rv_spectra import FakeSpectrograph, events, run_to_end, rv_rig, spectrum_target
@@ -257,3 +258,301 @@ async def test_the_console_parks_one_telescope_now(make_rig, tmp_path):
         assert plan.holds == {}
     finally:
         serve.cancel()
+
+
+# -- a spectrograph marked down during calibrations (MINERVA dry run 2026-12-04) ---------
+
+CAL_FRAMES = [{"kind": "bias", "exptime": 0, "n": 1}, {"kind": "dark", "exptime": 0.1, "n": 1}]
+
+
+def _starts(rig, target):
+    return [e for e in events(rig, "target_start") if e.detail["target"] == target]
+
+
+async def test_a_calibration_run_ends_when_the_spectrograph_is_marked_down(make_rig, tmp_path):
+    """MINERVA dry run 2026-12-04: the morning calibrations' spectrograph
+    jobs failed 3 times and the spectrograph was marked down; the calibration
+    plan got the observation back (``failed``: re-queued at the front), and
+    the sequencer handed it out again at once, refused it ("marked down")
+    and so on, every 0.5 ms for two hours, until the kernel killed the
+    night. Now the run skips it, takes the rest of the list, and ends."""
+    plan = CalibrationPlan(["t1", "t2"], biases=1, spectrograph=CAL_FRAMES)
+    rig = health_rig(make_rig, tmp_path, plan, spectrograph_recovery_interval=60.0)
+    await run_to_end(rig, timeout=60.0)
+    seq = rig.sequencer
+    assert seq.spectrograph_down and "2 faults in a row" in seq.spectrograph_down
+    # Two tries (the faults that marked it down), then one skip: no spin.
+    assert len(_starts(rig, "spectrograph calibration")) == 2
+    assert len([c for c in rig.spec.calls if c[0] == "calibrate"]) == 2
+    [skip] = events(rig, "spectrograph_skipped")
+    assert skip.detail["target"] == "spectrograph calibration"
+    assert skip.detail["requeued"] is False
+    assert [e.detail["failures"] for e in events(rig, "spectrograph_error")] == [1, 2]
+    assert [u[1] for u in plan.unsupported_log] == ["spectrograph calibration"]
+    # The telescopes' own darks were still taken; nobody's error.
+    assert ("t1", "bias", "complete", 1) in plan.history
+    assert ("t2", "bias", "complete", 1) in plan.history
+    assert not events(rig, "telescope_error")
+    assert all(u.finished and not u.gave_up for u in seq.units.values())
+
+
+class StubbornPlan(SpecPlan):
+    """Told the spectrograph is down, but hands out the same spectrum anyway
+    (a plan's bug): the sequencer must not spin on it."""
+
+    n = 0
+
+    def _obs(self):
+        return Observation.from_dict(spectrum_target("rv", feed=["t1"], id=f"rv-{self.n}"))
+
+    async def next_observation(self, telescope):
+        if telescope != "t1":
+            return None
+        self.n += 1
+        return self._obs()
+
+    async def peek(self, telescope):
+        return None if telescope != "t1" else self._obs()
+
+
+async def test_a_target_handed_out_again_at_once_is_held(make_rig, tmp_path):
+    """The target retry guard (sequencer module doc, "A target that fails
+    at once"): 3 quick no-frame tries of one target, then a hold of 30 s,
+    60 s, 120 s, ... (at most 600 s); never a spin."""
+    plan = StubbornPlan()
+    rig = health_rig(
+        make_rig,
+        tmp_path,
+        plan,
+        spectrograph_recovery_interval=10**6,
+        idle_release_after=None,
+        **NO_WALL_CLOCK["seq"],
+    )
+    await rig.start()
+    await asyncio.sleep(1800.0)  # virtual
+    starts = _starts(rig, "rv")
+    skips = events(rig, "spectrograph_skipped")
+    holds = events(rig, "target_hold")
+    assert rig.sequencer.spectrograph_down is not None
+    assert len(starts) < 50, f"{len(starts)} starts in 30 min"
+    assert [h.detail["seconds"] for h in holds[:5]] == [30.0, 60.0, 120.0, 240.0, 480.0]
+    assert all(h.detail["seconds"] <= 600.0 for h in holds)
+    assert all(s.detail["requeued"] is True for s in skips)
+    assert len(events(rig, "spectrograph_error")) == 2  # a skip is not another fault
+    assert not events(rig, "telescope_error")
+
+
+async def test_a_frame_resets_the_target_retry_guard(make_rig, tmp_path):
+    seq = health_rig(make_rig, tmp_path, SpecPlan()).sequencer
+    unit = seq.units["t1"]
+    obs = Observation.from_dict(IMAGE)
+    for outcome, frames in [("failed", 0), ("interrupted", 0), ("failed", 1), ("failed", 0)]:
+        unit.attempt = (obs.name, 0.0)
+        seq._report(unit, obs, outcome, [object()] * frames)
+    assert unit.hold_until == 0.0 and unit.quick_fails and len(unit.quick_fails) == 1
+    other = Observation.from_dict({**IMAGE, "name": "other"})
+    for _ in range(2):
+        unit.attempt = (other.name, 0.0)
+        seq._report(unit, other, "failed", [])
+    assert unit.hold_until == 0.0  # another target starts its own count
+    unit.attempt = (other.name, 0.0)
+    seq._report(unit, other, "failed", [])
+    assert unit.hold_until > 0.0 and unit.target_holds == 1
+    [hold] = seq.timeline.events("target_hold")
+    assert hold.detail["target"] == "other" and hold.detail["seconds"] == 30.0
+
+
+# -- the restart rung: the spectrograph PC's server (docs/kiwispec.md) ------------------
+
+UNREACHABLE = "stage: KiwiSpecProtocolError: i2stage_get_pos: connection lost: [Errno 104]"
+
+
+class HungServerSpectrograph(FakeSpectrograph):
+    """The KiwiSpec service answers; the spectrograph PC's server behind it
+    does not until the restart hook ``revive``s it (MINERVA 2026-12-04)."""
+
+    def __init__(self, timeline) -> None:
+        super().__init__(timeline)
+        self.hung = True
+        self.fail_next = "KiwiSpecProtocolError: led_turn_off: connection lost"
+        self.extra: dict = {}
+
+    async def status(self, refresh=False):
+        if not self.hung:
+            return {"job": None, "busy": None, "alarms": []}
+        return {
+            "job": None,
+            "busy": None,
+            "alarms": [UNREACHABLE],
+            "server_unreachable": UNREACHABLE,
+            **self.extra,
+        }
+
+    def revive(self) -> None:
+        self.hung, self.fail_next = False, None
+
+
+def restart_rig(make_rig, tmp_path, plan, *, hook_fails=False, **restart):
+    rig = health_rig(make_rig, tmp_path, plan, spectrograph_recovery_interval=60.0)
+    rig.spec = rig.sequencer.spectrograph = HungServerSpectrograph(rig.timeline)
+    rig.hook_calls = []
+
+    async def hook(spec, timeout):
+        rig.hook_calls.append((dict(spec), timeout))
+        await asyncio.sleep(50.0)  # the server re-initializes the iodine stage
+        if hook_fails:
+            raise RuntimeError("restart hook kiwispec-restart exited 1: schtasks: access denied")
+        rig.spec.revive()
+        return "spectrograph_server listening"
+
+    rig.sequencer.restart_hook = hook
+    rig.sequencer.spectrograph_restart = SpectrographRestart(
+        {"command": ["kiwispec-restart"]}, **{"settle": 10.0, **restart}
+    )
+    return rig
+
+
+async def test_a_hung_spectrograph_server_is_restarted_and_spectra_resume(make_rig, tmp_path):
+    """MINERVA 2026-12-03/04: the legacy server hung (every command reset),
+    spectra failed, the spectrograph was marked down and only a person could
+    bring it back. With a restart hook the recovery check runs it, checks
+    again at once, and spectra resume."""
+    plan = SpecPlan(spectra=3)
+    rig = restart_rig(make_rig, tmp_path, plan)
+    plan.imaged = True
+
+    async def idle_then(telescope, inner=plan.next_observation):
+        obs = await inner(telescope)
+        if obs is None and telescope == "t1" and not plan.available:
+            from robofast.plan import Idle
+
+            return Idle(5.0, "waiting for the spectrograph")
+        return obs
+
+    plan.next_observation = idle_then
+    await rig.start()
+    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 3600)
+    seq = rig.sequencer
+    [down] = events(rig, "spectrograph_down")
+    [restart] = events(rig, "spectrograph_restart")
+    [up] = events(rig, "spectrograph_up")
+    assert down.t < restart.t < up.t
+    assert restart.detail["ok"] is True and restart.detail["n"] == 1
+    assert "listening" in restart.detail["output"]
+    assert "Errno 104" in restart.detail["why"]
+    assert rig.hook_calls == [({"command": ["kiwispec-restart"]}, 300.0)]
+    # Checked again at once (after settle), not a whole interval later.
+    checks = [e for e in events(rig, "spectrograph_check") if e.t > restart.t]
+    assert checks[0].detail["ok"] and checks[0].t - restart.t < 15.0
+    assert up.detail["why"] == "recovery check passed"
+    assert [r["object"] for r in seq.spectrum_records] == ["rv0"]
+    assert len(seq.spectrograph_restarts) == 1
+
+
+async def test_no_restart_for_an_alarm_the_server_reports(make_rig, tmp_path):
+    rig = restart_rig(make_rig, tmp_path, SpecPlan())
+    seq = rig.sequencer
+    # A pressure out of range, a failed stage read: replies, not silence.
+    st = {"job": None, "busy": None, "alarms": ["stage: KiwiSpecFailed: i2stage_get_pos: fail"]}
+    assert await seq._spectrograph_restart(st) is False
+    assert await seq._spectrograph_restart({**st, "server_unreachable": None}) is False
+    assert rig.hook_calls == [] and not seq.spectrograph_restarts
+
+
+async def test_no_restart_while_the_spectrograph_is_busy(make_rig, tmp_path):
+    rig = restart_rig(make_rig, tmp_path, SpecPlan())
+    seq = rig.sequencer
+    st = {"alarms": [UNREACHABLE], "server_unreachable": UNREACHABLE}
+    running = {"id": 4, "kind": "expose", "state": "running"}
+    assert await seq._spectrograph_restart({**st, "job": running, "busy": None}) is False
+    assert await seq._spectrograph_restart({**st, "job": None, "busy": "job 5"}) is False
+    assert rig.hook_calls == [] and not seq.spectrograph_restarts
+    done = {**running, "state": "failed"}
+    assert await seq._spectrograph_restart({**st, "job": done, "busy": None}) is True
+    assert len(rig.hook_calls) == 1
+
+
+async def test_restarts_are_bounded_per_night_and_then_escalated(make_rig, tmp_path):
+    rig = restart_rig(make_rig, tmp_path, SpecPlan(), max_restarts=2, min_interval=1800.0)
+    seq = rig.sequencer
+    st = {"job": None, "busy": None, "alarms": [UNREACHABLE], "server_unreachable": UNREACHABLE}
+    assert await seq._spectrograph_restart(st) is True
+    # Not again within min_interval.
+    assert await seq._spectrograph_restart(st) is False
+    assert len(rig.hook_calls) == 1
+    await asyncio.sleep(1800.0)
+    assert await seq._spectrograph_restart(st) is True
+    await asyncio.sleep(1800.0)
+    # max_restarts used up: escalated once, never run again.
+    assert await seq._spectrograph_restart(st) is False
+    assert await seq._spectrograph_restart(st) is False
+    assert len(rig.hook_calls) == 2
+    [ex] = events(rig, "spectrograph_restart_exhausted")
+    assert ex.detail["level"] == "critical" and ex.detail["restarts"] == 2
+
+
+async def test_a_failed_restart_hook_is_an_alarm_and_counts(make_rig, tmp_path):
+    rig = restart_rig(make_rig, tmp_path, SpecPlan(), hook_fails=True)
+    seq = rig.sequencer
+    st = {"job": None, "busy": None, "alarms": [UNREACHABLE], "server_unreachable": UNREACHABLE}
+    assert await seq._spectrograph_restart(st) is False
+    [r] = events(rig, "spectrograph_restart")
+    assert r.detail["ok"] is False and r.detail["level"] == "alarm"
+    assert "access denied" in r.detail["error"]
+    assert len(seq.spectrograph_restarts) == 1  # counted: max_restarts 1
+    assert await seq._spectrograph_restart(st) is False
+    assert not events(rig, "spectrograph_restart_exhausted")  # within min_interval
+    await asyncio.sleep(1800.0)
+    assert await seq._spectrograph_restart(st) is False
+    assert len(rig.hook_calls) == 1
+    assert events(rig, "spectrograph_restart_exhausted")
+
+
+async def test_tonights_restarts_are_kept_across_sequencer_runs(make_rig, tmp_path):
+    from robofast.night_state import NightState
+
+    rig = restart_rig(make_rig, tmp_path, SpecPlan())
+    seq = rig.sequencer
+    path = tmp_path / "night-state.json"
+    seq.night_state = NightState(path, lambda when: "n20261203", seq.clock)
+    st = {"job": None, "busy": None, "alarms": [UNREACHABLE], "server_unreachable": UNREACHABLE}
+    assert await seq._spectrograph_restart(st) is True
+    # The next run of the night (a restarted sequencer, the morning
+    # calibrations) reads it: its one restart tonight is used.
+    again = restart_rig(make_rig, tmp_path, SpecPlan())
+    nxt = again.sequencer
+    nxt.night_state = NightState(path, lambda when: "n20261203", nxt.clock)
+    nxt._restore_night()
+    assert len(nxt.spectrograph_restarts) == 1
+    assert await nxt._spectrograph_restart(st) is False
+    assert again.hook_calls == []
+    # Another night's file: everything resets.
+    other = NightState(path, lambda when: "n20261204", nxt.clock).load()
+    assert other.spectrograph_restarts == []
+
+
+def test_the_restart_config_is_checked():
+    r = SpectrographRestart.from_dict(
+        {"command": ["/usr/local/lib/robofast/hooks/kiwispec-restart"], "max_restarts": 2}
+    )
+    assert r.hook == {"command": ["/usr/local/lib/robofast/hooks/kiwispec-restart"]}
+    assert (r.timeout, r.settle, r.max_restarts, r.min_interval) == (300.0, 10.0, 2, 1800.0)
+    assert SpectrographRestart.from_dict({"url": "http://pc/restart"}).hook == {
+        "url": "http://pc/restart"
+    }
+    for bad in ({}, {"command": "restart.sh"}, {"command": ["x"], "retries": 3}, [1]):
+        with pytest.raises(ValueError):
+            SpectrographRestart.from_dict(bad)
+
+
+def test_the_minerva_example_config_has_the_restart_hook():
+    import json
+    from pathlib import Path
+
+    from robofast.sequencer_service import spectrograph_restart_from_config
+
+    cfg = json.loads((Path(__file__).parents[2] / "sites/minerva/aqawan1.json").read_text())
+    r = spectrograph_restart_from_config(cfg)
+    assert r is not None and r.max_restarts == 1
+    assert r.hook["command"] == ["/usr/local/lib/robofast/hooks/kiwispec-restart"]
+    assert spectrograph_restart_from_config({"spectrograph": {"type": "kiwispec"}}) is None

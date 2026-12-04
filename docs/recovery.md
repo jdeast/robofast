@@ -51,10 +51,34 @@ disabled -- the state of a PWI that was just started. An axis PWI disabled
 while connected (a drive fault, e.g. PWI4's I2t) is left disabled: the
 telescope is not usable and the ladder climbs on.
 
+PWI answers `MountConnect` and `MotorsEnable` at once and acts later, so
+each is followed by polling `Status` until PWI reports the mount connected
+(both axes enabled), for at most `mount_connect_timeout` (default 120 s)
+each; the rung fails with "PWI did not connect to the mount within N s"
+otherwise. A controller still booting after its panel power cycle connects
+only after some seconds (MINERVA T3/T4 2026-11-26: not connected 5 s after
+`MountConnect`, connected minutes later; the ladder used to send
+`MotorsEnable` at once and give up).
+
+A rehearsal's preflight (robofast/testing/rehearsal.py) admits a telescope
+whose start-up check failed only if its ladder **recovered** it, not merely
+because its devices answer again afterwards (a restarted PWI server answers
+while its mount controller is still off).
+
 A camera with a `cooling` entry (docs/cooling.md) has its cooler set again
 by every rung that reconnects it -- the camera owner's `on_connect` hook
 runs on each fresh connection -- because MINERVA T1's Andor ASCOM driver
 switches its cooler off whenever it is connected again.
+
+A cooled camera whose cooler is on but cannot bring the CCD to its setpoint
+within the settle time (a **cooling fault**, docs/cooling.md, "A cooler
+that cannot reach its setpoint"; MINERVA T4, 2026-11-27/28) climbs the
+camera's ladder too. Each rung must then also see the CCD reach its
+setpoint (the cooler set again, up to `recovery_settle_timeout`, default
+the camera's `settle_timeout`; the rung's bound grows by that) before it
+counts. An exhausted ladder (after its escalation) -- or no `camera` ladder
+at all -- **disables the camera** for the night instead of giving up on the
+telescope: no imaging on it, and it goes on feeding spectra.
 
 After each rung the device must answer (`AtPark`, `CameraState`, `Position`
 read within `verify_timeout`; the guider: `GET /status` answering and not
@@ -78,8 +102,49 @@ Power cycling is guarded: at most `max_powercycles` (1) a night per device
 and one per `min_interval` (1800 s); only with the telescope parked
 (`requires_parked`), the camera idle (`requires_camera_idle`) and, with
 `camera_warm_above`, the CCD warmer than that -- the checks on the device
-being cycled itself are skipped when it cannot answer. The PDU server adds
-its own guards (below).
+being cycled itself are skipped when it cannot answer. A camera that cannot
+answer (disabled for the night after its own ladder failed, say) is not
+exposing, so for another device's cycle (the telescope's panel) it counts
+as idle: the cycle goes ahead and the ladder records
+`recovery_cycle_camera_silent` ("camera not answering: treated as idle";
+MINERVA T2, 2026-11-29: a dead camera had blocked the panel cycle of a
+mount whose controller dropped). `camera_warm_above` is not loosened: with
+it set, an unknown camera temperature still refuses another device's
+cycle, so a cooled CCD on a shared outlet is never cut off cold. The PDU
+server adds its own guards (below).
+
+**"A night" is the whole observing night, not one sequencer run.** The
+night is several sequencer processes (`deploy/robofast-sequencer@.service`:
+the evening calibrations, the night, its restarts after a crash, the
+morning calibrations by `robofast-calibrations@.service`), and each starts
+with a fresh ladder. The sequencer keeps the night's decisions in its
+**night state file** (`night_state` in the enclosure config; default
+`<sequencer name>-night-state.json` next to `status_file`;
+`robofast/night_state.py`), written as each is made and read at the start
+of every run of the same night:
+
+* the power cycles per device (`max_powercycles` and `min_interval` count
+  them all, whichever run made them);
+* a telescope that **gave up** for the night stays out (it is still parked
+  by the startup cleanup, and its state stays `gave_up` in the status
+  snapshot);
+* a camera **disabled** for the night stays disabled: the plan is told at
+  the start, its cooler is not touched, and its cleanup does not fail the
+  telescope when it does not answer;
+* the incident numbers go on (`t2-camera-2` after the evening's
+  `t2-camera-1`), and the agent runs (`max_per_night`) and the faults
+  already escalated count across the runs.
+
+The file names its night (the frames' night name, robofast/clock.py: a
+night runs from noon to noon local time by default); another night's file
+is ignored, so everything resets at the next night. Each run logs
+`night_state` (what it found) and, per telescope it applies to,
+`night_state_restored`. A restored decision does not make the run exit 3
+("needs an operator"): the run that made it did. MINERVA dry run
+2026-11-29: T2's camera ladder (reconnect, `powercycle` of `inst`) was
+exhausted in the evening calibrations and the camera disabled for the
+night; the morning calibrations, a new process, had forgotten it, tried the
+camera again and power-cycled its outlet a second time that night.
 
 A PWI that died or was restarted (MINERVA T1, 2026-11-06: Windows Task
 Scheduler closed PWI2) is the ladder `["reconnect", "restart", "home"]`:
@@ -145,7 +210,20 @@ guider's) `powercycle` rung, never hidden coupling:
 `"requires_pwi_stop": true` with `pwi_stop` and `pwi_start` hooks (the
 `restart` hook's contract: `pwi_start` exits 0 once PWI answers). It needs
 `requires_parked` (the default): the rung refuses unless the telescope is
-parked. It then runs `pwi_stop`, cycles the outlet, waits `boot_time`, and
+parked -- except the telescope's own outlet on a mount stopped on a drive
+fault: PWI connected and reporting an axis disabled, and the mount, after
+the ladder's `AbortSlew`, not tracking and within `fault_still_deg`
+(0.05 deg) on both axes over `fault_still_time` (5 s). The cycle is what
+clears such a fault, and a fault during the ladder's own home leaves the
+mount unhomed and so unparkable (MINERVA T3, 2026-11-26: "Automatic
+commutation: Too many trials during phase 3"). The event
+`recovery_cycle_unparked` records why. Also the telescope's own outlet when PWI answers but
+cannot connect to the mount's controller, `MountConnect` included (`mount_connect_timeout`):
+nothing drives the mount, and only its power brings the controller back (MINERVA T4,
+2026-11-26: the ACR controller dropped off the network with the mount unparked). robofast's
+PWI server reads a PWI2 whose own clock has stood still for `pwi_frozen_after` (30 s) as not
+connected: PWI2 keeps answering with its last status, `connected` included, after it loses
+the controller. It then runs `pwi_stop`, cycles the outlet, waits `boot_time`, and
 runs `pwi_start` -- also when the cycle failed -- then brings the mount
 back as the telescope's ladder would (reconnect, `MountConnect`,
 `MotorsEnable`, `home` if the PWI server allows it), and reconnects the
@@ -230,7 +308,7 @@ Many hardware faults cannot be fixed remotely, by an agent or a person
 and observing on with the others stays the fallback.
 
 **Rate limits.** At most `max_per_night` (2) agent runs per device per
-night (the sequencer runs one night per process). A fault that comes back
+night (every run of the night: the night state file, above). A fault that comes back
 after the agent "fixed" it (the same device and error, numbers ignored)
 is not escalated again: the telescope is dropped and the summary says so.
 Each incident gets one summary; the notifier deduplicates by alarm id and
@@ -360,6 +438,13 @@ Windows PC: `taskkill` of `PWI.exe` and `ComACRServer.exe`, then
 site's deployment, outside this repository, with their host names and
 credentials. `tests/e2e/pwi2_restart.py` is the hook the tests use: it
 restarts a PWI2 simulator process.
+
+The spectrograph has a restart hook of its own, with the same contract:
+the enclosure config's `spectrograph.restart` restarts the spectrograph
+PC's server when the sequencer's recovery check finds it unreachable (at
+most `max_restarts` a night, `min_interval` apart, counted in the night
+state; exhausted, a critical `spectrograph_restart_exhausted` asks a
+person). docs/kiwispec.md, "Restarting the spectrograph PC's server".
 
 ## In the rehearsal
 

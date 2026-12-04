@@ -482,6 +482,212 @@ def test_limit_check_bounds_a_slew_toward_its_target():
     assert m._limit_check(76.0, 15.0, lo, hi, 88.0)[1]
 
 
+def _overshoot(mount, start: float, gain: float):
+    """PWI reads that run ahead of the real (simulated) altitude above
+    ``start``, by ``gain`` of the distance climbed, and carry PWI2's own
+    clock (``status.jd``): a T4-like overshoot past a target near 79 deg."""
+    real = mount.pwi.status
+
+    async def status():
+        st = await real()
+        jd = time.time() / 86400.0 + 2440587.5
+        raw = {**st.raw, "status.jd": f"{jd:.9f}"}
+        alt = st.alt_deg
+        if alt > start:
+            alt += gain * (alt - start)
+        return dataclasses.replace(st, alt_deg=alt, raw=raw)
+
+    mount.pwi.status = status
+
+
+@pytest.mark.parametrize("trace", [False, True])
+async def test_regression_20261129_limit_stop_logs_its_read_history(make, caplog, trace):
+    """MINERVA T4, dry run 2026-11-28/29: the limit watch stopped five slews
+    near their targets ("altitude 80.42 deg at 12.81 deg/s (would coast to
+    92.66) against [21.0, 83.0]" on a goto to 79.23) while T1 and T2 made
+    the same slews unstopped, and the log could not say whether T4 overshot
+    or its reads came late. A stop now logs the watch's recent reads (local
+    time, PWI's own clock, alt, mech az, speeds), the goto target, the
+    goto_margin and the time since the slew was armed; ``trace_slews`` logs
+    every read during a slew of ours, and nothing otherwise."""
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    _sim, server = make(
+        "pwi2",
+        sim_kw={"slew_rate": 15.0, "alt": 40.0, "az": 180.0},
+        min_alt=21.0,
+        max_alt=83.0,
+        trace_slews=trace,
+    )
+    mount = server.mount
+    _overshoot(mount, 60.0, 0.15)  # reads 79.23 + 2.9 when at 79.23
+    tel = await device(server)
+    await tel.put("SlewToAltAzAsync", Altitude=79.23, Azimuth=180.0, timeout=T)
+    with pytest.raises(Exception, match="LIMIT"):
+        await until(lambda: _not(tel.get("Slewing", timeout=T)), timeout=10, what="slew end")
+    assert mount.watch_stops == 1
+    msgs = [(r.levelname, r.getMessage()) for r in caplog.records]
+    stop = [i for i, (_lv, m) in enumerate(msgs) if m.startswith("LIMIT: altitude")]
+    assert len(stop) == 1 and "would coast to" in msgs[stop[0]][1]
+    level, hist = msgs[stop[0] + 1]
+    assert level == "ERROR" and hist.startswith("LIMIT history (")
+    head, *rows = hist.splitlines()
+    assert "goto alt 79.230" in head and "goto_margin 1," in head
+    assert "slew armed " in head and " s ago" in head and "pwi 24" in head
+    assert 3 <= len(rows) <= 10
+    # Newest last, at local offset 0 and PWI-clock offset 0; older reads
+    # earlier on both clocks; the stop read shows the speeds it used.
+    assert rows[-1].startswith("  dt  +0.000 pwi  +0.000 alt ")
+    assert all(" dt  -" in r and " pwi  -" in r for r in rows[:-1])
+    assert " v +" in rows[-1] and " v1 +" in rows[-1]
+    alt_new = float(rows[-1].split(" alt ")[1].split()[0])
+    assert alt_new > 79.23 + 1.0
+    traces = [m for lv, m in msgs if m.startswith("slew trace: ")]
+    if not trace:
+        assert not traces
+    else:
+        assert len(traces) >= 5
+        assert all(lv == "INFO" for lv, m in msgs if m.startswith("slew trace: "))
+        assert " pwi 24" in traces[-1] and " goto 79.230/" in traces[0]
+        # Still, after the stop: no motion of ours, no more trace lines.
+        await asyncio.sleep(0.5)
+        n = sum(r.getMessage().startswith("slew trace: ") for r in caplog.records)
+        await asyncio.sleep(0.5)
+        assert sum(r.getMessage().startswith("slew trace: ") for r in caplog.records) == n
+    await tel.aclose()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_regression_20261129_a_watch_error_is_logged_and_the_watch_carries_on(
+    make, caplog, backend
+):
+    """PR #184's review: the limit watch caught only PWIError, so any other
+    exception ended it silently and the server went on moving the mount
+    unwatched. An unexpected error in one read is now logged at ERROR with
+    its traceback, and the watch still stops a mount leaving the limits."""
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    sim, server = make(backend, sim_kw={"slew_rate": 15.0, "alt": 50.0})
+    mount = server.mount
+    real = mount._watch_suspend_reason
+    hit = {"n": 0}
+
+    def once(st):
+        if hit["n"] == 0:
+            hit["n"] += 1
+            raise RuntimeError("injected watch fault")
+        return real(st)
+
+    await asyncio.sleep(0.3)
+    mount._watch_suspend_reason = once
+    await until(lambda: _async(hit["n"] == 1), what="fault injected")
+    await asyncio.sleep(0.5)
+    errs = [r for r in caplog.records if r.getMessage().startswith("limit watch: unexpected")]
+    assert len(errs) == 1 and errs[0].levelname == "ERROR"
+    assert errs[0].exc_info and "injected watch fault" in str(errs[0].exc_info[1])
+    assert mount.watch_state == "running" and mount.watch_down() is None
+    # Something else slews it toward the horizon: the watch still stops it.
+    with sim.model.lock:
+        sim.model.goto_altaz(5.0, 90.0)
+    await until(lambda: _async(mount.watch_stops >= 1), timeout=8, what="watch stop")
+    await until(lambda: _async(not sim.model.state()["slewing"]), timeout=3, what="stopped")
+    assert 26.0 < sim.model.state()["alt"] < 28.6
+    tel = await device(server)
+    st = json.loads(await tel.call("Action", "Status", "", timeout=T))
+    assert st["watch_state"] == "running" and st["watch_error"] is None
+    await tel.put("SlewToAltAzAsync", Altitude=40.0, Azimuth=100.0, timeout=T)
+    await tel.aclose()
+
+
+async def test_regression_20261129_a_watch_failing_every_read_refuses_motion(
+    make, caplog, monkeypatch
+):
+    """A watch that fails every read stops nothing: after WATCH_ERROR_GRACE
+    (at least ten intervals) motion is refused, until it reads again."""
+    import robofast.devices.pwi_server as ps
+
+    monkeypatch.setattr(ps, "WATCH_ERROR_GRACE", 0.5)
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    _sim, server = make("pwi4", sim_kw={"alt": 50.0})
+    mount = server.mount
+    real = mount._watch_suspend_reason
+    broken = {"on": True}
+
+    def flaky(st):
+        if broken["on"]:
+            raise RuntimeError("injected watch fault")
+        return real(st)
+
+    tel = await device(server)
+    mount._watch_suspend_reason = flaky
+    await until(lambda: _async(mount.watch_failing is not None), what="watch failing")
+    with pytest.raises(InvalidOperationException, match="limit watch not running"):
+        await tel.put("SlewToAltAzAsync", Altitude=40.0, Azimuth=100.0, timeout=T)
+    st = json.loads(await tel.call("Action", "Status", "", timeout=T))
+    assert "limit watch failing" in st["watch_error"] and st["watch_state"] == "running"
+    # One traceback for the run, not one per read.
+    errs = [r for r in caplog.records if r.getMessage().startswith("limit watch: unexpected")]
+    assert len(errs) == 1
+    broken["on"] = False
+    await until(lambda: _async(mount.watch_failing is None), what="watch reading again")
+    await tel.put("SlewToAltAzAsync", Altitude=40.0, Azimuth=100.0, timeout=T)
+    await tel.aclose()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_regression_20261129_a_dead_watch_refuses_motion(make, caplog, backend):
+    """If the limit watch's task ever ends while the server runs, the server
+    logs CRITICAL, refuses every new motion command ("limit watch not
+    running") and reports it in Action Status; Park and AbortSlew still work."""
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    sim, server = make(backend, sim_kw={"alt": 50.0, "az": 120.0})
+    tel = await device(server)
+    await tel.set("Tracking", True, timeout=T)
+    server._watch.cancel()  # the task ends, not through stop()
+    await until(lambda: _async(server.mount.watch_state.startswith("dead")), what="dead")
+    crit = [r for r in caplog.records if r.getMessage().startswith("LIMIT WATCH ENDED")]
+    assert len(crit) == 1 and crit[0].levelname == "CRITICAL"
+    n = len(sim.model.commands)
+    lst = await tel.get("SiderealTime", timeout=T)
+    refused = "limit watch not running"
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.call("SlewToCoordinatesAsync", (lst - 1.0) % 24, 20.0, timeout=T)
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.call("Action", "Offset", '{"east": 10}', timeout=T)
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.call("PulseGuide", 0, 500, timeout=T)
+    await tel.set("Tracking", False, timeout=T)  # stopping is always allowed
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.set("Tracking", True, timeout=T)
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.put("SlewToAltAzAsync", Altitude=40.0, Azimuth=100.0, timeout=T)
+    with pytest.raises(InvalidOperationException, match=refused):
+        await tel.put("FindHome", timeout=T)
+    assert not any("goto" in c or "home" in c or "offset" in c for c in sim.model.commands[n:])
+    st = json.loads(await tel.call("Action", "Status", "", timeout=T))
+    assert st["watch_state"] == "dead: cancelled" and st["watch_error"] == "dead: cancelled"
+    await tel.call("AbortSlew", timeout=T)
+    await tel.call("Park", timeout=T)
+    await until(lambda: tel.get("AtPark", timeout=T), timeout=10, what="parked")
+    await tel.aclose()
+
+
+def test_pwi_clock_reads_pwis_own_time_stamp():
+    from robofast.devices.pwi_client import PWIStatus
+    from robofast.devices.pwi_server import pwi_clock
+
+    def st(raw):
+        return PWIStatus(
+            "pwi2", True, True, True, None, False, 50.0, 180.0, 1.0, 20.0,
+            None, None, None, None, True, raw=raw,
+        )  # fmt: skip
+
+    assert pwi_clock(st({})) == (None, None)
+    assert pwi_clock(st({"status.jd": "2461008.5"})) == ("2461008.5", 2461008.5 * 86400.0)
+    assert pwi_clock(st({"status.jd": "x"})) == ("x", None)
+    text, sec = pwi_clock(st({"response.timestamp_utc": "2026-11-29 03:00:00"}))
+    assert text == "2026-11-29 03:00:00" and sec == 1795921200.0
+    assert pwi_clock(st({"status.utc": "11/29/2026 3:00 AM"})) == ("11/29/2026 3:00 AM", None)
+
+
 async def test_limit_watch_keeps_a_pwi2_slew_that_starts_late(make):
     """MINERVA T1, 2026-11-07 23:34:58: PWI2 reported the tracked mount not
     moving for a moment after a goto; the server took the slew as done,
@@ -1482,10 +1688,80 @@ async def test_targets_do_not_carry_over_to_a_new_session(make):
     await tel2.aclose()
 
 
-async def test_driver_info_carries_the_pwi_version(make):
-    """It goes in FITS headers as MNTSWVER (docs/data.md)."""
-    _, server = make("pwi4", sim_kw={"version": "4.1.6.0"})
+def _mntswver(driver_info: str, age: float = 0.0):
+    """``DriverInfo`` through the imaging pipeline's telescope read
+    (:data:`robofast.imaging.TELESCOPE_MEMBERS`) into a light frame's header:
+    (value, comment) of ``MNTSWVER``."""
+    from datetime import UTC, datetime, timedelta
+
+    from robofast.fits_writer import FrameInfo, build_header
+    from robofast.imaging import TELESCOPE_MEMBERS
+    from robofast.registry import ValueRegistry
+
+    now = datetime(2026, 11, 23, 6, 0, tzinfo=UTC)
+    name, kw, unit, comment = TELESCOPE_MEMBERS["DriverInfo"]
+    r = ValueRegistry()
+    r.publish(
+        f"t1.{name}",
+        driver_info,
+        max_age=60.0,  # ImagingConfig.pointing_max_age
+        measured=now - timedelta(seconds=age),
+        unit=unit,
+        keyword=kw,
+        comment=comment,
+    )
+    info = FrameInfo(
+        telescope="t1",
+        object="HD 1",
+        obs_name="HD 1 [c1#0]",
+        imagetyp="LIGHT",
+        light=True,
+        exptime_requested=1.0,
+        host_start=now,
+        index=0,
+        start=r.snapshot(["t1"], now=now),
+    )
+    h, _ = build_header(info, (4, 4))
+    return h["MNTSWVER"], h.comments["MNTSWVER"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_driver_info_carries_the_pwi_version_into_fits_headers(make, backend):
+    """The live PWI version reaches each light frame's header as MNTSWVER
+    (docs/data.md); PWI2, which reports none, says so; a stale read is
+    written undefined like any other registry value."""
+    from astropy.io import fits
+
+    _, server = make(backend, sim_kw={"version": "4.1.6.0"})
     tel = await device(server)
     info = await tel.get("DriverInfo", timeout=T)
-    assert info.startswith("PlaneWave PWI4 4.1.6.0;") and "pwi_server" in info
     await tel.aclose()
+    if backend == "pwi4":
+        assert info.startswith("PlaneWave PWI4 4.1.6.0;") and "pwi_server" in info
+    else:
+        assert info.startswith("PlaneWave PWI2 (reports no version);"), info
+        assert "4.1.6" not in info
+    value, _ = _mntswver(info)
+    assert value == info
+    value, comment = _mntswver(info, age=600.0)
+    assert value is None or isinstance(value, fits.card.Undefined)
+    assert comment.startswith("STALE") and "PlaneWave" in comment
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_regression_20261124_stop_leaves_no_task_pending(make, backend):
+    """PR #173's CI: a server stopped mid-park left its park finisher pending
+    on a stopped loop; the garbage collector destroyed it during a later test
+    and asyncio logged an ERROR there. stop() now cancels and finishes the
+    loop's background tasks first."""
+    _sim, server = make(backend, sim_kw={"slew_rate": 0.2, "alt": 30.0, "az": 200.0})
+    tel = await device(server)
+    try:
+        await tel.call("Park", timeout=T)
+        assert server.mount.park_state == "parking"
+    finally:
+        await tel.aclose()
+    server.stop()
+    pending = [t for t in asyncio.all_tasks(server._loop) if not t.done()]
+
+    assert not pending, pending

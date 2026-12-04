@@ -192,6 +192,16 @@ def hour_angle(lst_hours: float, ra_hours: float) -> float:
     return (lst_hours - ra_hours + 12.0) % 24.0 - 12.0
 
 
+def azimuth(ha_hours: float, dec_deg: float, latitude: float) -> float:
+    """Azimuth (deg, N through E, 0..360) at hour angle ``ha_hours`` of a
+    target at ``dec_deg`` from ``latitude`` (no refraction)."""
+    ha = math.radians(ha_hours * 15.0)
+    phi, dec = math.radians(latitude), math.radians(dec_deg)
+    y = -math.cos(dec) * math.sin(ha)
+    x = math.sin(dec) * math.cos(phi) - math.cos(dec) * math.cos(ha) * math.sin(phi)
+    return math.degrees(math.atan2(y, x)) % 360.0
+
+
 def setting_hour_angle(latitude: float, dec_deg: float, alt_deg: float) -> float:
     """Hour angle (hours, >= 0) at which a target of declination ``dec_deg``
     sinks below ``alt_deg``; ``inf`` if it never does, ``-inf`` if it never

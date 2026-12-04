@@ -17,7 +17,11 @@
     "counts_per_mm": null,
     "travel": [0.0, 150.0],
     "move_timeout": 120.0,
-    "home_timeout": 180.0
+    "_home": "home_timeout must cover a full traverse at the controller's homing velocity: 150 mm / home_velocity (mm/s, to confirm on the hardware) + home_margin. A home that overruns is retried home_retries times on a reopened port (docs/kiwispec_aux.md, Homing).",
+    "home_timeout": 180.0,
+    "home_velocity": 1.0,
+    "home_margin": 30.0,
+    "home_retries": 1
   },
   "backlight": {
     "_doc": "The fiber backlight (fiber back-illuminator for the guiders' fiber-position finding; served as a Switch: arm, LED, both). LED controller (legacy backlight: 9600 8N1, n8/f8) and Dynamixel XM servo (legacy: protocol 2.0, ID 1, 57600). The LED lights only with the arm in; it is turned off, and the arm swung out, max_on s after it was turned on.",

@@ -371,7 +371,11 @@ unit takes evening calibrations (closed) while the Sun is up, waits with
 after a restart), then runs the night. The dispatch scheduler ends the
 night once the Sun is above its `max_sun_alt` and rising; on that clean
 exit `deploy/robofast-calibrations@.service` takes the morning
-calibrations.
+calibrations. Each of these runs (and a restart after a crash) is a new
+process; what one decides for the night -- a telescope given up, a camera
+disabled, the power cycles its recovery ladders used -- holds in the next
+through the night state file (docs/recovery.md, "A night is the whole
+observing night"), and resets the next night.
 
 **Guiding.** An observation with `guide` (a request configuration's
 `"guide": true`) starts the telescope's guider once on target, which must
@@ -1112,8 +1116,10 @@ support is often worse. So:
 | `mode` | none: `robotic` (`attended` without a heartbeat) | the operating mode started in when its mode file is missing or unreadable; the shipped sites: `attended` (docs/modes.md) |
 | `duty_ttl`, `duty_grace` | 300 s, 300 s | an operator's duty not renewed this long raises a critical alarm; after the grace, the supervisor closes |
 | `shutter_unreadable_grace` | 15 s | while open is wanted, a shutter unreadable this long revokes the lease and closes (shutterError does so at once) |
+| `fault_unreadable_grace` | 15 s | a fault channel unreadable this long counts as faulted: revokes the lease and closes. Until then no new lease is granted; a fault the enclosure reports acts at once |
 | `shutter_error_backoff` | 30 min | no reopen after a shutter error, so a broken shutter is not cycled |
 | `min_alt`, `max_alt` | 21°, 83° | per-telescope altitude limits (legacy MINALT, MAXALT) |
+| `min_az`, `max_az` | 0°, 360° (none) | per-telescope azimuth window (dispatch): a light configuration's target must stay inside it for the whole visit; `min_az` > `max_az` is a window through north. The hardware rehearsal sets it from `--az-window` (docs/demo.md) |
 | `max_sun_alt` | -12° | observe light frames only with the Sun below this (legacy HORIZON) |
 | `min_moon_sep` | 10° | Moon separation limit (legacy MINMOONSEP) |
 | `w_setting`, `w_airmass`, `w_cadence` | 1, 1, 1 | dispatch score weights (section 3.7) |

@@ -15,8 +15,9 @@ All bodies are JSON; errors are ``{"error": ...}`` with 400 (bad request),
 (the spectrograph PC did not answer).
 
 * ``GET /status`` -- the last reading of every sensor, each with its age and
-  any error, the current job, and ``alarms`` (``?refresh=1`` reads now,
-  bounded).
+  any error, the current job, ``alarms``, and ``server_unreachable``
+  (below) (``?refresh=1`` reads now, bounded by ``status_timeout``:
+  :class:`KiwiSpecRemote` waits ``refresh_timeout`` for it).
 * ``POST /configure`` ``{"iodine": "in"|"out"|"flat"|mm, "led": bool,
   "heater": bool, "heater_setpoint": C}`` (every key optional) -- waits
   (bounded) for the iodine stage to arrive and the slit-flat LED to warm up.
@@ -114,6 +115,19 @@ it, the night of this service's clock by the config's ``site`` night rule
 (``{"timezone": "America/Phoenix", "night_rollover_hour": 12}``,
 :class:`robofast.clock.NightRule`, the rule every night name comes from);
 never the bare UT date, which would split a MINERVA night at 17:00 MST.
+
+The spectrograph PC's server
+----------------------------
+Every refresh judges whether the legacy ``spectrograph_server.py`` answered
+at all: ``/status`` ``server_unreachable`` says why it looks unreachable
+(every read of it in the last refresh failed at the transport -- refused,
+reset, no reply, a garbled reply -- or the refresh ran out of time before
+any answered), with ``server_unreachable_since``; None once it answers. A
+``fail`` reply is an answer. MINERVA 2026-12-02/04: the server's listener
+hung silently in a site network outage while its process stayed alive, and
+every command got ``[Errno 104] Connection reset by peer``. The sequencer's
+spectrograph check uses it to decide whether to restart the server through
+a site hook (docs/kiwispec.md, "Restarting the spectrograph PC's server").
 
 Safety
 ------
@@ -233,6 +247,25 @@ DEFAULT_OBJECT = {
 _OBJECT = re.compile(r"^[A-Za-z0-9_+-]{1,60}$")
 _NIGHT = re.compile(r"^n\d{8}$")
 _CLIENT = re.compile(r"^[A-Za-z0-9_.:/+-]{0,80}$")
+#: The status readings that come from the spectrograph PC's server, and
+#: the client method each is read with (in this order).
+SERVER_READINGS = {
+    "heater_temp": "cell_heater_temp",
+    "heater_setpoint": "cell_heater_get_set_temp",
+    "stage": "stage_position",
+    "spec_pressure": "spec_pressure",
+    "pump_pressure": "pump_pressure",
+    "expmeter_total": "expmeter_total",
+}
+#: A reading's error that means no reply came at all (``_read`` records
+#: ``"<exception class>: <message>"``): the server is unreachable or hung,
+#: not answering ``fail``.
+TRANSPORT_ERRORS = (
+    "KiwiSpecUnreachable:",
+    "KiwiSpecTimeout:",
+    "KiwiSpecProtocolError:",
+    "TimeoutError:",
+)
 JD_UNIX_EPOCH = 2440587.5
 
 
@@ -334,6 +367,12 @@ class KiwiSpecConfig:
     stage_tolerance: float = 0.1
     stage_timeout: float = 60.0  # legacy ctrl_i2stage_move
     stage_poll: float = 1.0
+    #: The iodine stage is not driven (docs/kiwispec.md, "A fixed iodine
+    #: stage"): the named position it is assumed to rest at (``"in"``), or
+    #: None (driven, the default). Set, the service never reads or moves the
+    #: stage, takes only frames whose iodine position is this one, and writes
+    #: ``I2FIXED`` with ``UNKNOWN`` stage readings in every header.
+    stage_fixed: str | None = None
     default_iodine: str = "in"
     heater_setpoint: float = 55.0  # legacy I2SETTEMP
     heater_tolerance: float = 0.501  # legacy I2TEMPTOL
@@ -497,6 +536,14 @@ class KiwiSpecConfig:
             raise ValueError("ccd_operational_temp must be above ccd_setpoint")
         if not float(d.get("ccd_temp_min", -95.0)) < setpoint < float(d.get("ccd_temp_max", -78.0)):
             raise ValueError("ccd_setpoint must be inside ccd_temp_min..ccd_temp_max")
+        fixed = d.get("stage_fixed")
+        if fixed is not None:
+            names = set(STAGE_NAMES) | set(d.get("stage_positions") or {})
+            if not isinstance(fixed, str) or fixed not in names:
+                raise ValueError(
+                    f"stage_fixed: one of the stage's named positions {sorted(names)}"
+                    f" (or null), not {fixed!r}"
+                )
         if d.get("chiller") is not None:
             build_chiller(d["chiller"])  # fail at load, not at the first read
         if d.get("aux") is not None:
@@ -714,6 +761,12 @@ class KiwiSpec:
         #: Camera failures since the last good frame, and SI Image restarts.
         self.camera_failures = 0
         self.camera_restarts: list[dict[str, Any]] = []
+        #: The last refresh ran out of time (an alarm until one completes).
+        self.refresh_fault: str | None = None
+        #: Why the spectrograph PC's server looks unreachable, from the last
+        #: refresh (None: it answered), and since when (Unix time).
+        self.server_unreachable: str | None = None
+        self.server_unreachable_since: float | None = None
 
     # -- status -------------------------------------------------------------------
 
@@ -737,23 +790,59 @@ class KiwiSpec:
         return value
 
     async def refresh(self) -> None:
-        """Read every sensor once (each read bounded)."""
+        """Read every sensor once (the whole refresh bounded by
+        ``status_timeout``), then judge whether the spectrograph PC's server
+        answered at all (:attr:`server_unreachable`)."""
         if self._acquisition is not None and not self._acquisition.finished:
             return  # keep the wire free for the exposure meter
+        started = time.time()
+        timed_out = False
         try:
             async with asyncio.timeout(self.config.status_timeout):
-                await self._read("heater_temp", self.spec.cell_heater_temp())
-                await self._read("heater_setpoint", self.spec.cell_heater_get_set_temp())
-                await self._read("stage", self.spec.stage_position())
-                await self._read("spec_pressure", self.spec.spec_pressure())
-                await self._read("pump_pressure", self.spec.pump_pressure())
-                if self.config.flux_source == "expmeter":
-                    await self._read("expmeter_total", self.spec.expmeter_total())
+                for key, method in SERVER_READINGS.items():
+                    if key == "expmeter_total" and self.config.flux_source != "expmeter":
+                        continue
+                    if key == "stage" and self.config.stage_fixed is not None:
+                        continue  # not driven, never read (stage_fixed)
+                    await self._read(key, getattr(self.spec, method)())
                 await self._read("ccd_temp", self.camera.ccd_temperature())
                 if self.chiller is not None:
                     await self._read_chiller()
         except TimeoutError:
-            self.faults.append("status refresh timed out")
+            timed_out = True
+        self.refresh_fault = "status refresh timed out" if timed_out else None
+        self._judge_server(started, timed_out)
+
+    def _judge_server(self, started: float, timed_out: bool) -> None:
+        """Set :attr:`server_unreachable` from this refresh's reads of the
+        spectrograph PC's server (module doc, "The spectrograph PC's server"):
+        unreachable when none of them answered and each failed at the
+        transport (refused, reset, no reply, garbled), or the refresh ran out
+        of time before any answered. A ``fail`` reply (``i2stage_get_pos:
+        fail``) is an answer: the server is up. Reads the aux server serves
+        are not the server's."""
+        routes = getattr(self.spec, "routes_to_legacy", None)
+        transport, answered = [], False
+        for key, method in SERVER_READINGS.items():
+            if routes is not None and not routes(method):
+                continue
+            r = self.readings.get(key)
+            if r is None or r.get("at", 0.0) < started:
+                continue  # not read in this refresh
+            err = r.get("error")
+            if err is None or not err.startswith(TRANSPORT_ERRORS):
+                answered = True
+            else:
+                transport.append(f"{key}: {err}")
+        if answered or not (transport or (timed_out and routes is None)):
+            self.server_unreachable = None
+            self.server_unreachable_since = None
+            return
+        if timed_out:
+            transport.append("status refresh timed out")
+        self.server_unreachable = "; ".join(transport)[:500]
+        if self.server_unreachable_since is None:
+            self.server_unreachable_since = time.time()
 
     async def _read_chiller(self) -> None:
         assert self.chiller is not None
@@ -803,6 +892,8 @@ class KiwiSpec:
         for key, r in self.readings.items():
             if r.get("error"):
                 (warns if key in self.WARNING_READINGS else alarms).append(f"{key}: {r['error']}")
+        if self.refresh_fault:
+            alarms.append(self.refresh_fault)
         return alarms + self.faults[-5:], warns
 
     def alarms(self) -> list[str]:
@@ -823,12 +914,15 @@ class KiwiSpec:
             "backlight_on": self.backlight,
             "heater_on": self.heater_on,
             "stage_request": self.last_stage_request,
+            "stage_fixed": self.config.stage_fixed,
             "stage_positions_live": dict(self.stage_learned),
             "frame_kinds": self.config.frame_kinds(),
             "test_frames": self.config.test_frames,
             "flux_source": self.config.flux_source,
             "flux_reports": self.flux.status(),
             "camera_restarts": self.camera_restarts[-5:],
+            "server_unreachable": self.server_unreachable,
+            "server_unreachable_since": self.server_unreachable_since,
             "alarms": alarms,
             "warnings": warns,
         }
@@ -848,12 +942,57 @@ class KiwiSpec:
     def stage_names(self) -> set[str]:
         return set(STAGE_NAMES) | set(self.config.stage_positions)
 
-    async def move_stage(self, where: str | float) -> StagePosition:
+    def stage_on_legacy(self) -> bool:
+        """The iodine stage is driven through the legacy server (not the aux
+        server: docs/kiwispec_aux.md)."""
+        routes = getattr(self.spec, "routes_to_legacy", None)
+        return routes is None or routes("stage_position")
+
+    async def _stage_answers(self) -> None:
+        """Before a stage move through the legacy server: read the stage now.
+        The legacy server's ``i2stage_move`` reads the stage outside its
+        error handling, so a move to a stage that is not connected kills its
+        listener (MINERVA 2026-12-04 13:11 UTC: two hours of
+        ``i2stage_get_pos`` ``fail``, then a calibration's ``i2stage_move``,
+        and the server was dead). A read that fails refuses the move (the
+        job fails) and is the stage's alarm (``/status`` readings
+        ``stage``). ``i2stage_connect``, which power-cycles the stage's
+        outlet, is never sent."""
+        try:
+            pos = await self.spec.stage_position()
+        except (KiwiSpecError, TimeoutError) as exc:
+            read = f"{type(exc).__name__}: {exc}"
+            msg = (
+                "iodine stage not answering; not moving it: the legacy server dies on a"
+                f" move to a disconnected stage (i2stage_get_pos: {read})"
+            )
+            # As _read records it (the server's health is judged by the
+            # error's class): the reading's error is the stage's alarm.
+            self._record("stage", error=f"{read} (no stage move sent)")
+            log.error("%s", msg)
+            raise KiwiSpecFailed(msg) from exc
+        self._record("stage", {"mm": pos.mm, "name": pos.name})
+
+    async def move_stage(self, where: str | float) -> StagePosition | None:
+        """Move the iodine stage to ``where`` and wait for it to arrive.
+        With ``stage_fixed``: nothing is sent; ``where`` must be the fixed
+        position (else :class:`KiwiSpecFailed`), and None is returned (the
+        position is assumed, not read)."""
         c = self.config
+        if c.stage_fixed is not None:
+            if where != c.stage_fixed:
+                raise KiwiSpecFailed(
+                    f"the iodine stage is fixed at {c.stage_fixed!r} (stage_fixed): a frame"
+                    f" with the iodine {where!r} cannot be taken"
+                )
+            self.last_stage_request = str(where)
+            return None
         target: float | None
+        if isinstance(where, str) and where not in self.stage_names():
+            raise ValueError(f"unknown iodine position {where!r}")
+        if self.stage_on_legacy():
+            await self._stage_answers()
         if isinstance(where, str):
-            if where not in self.stage_names():
-                raise ValueError(f"unknown iodine position {where!r}")
             # The server resolves the name with its own (live) ini.
             target = c.stage_positions.get(where)
             await self.spec.stage_move(where)
@@ -1133,6 +1272,7 @@ class KiwiSpec:
                     )
         return {
             "stage": None if pos is None else {"mm": pos.mm, "name": pos.name},
+            "stage_fixed": self.config.stage_fixed,
             "led_on": self.led_on,
             "warnings": warnings,
         }
@@ -1387,6 +1527,11 @@ class KiwiSpec:
             await self.heater(True, c.heater_setpoint)
         where: str | float = stage or (f.iodine if f.iodine is not None else c.default_iodine)
         pos = await self.move_stage(where)
+        if pos is None:
+            warnings.append(
+                f"iodine stage not read: assumed fixed at {c.stage_fixed!r} (stage_fixed);"
+                " I2POSAF and I2POSAS are UNKNOWN"
+            )
         if f.kind == "science":
             w = await self.wait_heater()
             if w:
@@ -1545,7 +1690,12 @@ class KiwiSpec:
             # The midpoint for the barycentric correction: the flux-weighted
             # one, else the middle of the exposure.
             "midpoint_source": "geometric" if mid_utc is None else source,
-            "iodine": {"requested": str(where), "mm": pos.mm, "name": pos.name},
+            "iodine": {
+                "requested": str(where),
+                "mm": None if pos is None else pos.mm,
+                "name": None if pos is None else pos.name,
+                **({} if c.stage_fixed is None else {"fixed": c.stage_fixed}),
+            },
             "led_on": led,
             "heater_temp": heater_temp,
             "heater_setpoint": heater_setpoint,
@@ -1667,9 +1817,25 @@ class KiwiSpec:
                 "UNKNOWN" if r["flux_midpoint_jd"] is None else r["flux_midpoint_jd"],
                 "Flux-weighted mid exposure time (JD_UTC)",
             ],
-            "I2POSAF": [r["iodine"]["mm"], "Iodine Stage Actual Position (mm)"],
-            "I2POSAS": [r["iodine"]["name"], "Iodine Stage Actual Position [string]"],
+            "I2POSAF": [
+                "UNKNOWN" if r["iodine"]["mm"] is None else r["iodine"]["mm"],
+                "Iodine Stage Actual Position (mm)",
+            ],
+            "I2POSAS": [
+                "UNKNOWN" if r["iodine"]["name"] is None else r["iodine"]["name"],
+                "Iodine Stage Actual Position [string]",
+            ],
             "I2POSSS": [r["iodine"]["requested"], "Iodine Stage Set Position [string]"],
+            **(
+                {
+                    "I2FIXED": [
+                        r["iodine"]["fixed"],
+                        "Iodine stage not driven: position assumed",
+                    ]
+                }
+                if r["iodine"].get("fixed")
+                else {}
+            ),
             "FIBFEED": [",".join(r["telescopes"]) or "NONE", "Telescopes feeding the fiber"],
             "SWCREATE": ["robofast kiwispec_service", "Software that drove the exposure"],
             "SIMULATE": [bool(r.get("simulated")), "Simulated spectrograph: no light"],
@@ -1950,11 +2116,19 @@ class KiwiSpecRemote:
         *,
         timeout: float = 10.0,
         abort_timeout: float = 45.0,
+        refresh_timeout: float = 45.0,
         client: str = "",
         queue_wait: float = 0.0,
     ) -> None:
         self.url = url.rstrip("/")
         self.timeout = timeout
+        #: How long ``status(refresh=True)`` waits: the service reads every
+        #: sensor first, bounded by its ``status_timeout`` (default 15 s). On
+        #: the real spectrograph PC each command is a new connection through
+        #: a tunnel, 1-2 s, so a refresh takes 8-15 s: longer than
+        #: ``timeout`` (MINERVA 2026-12-04: every recovery check ended in a
+        #: ReadTimeout, healthy server or not).
+        self.refresh_timeout = refresh_timeout
         self.abort_timeout = abort_timeout
         #: Who this is (the service's queue and job views show it), and how
         #: long ``expose`` and ``calibrate`` wait in the service's queue
@@ -1979,7 +2153,9 @@ class KiwiSpecRemote:
 
     async def status(self, refresh: bool = False) -> dict[str, Any]:
         """The service's status (``refresh``: read every sensor now, bounded)."""
-        return await self._call("GET", "/status?refresh=1" if refresh else "/status")
+        if refresh:
+            return await self._call("GET", "/status?refresh=1", timeout=self.refresh_timeout)
+        return await self._call("GET", "/status")
 
     def _queue(self, body: dict[str, Any]) -> tuple[dict[str, Any], float]:
         body = {**body}

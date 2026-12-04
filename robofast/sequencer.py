@@ -230,11 +230,99 @@ a plan that has ``set_spectrograph_available`` (else ``failed``) and
 counted. After ``spectrograph_max_failures`` faults in a row the
 spectrograph is marked down (``spectrograph_down``, critical; the status
 snapshot's ``spectrograph.down``), the plan is told, and spectrum and
-spectrograph-calibration observations fail at once without slewing; imaging
-goes on. While down its status is checked every
+spectrograph-calibration observations are not tried (no slew, no new
+fault: ``spectrograph_skipped``); imaging goes on. A plan that is told gets
+them back (``interrupted``) and holds them until the spectrograph is up; a
+fixed list (a calibration or static plan: no ``set_spectrograph_available``)
+gets them ``unsupported``, so the telescope goes on with the rest of its
+list and a calibration run ends. MINERVA dry run 2026-12-04: the morning
+calibrations' spectrograph calibration, reported ``failed`` to the
+calibration plan, went back to the front of its queue and was handed out
+again at once, about every 0.5 ms for two hours (a 13 GB log, then the
+kernel killed the night for its memory). While down its status is checked every
 ``spectrograph_recovery_interval``; a passing check (with
 ``spectrograph_auto_recover``) or the operator's :meth:`Sequencer.clear_spectrograph`
 marks it up. docs/rv_night.md.
+
+A target that fails at once
+---------------------------
+No plan can spin a telescope on one target: after
+``target_quick_failures`` (3) tries of the same target in a row that ended
+with no frame (failed or interrupted) within ``target_retry_window`` (60 s),
+the telescope holds (``target_hold``, a warning; still in the generation,
+nothing parked) for ``target_retry_backoff`` (30 s) before it asks the plan
+again, doubling with each hold in a row up to ``target_retry_max`` (600 s).
+A frame taken, a completed observation, or another target resets it. A
+preemption, or the spectrograph coming back up, ends a hold early.
+
+The restart rung (``spectrograph_restart``, the enclosure config's
+``spectrograph.restart``; :class:`SpectrographRestart`): a failed check
+whose status says the spectrograph PC's server is unreachable
+(``server_unreachable``: every read of it failed at the transport, while
+the spectrograph service itself answers) runs the site's restart hook
+(:func:`robofast.recovery.run_hook`; it must kill the hung server and start
+it, and exit 0 only once it listens again), waits ``settle`` and checks
+again at once; a passing check marks the spectrograph up as above. Never for
+an alarm the server reports (a pressure out of range, ``i2stage_get_pos:
+fail``), never while the spectrograph is busy or a job is running (another
+enclosure's), at most ``max_restarts`` a night (kept in the night state,
+below) and ``min_interval`` s apart. Each restart is a
+``spectrograph_restart`` event (``ok``, ``output`` or ``error``); with the
+restarts used up and the server still unreachable ``min_interval`` after
+the last, ``spectrograph_restart_exhausted`` (critical, once: a person must
+restart it), and the checks go on. MINERVA 2026-12-03/04: the legacy server hung
+in a site network outage (its process alive, every command reset), three
+spectra failed, and only a person could bring it back. docs/kiwispec.md.
+
+A camera that cannot reach its setpoint
+---------------------------------------
+A cooled camera (docs/cooling.md) whose cooler is on but whose CCD is still
+warmer than its setpoint (beyond ``tolerance``) ``settle_timeout`` after the
+cooler was set raises :class:`~robofast.cooling.CoolingFault` before the
+exposure: the observation fails and the telescope is made safe (parked) as
+after any error, then the **camera's** recovery ladder is climbed
+(docs/recovery.md), each rung followed by setting the cooler again and
+waiting for the CCD to reach its setpoint (``recovery_settle_timeout``).
+Recovered: the camera stays in. Exhausted (escalated as any exhausted
+ladder: an agent, if configured, and one summary for a person), or no
+camera ladder at all: the camera is **disabled** for the night
+(``camera_disabled``, critical, an alarm; the status snapshot's
+``camera_disabled``), not the telescope. A plan with
+``set_camera_available(telescope, available, reason)`` (the dispatch
+scheduler) is told and no longer hands that telescope anything that needs
+its camera; any such observation that still comes (kinds whose
+``camera`` is True, or any exposure on it) is reported ``unsupported``.
+Spectra (and spectrograph calibrations) need only the guide camera and the
+spectrograph, so the telescope goes on feeding them. Every telescope is
+told its camera is available at the start of the night. A disabled camera
+is not exposing for robofast: its cleanup (``_make_ready`` after an
+``unsupported``, a generation's cleanup) tries to abort it, but a camera
+that does not answer is no error of the telescope's (MINERVA dry run
+2026-11-29: the calibration plan's next dark on T2, unsupported, then made
+the telescope "fail" on its silent camera, climb the camera's ladder again
+and give up).
+
+The night's decisions
+---------------------
+A night is several sequencer runs (deploy/robofast-sequencer@.service: the
+evening calibrations, the night, a restart after a crash, the morning
+calibrations), each a new :class:`Sequencer`. With a ``night_state``
+(:class:`~robofast.night_state.NightState`; the service's ``night_state``
+file), what one run decided for the night holds in the next: a telescope
+that gave up stays given up, a disabled camera stays disabled (the plan is
+told at the start; its cooler is not touched), the recovery ladders' power
+cycles count towards ``max_powercycles`` and ``min_interval`` (and the
+incidents and escalation agent runs towards theirs, the spectrograph's
+restarts towards ``max_restarts``) across the runs. A run
+reads it at its start (``night_state_restored`` per telescope it applies to)
+and writes it as each decision is made. Another night's file is ignored:
+everything resets at the next night (the night rule of the frames).
+:attr:`Sequencer.needs_operator` counts only this run's own decisions: a
+restored one was reported by the run that made it (and stays in the status
+snapshot: ``gave_up``, ``camera_disabled``). MINERVA dry run 2026-11-29: T2's
+camera, disabled in the evening calibrations after its one allowed power
+cycle, was tried again in the morning calibrations, and its outlet cycled
+a second time.
 
 Config-defined sequences
 ------------------------
@@ -299,6 +387,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
@@ -317,7 +406,12 @@ from robofast.autofocus import (
 from robofast.camera_state import CAMERA_IDLE, image_ready
 from robofast.cancel import shielded, stop_task, stop_tasks
 from robofast.clock import Clock, NightRule, real_clock
-from robofast.cooling import CameraCooling, CoolingStatus
+from robofast.cooling import (
+    COOLING_FAULT,
+    CameraCooling,
+    CoolingStatus,
+    is_cooling_fault,
+)
 from robofast.escalation import DEFAULT_SAFE, AgentResult, Incident, fault_signature, run_agent
 from robofast.imagebytes import ImageArray, fits_order
 from robofast.imaging import FrameWriteFailed, Imaging, PendingFrame
@@ -325,11 +419,12 @@ from robofast.instruments import SpectrographBusy, SpectrographError, Spectrogra
 from robofast.kinds import OBSERVATION_KINDS, KindRun
 from robofast.lamps import LampSetup, lamps_off, switch_status
 from robofast.modes import ModeGate
+from robofast.night_state import NightState
 from robofast.orbit import Orbit
 from robofast.owner import DeviceError, DeviceOwner, Grant, GrantRevoked, Unsupported
 from robofast.plan import Idle, Observation, PlanProvider, as_plan
 from robofast.pointmodel import PointingCorrector
-from robofast.recovery import MountAccess, RecoveryLadder, RecoveryResult
+from robofast.recovery import MountAccess, RecoveryLadder, RecoveryResult, run_hook
 from robofast.registry import ValueRegistry
 from robofast.rotcal import RotatorSetup
 from robofast.safety import LeaseRevoked, OpenLease, RecoveryRefused, SafetySupervisor
@@ -352,6 +447,7 @@ __all__ = [
     "SpectrographError",
     "SpectrographFault",
     "SpectrographHook",
+    "SpectrographRestart",
     "SpectrumFailed",
     "TelescopeUnit",
     "Unsupported",
@@ -375,6 +471,20 @@ def _parsed_follow(
     orbit: tuple[tuple[str, Any], ...], site: tuple[float, float, float]
 ) -> tuple[Orbit, Any]:
     return Orbit(**dict(orbit)), sky.Site(*site).location
+
+
+def _fault_text(error: str) -> str:
+    """A cooling fault's own text from the sequencer's error text (its
+    exception's repr): from "camera cooling fault" on."""
+    i = error.find(COOLING_FAULT)
+    if i < 0:
+        return error
+    text = error[i:]
+    return text[:-2] if text.endswith(("')", '")')) else text
+
+
+def _tried(result: RecoveryResult) -> str:
+    return "; ".join(f"{r}: {o}" for r, o in result.tried)
 
 
 def _follow_place(obs: Observation, when: datetime) -> tuple[float, float]:
@@ -647,14 +757,34 @@ class TelescopeUnit:
     #: Keeps the camera cooled (docs/cooling.md); None: robofast leaves
     #: its cooler alone.
     cooling: CameraCooling | None = None
+    #: Why its camera is disabled for the night (a cooler that cannot reach
+    #: its setpoint, module doc), or None: no more exposures on it.
+    camera_disabled: str | None = field(default=None, init=False)
     #: The incident being escalated (an agent working on one of its devices,
     #: robofast/escalation.py): out of the plan until it ends.
     escalation: Incident | None = field(default=None, init=False)
     #: Every incident tonight, finished or not (the status snapshot carries
     #: the finished ones' summaries to the console and the notifier).
     incidents: list[Incident] = field(default_factory=list, init=False)
+    #: Incidents opened tonight by earlier runs of the night (module doc,
+    #: "The night's decisions"): this run's are numbered after them.
+    incidents_before: int = field(default=0, init=False)
+    #: Decisions restored from an earlier run of the night (``gave_up``,
+    #: ``camera_disabled``) -> why: not this run's to report.
+    restored: dict[str, str] = field(default_factory=dict, init=False)
     #: Set when an escalation ends: wakes whatever waits for it to rejoin.
     rejoin: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    #: The observation being tried (its name, ``time.monotonic()`` at its
+    #: start) until it is reported: the target retry guard (module doc, "A
+    #: target that fails at once") counts its outcome.
+    attempt: tuple[str, float] | None = field(default=None, init=False)
+    #: That guard's state: the target that last ended with no frame, when
+    #: its tries did (``time.monotonic()``, within ``target_retry_window``),
+    #: how many holds it caused in a row, and the end of the current hold.
+    quick_target: str | None = field(default=None, init=False)
+    quick_fails: list[float] = field(default_factory=list, init=False)
+    target_holds: int = field(default=0, init=False)
+    hold_until: float = field(default=0.0, init=False)
 
     @property
     def active(self) -> bool:
@@ -730,6 +860,61 @@ class SequencerConfig:
     #: Config-defined sequences (docs/sequences.md): how long a sequence's
     #: cleanup (lamps off, the calibration stage out, ...) may take.
     sequence_cleanup_timeout: float = 120.0
+    #: The target retry guard (module doc, "A target that fails at once"):
+    #: after ``target_quick_failures`` tries of one target in a row that
+    #: ended with no frame within ``target_retry_window`` s, the telescope
+    #: holds ``target_retry_backoff`` s before it asks the plan again,
+    #: doubling with every hold in a row, up to ``target_retry_max``.
+    target_quick_failures: int = 3
+    target_retry_window: float = 60.0
+    target_retry_backoff: float = 30.0
+    target_retry_max: float = 600.0
+
+
+#: Job states that mean the spectrograph is exposing (no restart then).
+_JOB_ACTIVE = ("queued", "running")
+
+
+@dataclass
+class SpectrographRestart:
+    """The spectrograph's restart rung (module doc, "Spectrograph health";
+    the enclosure config's ``spectrograph.restart``, docs/kiwispec.md):
+    ``hook`` (``{"command": [...]}`` or ``{"url": ..., "method"?}``, run by
+    :func:`robofast.recovery.run_hook`, bounded by ``timeout``; it exits 0
+    only once the spectrograph PC's server listens again), then ``settle``
+    s; at most ``max_restarts`` a night, ``min_interval`` s apart."""
+
+    hook: dict[str, Any]
+    timeout: float = 300.0
+    settle: float = 10.0
+    max_restarts: int = 1
+    min_interval: float = 1800.0
+
+    #: The config keys besides the hook's own.
+    KEYS = ("timeout", "settle", "max_restarts", "min_interval")
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> SpectrographRestart:
+        if not isinstance(d, dict):
+            raise ValueError("spectrograph.restart: {'command': [...], ...}")
+        d = {k: v for k, v in d.items() if not k.startswith("_")}
+        hook = {k: v for k, v in d.items() if k not in cls.KEYS}
+        unknown = set(hook) - {"command", "url", "method"}
+        if unknown:
+            raise ValueError(f"spectrograph.restart: unknown keys {sorted(unknown)}")
+        cmd = hook.get("command")
+        if cmd is not None and (not isinstance(cmd, list) or not cmd):
+            raise ValueError("spectrograph.restart.command: a list (no shell)")
+        if not (cmd or hook.get("url")):
+            raise ValueError("spectrograph.restart: a command or a url")
+        r = cls(hook, **{k: d[k] for k in cls.KEYS if k in d})
+        r.timeout, r.settle = float(r.timeout), float(r.settle)
+        r.max_restarts, r.min_interval = int(r.max_restarts), float(r.min_interval)
+        if r.timeout <= 0 or r.settle < 0 or r.max_restarts < 0 or r.min_interval < 0:
+            raise ValueError(
+                "spectrograph.restart: timeout > 0; settle, max_restarts, min_interval >= 0"
+            )
+        return r
 
 
 @dataclass
@@ -876,6 +1061,11 @@ class _Spectrum:
             self.pulse()
 
 
+#: Events that record a decision for the night (module doc, "The night's
+#: decisions"): the night state file is written when one is emitted.
+NIGHT_EVENTS = frozenset({"giving_up", "camera_disabled", "incident"})
+
+
 class Sequencer:
     """The sequencer of one enclosure.
 
@@ -905,6 +1095,8 @@ class Sequencer:
         clock: Clock | None = None,
         sequences: dict[str, Any] | None = None,
         night_rule: NightRule | None = None,
+        night_state: str | Path | None = None,
+        spectrograph_restart: SpectrographRestart | None = None,
     ) -> None:
         units = list(telescopes)
         if telescope is not None or camera is not None:
@@ -960,11 +1152,28 @@ class Sequencer:
         self.spectrograph_failures = 0
         self.spectrograph_down: str | None = None
         self._spec_recovery: asyncio.Task | None = None
+        #: The restart rung (module doc, "Spectrograph health"; None: none),
+        #: the hook runner (tests pass fakes), tonight's restarts
+        #: (``time.monotonic``; kept in the night state by the sequencer's
+        #: clock), and whether their running out has been escalated.
+        self.spectrograph_restart = spectrograph_restart
+        self.restart_hook: Callable[[dict[str, Any], float], Awaitable[str]] = run_hook
+        self.spectrograph_restarts: list[float] = []
+        self._spec_restarts_escalated = False
         #: Escalations running (an agent at work; docs/recovery.md), agent
         #: runs per (telescope, device) and the faults escalated tonight.
         self._escalations: set[asyncio.Task] = set()
         self._agent_runs: dict[tuple[str, str], int] = {}
         self._faults_escalated: dict[tuple[str, str], str] = {}
+        #: The night's decisions, kept across the night's runs (module doc,
+        #: "The night's decisions"); None: this run's only.
+        self.night_state: NightState | None = None
+        if night_state is not None:
+            self.night_state = NightState(
+                night_state,
+                lambda when: (self.night_rule or NightRule()).name(when),
+                lambda: self.clock(),
+            )
         #: Every spectrum and spectrograph calibration frame taken tonight.
         self.spectrum_records: list[dict[str, Any]] = []
         #: Pointing models built tonight (docs/pointing_model.md).
@@ -1159,16 +1368,22 @@ class Sequencer:
         a passing check marks it up."""
         cfg = self.config
         me = asyncio.current_task()
+        delay = cfg.spectrograph_recovery_interval
         # Also ends once it is no longer the current check, even if its
         # cancel was lost (robofast.cancel).
         while self.spectrograph_down is not None and self._spec_recovery is me:
-            await asyncio.sleep(cfg.spectrograph_recovery_interval)
+            await asyncio.sleep(delay)
+            delay = cfg.spectrograph_recovery_interval
             if self.spectrograph is None or self._spec_recovery is not me:
                 return
+            # A fresh status reads every sensor first (KiwiSpecRemote's
+            # refresh_timeout, longer than its plain timeout).
+            bound = max(
+                cfg.spectrum_poll + 30.0,
+                float(getattr(self.spectrograph, "refresh_timeout", 0.0)) + 5.0,
+            )
             try:
-                st = await asyncio.wait_for(
-                    self.spectrograph.status(refresh=True), cfg.spectrum_poll + 30.0
-                )
+                st = await asyncio.wait_for(self.spectrograph.status(refresh=True), bound)
             except Exception as exc:
                 self._event("spectrograph_check", ok=False, error=repr(exc))
                 continue
@@ -1178,9 +1393,88 @@ class Sequencer:
             if ok and cfg.spectrograph_auto_recover:
                 self._spectrograph_up("recovery check passed")
                 return
+            if not ok and await self._spectrograph_restart(st):
+                delay = 0.0  # check again at once: the hook waited for it
+
+    async def _spectrograph_restart(self, st: dict[str, Any]) -> bool:
+        """The restart rung (module doc, "Spectrograph health"), after a
+        failed check whose status ``st`` says the spectrograph PC's server
+        is unreachable (``server_unreachable``). True if the hook ran and
+        succeeded (then check again at once)."""
+        r = self.spectrograph_restart
+        why = st.get("server_unreachable")
+        if r is None or not why:
+            return False  # no rung, or an alarm the server itself reports
+        job = st.get("job") or {}
+        if st.get("busy") or job.get("state") in _JOB_ACTIVE:
+            log.warning("%s: spectrograph restart not now: it is busy", self.name)
+            return False
+        n = len(self.spectrograph_restarts)
+        if n and time.monotonic() - self.spectrograph_restarts[-1] < r.min_interval:
+            return False  # the last one may yet bring it back
+        if n >= r.max_restarts:
+            if not self._spec_restarts_escalated:
+                self._spec_restarts_escalated = True
+                self._event(
+                    "spectrograph_restart_exhausted",
+                    why=str(why)[:300],
+                    restarts=n,
+                    max_restarts=r.max_restarts,
+                    level="critical",
+                )
+                log.critical(
+                    "%s: the spectrograph PC's server is unreachable and its %d restart(s)"
+                    " tonight are used up: a person must restart it",
+                    self.name,
+                    n,
+                )
+            return False
+        self.spectrograph_restarts.append(time.monotonic())
+        self._night_spectrograph()
+        log.warning(
+            "%s: restarting the spectrograph PC's server (%d/%d): %s",
+            self.name,
+            n + 1,
+            r.max_restarts,
+            why,
+        )
+        t0 = time.monotonic()
+        # Shielded: a restart is never left halfway (killed, not started).
+        task = asyncio.ensure_future(self.restart_hook(r.hook, r.timeout))
+        try:
+            out = await shielded(task)
+        except Exception as exc:
+            self._event(
+                "spectrograph_restart",
+                ok=False,
+                n=n + 1,
+                why=str(why)[:300],
+                error=str(exc)[-300:],
+                seconds=round(time.monotonic() - t0, 1),
+                level="alarm",
+            )
+            return False
+        self._event(
+            "spectrograph_restart",
+            ok=True,
+            n=n + 1,
+            why=str(why)[:300],
+            output=str(out)[-300:],
+            seconds=round(time.monotonic() - t0, 1),
+            level="warning",
+        )
+        await asyncio.sleep(r.settle)
+        return True
 
     def _event(self, what: str, **detail: Any) -> None:
         self.timeline.event(self.name, what, **detail)
+        if what in NIGHT_EVENTS and getattr(self, "night_state", None) is not None:
+            unit = self.units.get(str(detail.get("telescope")))
+            if unit is not None:
+                why = detail.get("reason") or detail.get("error")
+                if why is None and what == "giving_up":
+                    why = f"{detail.get('errors')} errors in a row"
+                self._night_changed(unit, str(why or what))
 
     def alarm(self, telescope: str, text: str) -> None:
         """Raise an alarm about ``telescope`` (status snapshot, console, notifier)."""
@@ -1192,8 +1486,15 @@ class Sequencer:
 
     @property
     def needs_operator(self) -> bool:
-        """Quarantined, or some telescope gave up: an operator should look."""
-        return self.quarantined or any(u.gave_up for u in self.units.values())
+        """Quarantined, or some telescope gave up or had its camera
+        disabled in this run: an operator should look. (Restored from an
+        earlier run of the night, module doc "The night's decisions": that
+        run reported it.)"""
+        return self.quarantined or any(
+            (u.gave_up and "gave_up" not in u.restored)
+            or (u.camera_disabled is not None and "camera_disabled" not in u.restored)
+            for u in self.units.values()
+        )
 
     # -- main loop --------------------------------------------------------
 
@@ -1210,6 +1511,7 @@ class Sequencer:
             if u.recovery is not None:
                 u.recovery.alarm = lambda text, u=u: self.alarm(u.name, text)
                 u.recovery.event = lambda what, u=u, **kw: self._event(what, telescope=u.name, **kw)
+                u.recovery.on_cycle = lambda kind, u=u: self._night_cycle(u, kind)
             if u.guider is not None and hasattr(u.guider, "on_alarm"):
                 # The guider's forwarded alarms (offset_high: docs/guider.md).
                 u.guider.on_alarm = lambda text, u=u: self.alarm(u.name, text)
@@ -1219,6 +1521,7 @@ class Sequencer:
 
     async def run(self) -> None:
         self._wire_pointing()
+        self._restore_night()
         try:
             await self._run()
         finally:
@@ -1273,7 +1576,7 @@ class Sequencer:
         connection (its ``on_connect``; docs/cooling.md). Once the mode lets
         the sequencer command (not in shadow), before the startup cleanup."""
         for u in self.units.values():
-            if u.cooling is not None:
+            if u.cooling is not None and u.camera_disabled is None:
                 u.camera.on_connect = u.cooling.on_connect
 
     async def _start_cooling(self) -> None:
@@ -1281,7 +1584,11 @@ class Sequencer:
         it starts cooling now rather than at its first frame
         (docs/cooling.md). A camera that does not answer is logged; its
         first command tries again."""
-        units = [u for u in self.units.values() if u.cooling is not None]
+        # Not a camera disabled for the night (module doc, "The night's
+        # decisions"): nothing more is asked of it tonight.
+        units = [
+            u for u in self.units.values() if u.cooling is not None and u.camera_disabled is None
+        ]
 
         async def touch(u: TelescopeUnit) -> None:
             assert u.cooling is not None
@@ -1602,6 +1909,10 @@ class Sequencer:
             while await self._wait_out_backoff(state, unit):
                 if state.idle_release.is_set():
                     return  # every telescope idle: the generation is ending
+                if unit.hold_until > time.monotonic():
+                    await self._target_hold(state, unit)
+                    if state.idle_release.is_set():
+                        return
                 # A preemption asked for before this point is served by the
                 # plan's answer (a ToO is already queued there).
                 unit.preempt_policy = None
@@ -1651,6 +1962,10 @@ class Sequencer:
                 if state.closed and obs.light:
                     self._give_back(unit, obs)  # the plan changed its mind
                     return
+                unit.attempt = (obs.name, time.monotonic())
+                if self._spectrograph_refuses(unit, obs):
+                    self._spectrograph_skip(state, unit, obs)
+                    continue
                 taken: list[Any] = []
                 try:
                     await self._observe_preemptible(state, unit, tel, cam, obs, taken)
@@ -1720,7 +2035,98 @@ class Sequencer:
                 unit.last_unsupported = None
         finally:
             unit.idle = unit.exposing = False
+            unit.attempt = None
             state.leave(unit.name)
+
+    def _spectrograph_refuses(self, unit: TelescopeUnit, obs: Observation) -> bool:
+        """``obs`` needs the spectrograph and it is marked down (a member of
+        another telescope's spectrum only feeds it: not refused here)."""
+        handler = OBSERVATION_KINDS.get(obs.kind)
+        return (
+            handler is not None
+            and handler.spectrograph
+            and self.spectrograph_down is not None
+            and not (obs.spectrum and obs.spectrum.get("leader") not in (None, unit.name))
+        )
+
+    def _spectrograph_skip(self, state: _Generation, unit: TelescopeUnit, obs: Observation) -> None:
+        """An observation that needs the spectrograph while it is marked
+        down (module doc, "Spectrograph health"): not tried, not another
+        fault. A plan that is told (``set_spectrograph_available``) gets it
+        back (``interrupted``: it holds it until the spectrograph is up); a
+        fixed list (a calibration plan, a static plan) gets it
+        ``unsupported``, so the telescope goes on with the rest of its list
+        and the run ends rather than ask for it again and again."""
+        why = f"the spectrograph is marked down: {self.spectrograph_down}"
+        told = getattr(self.plan, "set_spectrograph_available", None) is not None
+        if told:
+            self._report(unit, obs, "interrupted", [])
+        else:
+            hook = getattr(self.plan, "unsupported", None)
+            if hook is not None:
+                try:
+                    hook(unit.name, obs, why)
+                except Exception:  # the plan's bug must not end this telescope's night
+                    log.exception("%s: plan.unsupported(%s, %s)", self.name, unit.name, obs.name)
+            self._report(unit, obs, "unsupported", [])
+        self._event(
+            "spectrograph_skipped",
+            gen=state.gen,
+            telescope=unit.name,
+            target=obs.name,
+            reason=why,
+            requeued=told,
+            level="warning",
+        )
+        log.warning("%s: %s: %s skipped: %s", self.name, unit.name, obs.name, why)
+
+    def _note_attempt(
+        self, unit: TelescopeUnit, obs: Observation, outcome: str, frames: int
+    ) -> None:
+        """The target retry guard (module doc, "A target that fails at
+        once"): count a try that ended with no frame; after
+        ``target_quick_failures`` of one target in a row within
+        ``target_retry_window``, hold the telescope before it asks again."""
+        cfg = self.config
+        now = time.monotonic()
+        if outcome in ("complete", "unsupported") or frames > 0:
+            unit.quick_target, unit.quick_fails, unit.target_holds = None, [], 0
+            return
+        if unit.quick_target != obs.name:
+            unit.quick_target, unit.quick_fails, unit.target_holds = obs.name, [], 0
+        unit.quick_fails = [t for t in unit.quick_fails if now - t < cfg.target_retry_window]
+        unit.quick_fails.append(now)
+        if len(unit.quick_fails) < max(1, cfg.target_quick_failures):
+            return
+        seconds = min(cfg.target_retry_backoff * 2.0**unit.target_holds, cfg.target_retry_max)
+        unit.target_holds += 1
+        unit.quick_fails = []
+        unit.hold_until = max(unit.hold_until, now + seconds)
+        self._event(
+            "target_hold",
+            telescope=unit.name,
+            target=obs.name,
+            outcome=outcome,
+            holds=unit.target_holds,
+            seconds=seconds,
+            level="warning",
+        )
+        log.warning(
+            "%s: %s: %s ended with no frame %d times in %.0f s; holding %.0f s",
+            self.name,
+            unit.name,
+            obs.name,
+            cfg.target_quick_failures,
+            cfg.target_retry_window,
+            seconds,
+        )
+
+    async def _target_hold(self, state: _Generation, unit: TelescopeUnit) -> None:
+        """Wait out the target retry guard's hold (still in the generation;
+        a preemption, the spectrograph coming back up or the generation's
+        idle release ends it early)."""
+        await _wait_any([unit.wake, state.idle_release], unit.hold_until - time.monotonic())
+        unit.hold_until = 0.0
 
     async def _unsupported(
         self,
@@ -1777,6 +2183,9 @@ class Sequencer:
         (module doc) and tell it, once a night per telescope. A read that
         fails is left out (the runtime check stays the backstop)."""
         unit.capabilities_told = True
+        if unit.camera_disabled is None:
+            # A new night: a camera disabled last night is available again.
+            self._tell_plan_camera(unit, True, "")
         hook = getattr(self.plan, "set_capabilities", None)
         if hook is None:
             return
@@ -1985,6 +2394,9 @@ class Sequencer:
         )
 
     def _report(self, unit: TelescopeUnit, obs: Observation, outcome: str, taken: list) -> None:
+        if unit.attempt is not None and unit.attempt[0] == obs.name:
+            unit.attempt = None
+            self._note_attempt(unit, obs, outcome, len(taken))
         files = [
             f.path
             for f in taken
@@ -2054,6 +2466,9 @@ class Sequencer:
             parked=bool(report.parked),
             errors=report.errors,
         )
+        if is_cooling_fault(error):
+            await self._camera_cooling_failed(state, unit, tel, cam, error)
+            return
         result = await self._recover_device(state, unit, tel, cam, error)
         if result is not None and result.exhausted:
             why = self._escalate(unit, result, error)
@@ -2084,6 +2499,177 @@ class Sequencer:
             unit.retry_at = time.monotonic() + cfg.error_backoff
             self._event("telescope_backoff", telescope=unit.name, seconds=cfg.error_backoff)
 
+    # -- a camera that cannot reach its setpoint (module doc) ---------------------------
+
+    async def _camera_cooling_failed(
+        self, state: _Generation, unit: TelescopeUnit, tel: Grant, cam: Grant, error: str
+    ) -> None:
+        """A :class:`~robofast.cooling.CoolingFault` (the telescope is safe
+        already): climb the camera's ladder, if it has one; recovered, the
+        telescope goes on (after the usual backoff); exhausted (and
+        escalated) or no ladder, the camera is disabled for the night and
+        the telescope goes on without it (spectra)."""
+        cfg = self.config
+        ladder = unit.recovery
+        if ladder is None or "camera" not in ladder.policies:
+            self._disable_camera(unit, f"{_fault_text(error)}; no camera recovery ladder")
+            return
+        result = await self._recover_device(state, unit, tel, cam, error, kind="camera")
+        # None: fenced mid-ladder (the generation is ending); counted as any
+        # error, and the next light frame finds the CCD warm again.
+        if result is not None and result.exhausted:
+            why = self._escalate(unit, result, error)
+            if why is None:
+                return  # an agent is at work; its end disables the camera or not
+            self._disable_camera(
+                unit, f"{_fault_text(error)}; recovery ladder exhausted ({_tried(result)}); {why}"
+            )
+            return
+        if result is not None and result.recovered:
+            unit.consecutive_errors = min(unit.consecutive_errors, cfg.max_consecutive_errors - 1)
+        if unit.consecutive_errors >= cfg.max_consecutive_errors:
+            unit.gave_up = True
+            self._event(
+                "giving_up", telescope=unit.name, errors=unit.consecutive_errors, level="critical"
+            )
+        else:
+            unit.retry_at = time.monotonic() + cfg.error_backoff
+            self._event("telescope_backoff", telescope=unit.name, seconds=cfg.error_backoff)
+
+    def _disable_camera(self, unit: TelescopeUnit, why: str) -> None:
+        """No more exposures on ``unit``'s camera tonight (module doc); the
+        telescope goes on with what needs no camera (spectra), at once."""
+        if unit.camera_disabled is not None:
+            return
+        unit.camera_disabled = why
+        unit.consecutive_errors = 0  # handled: it does not count towards giving up
+        unit.retry_at = time.monotonic()
+        self._event("camera_disabled", telescope=unit.name, reason=why[:500], level="critical")
+        self.alarm(
+            unit.name,
+            f"{unit.name} camera DISABLED for the night (no imaging; spectra go on): {why[:300]}",
+        )
+        self._tell_plan_camera(unit, False, why)
+
+    # -- the night's decisions, across its runs (module doc) -------------------------
+
+    def _restore_night(self) -> None:
+        """Apply what earlier runs of tonight decided (module doc, "The
+        night's decisions"), before anything touches a device."""
+        ns = self.night_state
+        if ns is None:
+            return
+        ns.load()
+        self._event(
+            "night_state",
+            night=ns.night,
+            loaded=ns.loaded,
+            path=str(ns.path),
+            level="warning" if ns.loaded.startswith("unreadable") else "info",
+        )
+        now = self.clock()
+        if ns.spectrograph_restarts:
+            # As the ladders' power cycles: by age, on this run's clock.
+            self.spectrograph_restarts = sorted(
+                time.monotonic() - (now - w).total_seconds() for w in ns.spectrograph_restarts
+            )
+            self._event(
+                "spectrograph_restarts_restored",
+                restarts=len(ns.spectrograph_restarts),
+                night=ns.night,
+            )
+        for name, t in ns.telescopes.items():
+            unit = self.units.get(name)
+            if unit is None or t.empty():
+                continue
+            unit.incidents_before = t.incidents
+            for kind, n in t.agent_runs.items():
+                self._agent_runs[(name, kind)] = n
+            for sig, when in t.faults_escalated.items():
+                self._faults_escalated[(name, sig)] = when
+            if unit.recovery is not None:
+                for kind, times in t.powercycles.items():
+                    unit.recovery.restore_cycles(kind, [(now - w).total_seconds() for w in times])
+            if t.camera_disabled is not None:
+                unit.camera_disabled = unit.restored["camera_disabled"] = t.camera_disabled
+                self._tell_plan_camera(unit, False, t.camera_disabled)
+            if t.gave_up is not None:
+                unit.gave_up = True
+                unit.restored["gave_up"] = t.gave_up
+            self._event(
+                "night_state_restored",
+                telescope=name,
+                night=ns.night,
+                gave_up=t.gave_up,
+                camera_disabled=t.camera_disabled,
+                powercycles={k: len(v) for k, v in t.powercycles.items()},
+                incidents=t.incidents,
+                level="warning" if t.gave_up or t.camera_disabled else "info",
+            )
+            log.warning(
+                "%s: %s: tonight (%s) so far: gave up %s, camera disabled %s, power cycles %s",
+                self.name,
+                name,
+                ns.night,
+                t.gave_up,
+                t.camera_disabled,
+                {k: len(v) for k, v in t.powercycles.items()},
+            )
+
+    def _night_changed(self, unit: TelescopeUnit, why: str = "") -> None:
+        """A decision for the night on ``unit``: keep it (module doc)."""
+        ns = self.night_state
+        if ns is None:
+            return
+        t = ns.telescope(unit.name)
+        if unit.gave_up and t.gave_up is None:
+            t.gave_up = why[:500] or "gave up"
+        if unit.camera_disabled is not None:
+            t.camera_disabled = unit.camera_disabled[:500]
+        t.incidents = max(t.incidents, unit.incidents_before + len(unit.incidents))
+        t.agent_runs = {k: n for (tel, k), n in self._agent_runs.items() if tel == unit.name}
+        t.faults_escalated = {
+            sig: when for (tel, sig), when in self._faults_escalated.items() if tel == unit.name
+        }
+        ns.save()
+
+    def _night_cycle(self, unit: TelescopeUnit, kind: str) -> None:
+        """The recovery ladder counted a power cycle of ``unit``'s ``kind``."""
+        ns = self.night_state
+        if ns is None:
+            return
+        ns.telescope(unit.name).powercycles.setdefault(kind, []).append(self.clock())
+        ns.save()
+
+    def _night_spectrograph(self) -> None:
+        """A spectrograph restart was counted (module doc)."""
+        ns = self.night_state
+        if ns is None:
+            return
+        ns.spectrograph_restarts.append(self.clock())
+        ns.save()
+
+    def _tell_plan_camera(self, unit: TelescopeUnit, available: bool, why: str) -> None:
+        hook = getattr(self.plan, "set_camera_available", None)
+        if hook is None:
+            return
+        try:
+            hook(unit.name, available, why)
+        except Exception:  # the plan's bug must not end this telescope's night
+            log.exception("%s: plan.set_camera_available(%s)", self.name, unit.name)
+
+    @staticmethod
+    def _camera_usable(unit: TelescopeUnit) -> None:
+        """Raise :class:`Unsupported` once ``unit``'s camera is disabled."""
+        if unit.camera_disabled is not None:
+            raise Unsupported(f"{unit.name}'s camera is disabled tonight: {unit.camera_disabled}")
+
+    async def _cooling_settle(self, unit: TelescopeUnit, grant: Grant, why: str) -> None:
+        """The recovery check for a cooling fault: the cooler set again and
+        the CCD back at its setpoint (:meth:`CameraCooling.settle`)."""
+        assert unit.cooling is not None
+        await unit.cooling.settle(grant, why)
+
     def _devices(
         self, state: _Generation, unit: TelescopeUnit, tel: Grant, cam: Grant
     ) -> dict[str, tuple[DeviceOwner, Grant]]:
@@ -2099,14 +2685,25 @@ class Sequencer:
         return out
 
     async def _recover_device(
-        self, state: _Generation, unit: TelescopeUnit, tel: Grant, cam: Grant, error: str
+        self,
+        state: _Generation,
+        unit: TelescopeUnit,
+        tel: Grant,
+        cam: Grant,
+        error: str,
+        *,
+        kind: str | None = None,
     ) -> RecoveryResult | None:
-        """Climb the failed device's recovery ladder, if it has one (docs/recovery.md)."""
+        """Climb the failed device's recovery ladder, if it has one
+        (docs/recovery.md); ``kind``: that device's (else from ``error``).
+        A cooling fault's rungs must also bring the CCD back to its
+        setpoint (module doc)."""
         ladder = unit.recovery
         if ladder is None:
             return None
         devices = self._devices(state, unit, tel, cam)
-        kind = ladder.device_for(error, {k: o.name for k, (o, _) in devices.items()})
+        if kind is None:
+            kind = ladder.device_for(error, {k: o.name for k, (o, _) in devices.items()})
         if kind is None or (kind == "guider" and unit.guider is None):
             return None
         self._event("recovery_start", gen=state.gen, telescope=unit.name, device=kind)
@@ -2130,6 +2727,11 @@ class Sequencer:
             reconnect = lambda: owner.reconnect("recovery")  # noqa: E731
             probe = lambda member: grant.get(member)  # noqa: E731
             call = lambda member, *args: grant.call(member, *args)  # noqa: E731
+        check = None
+        check_time = 0.0
+        if kind == "camera" and unit.cooling is not None and is_cooling_fault(error):
+            check = lambda: self._cooling_settle(unit, cam, "recovery")  # noqa: E731
+            check_time = unit.cooling.config.recovery_settle + 30.0
         try:
             result = await ladder.recover(
                 kind,
@@ -2138,6 +2740,8 @@ class Sequencer:
                 others=others,
                 call=call,
                 mount=None if kind == "telescope" else mount,
+                check=check,
+                check_time=check_time,
             )
         except GrantRevoked:
             return None  # fenced: the generation's cleanup takes over
@@ -2181,7 +2785,8 @@ class Sequencer:
         assert ladder is not None
         kind = result.device
         pol = ladder.escalation(kind)
-        inc = Incident(unit.name, kind, len(unit.incidents) + 1, error, list(result.tried))
+        number = unit.incidents_before + len(unit.incidents) + 1
+        inc = Incident(unit.name, kind, number, error, list(result.tried))
         unit.incidents.append(inc)
         key = (unit.name, kind)
         sig = (unit.name, fault_signature(kind, error))
@@ -2203,6 +2808,7 @@ class Sequencer:
         else:
             self._agent_runs[key] = runs + 1
             self._faults_escalated[sig] = inc.started
+            self._night_changed(unit)
             inc.agent = "running"
             unit.escalation = inc
             # Out of the plan until the agent ends (it wakes the waits sooner).
@@ -2308,16 +2914,21 @@ class Sequencer:
         else:
             inc.agent = "exited 0 (asks for a retry)"
             try:
-                await self._verify_device(unit, inc.device)
+                await self._verify_device(
+                    unit, inc.device, cooling_fault=is_cooling_fault(inc.error)
+                )
                 why = None
             except Exception as exc:
                 why = f"robofast's own check after the agent failed: {str(exc)[:200] or exc!r}"
         self._end_escalation(unit, inc, why)
 
-    async def _verify_device(self, unit: TelescopeUnit, kind: str) -> None:
+    async def _verify_device(
+        self, unit: TelescopeUnit, kind: str, *, cooling_fault: bool = False
+    ) -> None:
         """Robofast's own check that ``kind`` answers (and, a PWI telescope,
-        is usable), never the agent's word: a fresh connection, read through
-        a grant of its own."""
+        is usable; a camera after a cooling fault, back at its setpoint),
+        never the agent's word: a fresh connection, read through a grant of
+        its own."""
         if kind == "guider" and unit.recovery is not None:
             reconnect, probe = self._guider_access(unit)
             await unit.recovery.verify(kind, reconnect=reconnect, probe=probe)
@@ -2334,6 +2945,9 @@ class Sequencer:
                 probe=lambda member: grant.get(member),
                 call=lambda member, *args: grant.call(member, *args),
             )
+            if cooling_fault and kind == "camera" and unit.cooling is not None:
+                async with asyncio.timeout(unit.cooling.config.recovery_settle + 30.0):
+                    await self._cooling_settle(unit, grant, "escalation")
         finally:
             grant.revoke("escalation verified")
 
@@ -2358,6 +2972,13 @@ class Sequencer:
             unit.recovery.reset(inc.device)
             unit.consecutive_errors = 0
             unit.retry_at = time.monotonic()
+        elif inc.device == "camera" and is_cooling_fault(inc.error):
+            # Not the telescope: only its camera is out (module doc).
+            inc.finish("dropped", why)
+            self._disable_camera(
+                unit,
+                f"{_fault_text(inc.error)}; recovery ladder exhausted; escalation: {inc.agent}",
+            )
         else:
             inc.finish("dropped", why)
             unit.gave_up = True
@@ -2417,6 +3038,8 @@ class Sequencer:
         if obs.light and state.lease is None:
             raise RuntimeError(f"{obs.name}: light frames in a closed generation")
         handler = OBSERVATION_KINDS[obs.kind]
+        if handler.camera:
+            self._camera_usable(unit)
         run = KindRun(self, state, unit, tel, cam, obs, taken)
         if handler.stage == "before_setup":
             await handler.run(run)
@@ -2626,6 +3249,7 @@ class Sequencer:
         # A lamp frame takes no sky light but opens the shutter on the lamp.
         shutter = obs.light or OBSERVATION_KINDS[obs.kind].shutter
         for i in range(obs.count):
+            self._camera_usable(unit)
             if imaging is not None:
                 imaging.check(unit.name)  # a lost frame stops the telescope first
             if check is not None:
@@ -3160,6 +3784,7 @@ class Sequencer:
     ) -> np.ndarray:
         """One light exposure, saved (with imaging) and returned in FITS
         order (rows = y): what a calibration routine measures."""
+        self._camera_usable(unit)
         imaging = self.imaging
         if imaging is not None:
             imaging.check(unit.name)
@@ -3699,6 +4324,7 @@ class Sequencer:
         imaging = self.imaging
 
         async def expose(exptime: float) -> np.ndarray:
+            self._camera_usable(unit)
             if imaging is not None:
                 imaging.check(unit.name)
             i = len(taken)
@@ -4592,9 +5218,22 @@ class Sequencer:
         self._event("guiding_stopped", gen=report.generation, telescope=name, why="cleanup")
 
     async def _cleanup_camera(self, name: str, cam: Grant, report: CleanupReport) -> None:
+        unit = self.units.get(name)
+        disabled = unit is not None and unit.camera_disabled is not None
         try:
             state = await cam.get("CameraState")
         except DeviceError as exc:
+            if disabled:
+                # Disabled for the night (module doc): nothing has been started
+                # on it since, and its silence is no error of the telescope's
+                # (MINERVA dry run 2026-11-29).
+                self._event(
+                    "cleanup_camera_disabled",
+                    gen=report.generation,
+                    telescope=name,
+                    error=str(exc)[:200],
+                )
+                return
             report.errors.append(f"{name}: camera state: {exc}")
             state = None  # unknown: abort anyway
         if state == CAMERA_IDLE:

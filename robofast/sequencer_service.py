@@ -103,7 +103,12 @@ and optionally:
   rest of the entry: ``"kiwispec"``
   (:class:`~robofast.devices.kiwispec_service.KiwiSpecRemote`;
   ``docs/kiwispec.md``, ``docs/rv_night.md``) takes ``"url"``,
-  ``"timeout"``, ``"abort_timeout"`` and ``"queue_wait"`` (s).
+  ``"timeout"``, ``"abort_timeout"``, ``"refresh_timeout"`` (a status read
+  fresh) and ``"queue_wait"`` (s). ``restart`` (any type; optional):
+  the restart rung for the spectrograph PC's server,
+  ``{"command": [...], "timeout": 300, "settle": 10, "max_restarts": 1,
+  "min_interval": 1800}`` (:class:`~robofast.sequencer.SpectrographRestart`;
+  docs/kiwispec.md, "Restarting the spectrograph PC's server").
   ``instrument``, the sidecars' instrument name, is required with a data
   root. ``queue_wait`` (default ``sequencer.spectrograph_queue_wait``) is how
   long a request waits in the service's queue while another enclosure
@@ -132,6 +137,13 @@ and optionally:
   JSON file every ``status_interval`` seconds (default 5), atomically. The
   request API (:mod:`robofast.request_api`) reads it; a snapshot older
   than its ``max_age`` means the sequencer is not running.
+* ``night_state`` -- the night's decisions, kept across the night's runs
+  (the evening calibrations, the night, a restart, the morning
+  calibrations; :mod:`robofast.night_state`): telescopes that gave up,
+  cameras disabled, the recovery ladders' power cycles, incidents.
+  Relative to the config file. Default: ``<sequencer name>-night-state.json``
+  next to ``status_file`` (none without one); ``false``: each run keeps
+  its own (as before 2026-11-30).
 
 ``sequencer`` holds :class:`~robofast.sequencer.SequencerConfig` fields.
 ``plan`` is a plan entry (:func:`robofast.plan.plan_from_config`): the
@@ -202,7 +214,7 @@ from robofast.lease_client import RemoteSupervisor
 from robofast.owner import DeviceOwner
 from robofast.plan import CalibrationPlan, PlanProvider, StaticPlan, plan_from_config
 from robofast.plugins import load_config_plugins
-from robofast.sequencer import Sequencer, SequencerConfig, TelescopeUnit
+from robofast.sequencer import Sequencer, SequencerConfig, SpectrographRestart, TelescopeUnit
 from robofast.sequences import check_request_sequences, sequences_from_config
 from robofast.spectra import SpectrumRecorder
 from robofast.timeline import Timeline
@@ -399,6 +411,28 @@ def load_plan(path: str | Path, names: list[str]) -> PlanProvider:
     return plan_from_config(data, names, base=path.parent)
 
 
+def night_state_path(config: dict[str, Any], base: Path | None = None) -> Path | None:
+    """The night state file (module doc, ``night_state``): the config's,
+    else ``<sequencer name>-night-state.json`` next to the ``status_file``;
+    None (``"night_state": false``, or neither): each run keeps its own."""
+    entry = config.get("night_state")
+    if entry is False:
+        return None
+    if entry is None:
+        status = config.get("status_file")
+        if not status:
+            return None
+        name = config.get("sequencer_name") or config.get("name") or "sequencer"
+        path = Path(status).with_name(f"{name}-night-state.json")
+    elif isinstance(entry, str) and entry:
+        path = Path(entry)
+    else:
+        raise ValueError(f"night_state: a file name or false, not {entry!r}")
+    if base is not None and not path.is_absolute():
+        path = base / path
+    return path
+
+
 def build(
     config: dict[str, Any],
     timeline: Timeline,
@@ -510,6 +544,8 @@ def build(
         clock=clock,
         sequences=sequences,
         night_rule=night_rule,
+        night_state=night_state_path(config, base),
+        spectrograph_restart=spectrograph_restart_from_config(config),
     )
     if triggers is not None:
         triggers.bind(seq.registry)
@@ -567,7 +603,7 @@ def check_plan_sequences(plan: PlanProvider, sequences: dict[str, Any]) -> None:
 
 #: A ``spectrograph`` entry's keys for any type (its type's client takes
 #: the rest: :attr:`~robofast.instruments.InstrumentType.client_keys`).
-SPECTROGRAPH_KEYS = {"type", "telescopes", "data_root", "instrument"}
+SPECTROGRAPH_KEYS = {"type", "telescopes", "data_root", "instrument", "restart"}
 
 
 def spectrograph_from_config(
@@ -618,6 +654,14 @@ def spectrograph_from_config(
     return remote, names, recorder
 
 
+def spectrograph_restart_from_config(config: dict[str, Any]) -> SpectrographRestart | None:
+    """The ``spectrograph`` entry's ``restart`` (module doc), or None."""
+    entry = config.get("spectrograph")
+    if not isinstance(entry, dict) or entry.get("restart") is None:
+        return None
+    return SpectrographRestart.from_dict(entry["restart"])
+
+
 #: Timeline entries in each status snapshot.
 TIMELINE_IN_SNAPSHOT = 100
 
@@ -658,6 +702,8 @@ def snapshot(seq: Sequencer, interval: float = 5.0) -> dict[str, Any]:
             "consecutive_errors": u.consecutive_errors,
             "current": current.get(name),
             "park_requested": u.park_requested,
+            # Why its camera is disabled for the night (None: it is not).
+            "camera_disabled": u.camera_disabled,
             "alarms": list(u.alarms),
             # Finished incidents, each with its one summary for a person.
             "incidents": [i.as_dict() for i in u.incidents if i.finished],
@@ -683,6 +729,9 @@ def snapshot(seq: Sequencer, interval: float = 5.0) -> dict[str, Any]:
             "down": seq.spectrograph_down,
             "failures": seq.spectrograph_failures,
         }
+        if seq.spectrograph_restart is not None:
+            out["spectrograph"]["restarts"] = len(seq.spectrograph_restarts)
+            out["spectrograph"]["max_restarts"] = seq.spectrograph_restart.max_restarts
     if seq.imaging is not None:
         # The value registry (design.md 3.8), and frames lost per telescope.
         out["values"] = seq.imaging.registry.as_json()
@@ -803,10 +852,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     if seq.needs_operator:
         log.critical(
-            "%s: needs an operator (quarantined=%s, gave up: %s)",
+            "%s: needs an operator (quarantined=%s, gave up: %s, camera disabled: %s)",
             seq.name,
             seq.quarantined,
             [u.name for u in seq.units.values() if u.gave_up],
+            [u.name for u in seq.units.values() if u.camera_disabled is not None],
         )
         sys.exit(NEEDS_OPERATOR)
 

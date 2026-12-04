@@ -86,6 +86,14 @@ Safety
   (PWI's ``is_finding_home``, whoever sent it): the alt/az are then not sky
   positions (MINERVA T2, 2026-11-09: it aborted PWI2's own homes). Logged
   once each way; Action ``Status`` reports ``watch_suspended``.
+* The limit watch never ends silently. An unexpected error in one read is
+  logged with its traceback and the watch reads again; failing every read
+  for ``WATCH_ERROR_GRACE`` s (at least ten intervals) refuses motion until
+  a read succeeds. If its task ever ends while the server runs, it logs
+  CRITICAL and every new motion command (slews, Tracking on, FindHome,
+  Offset, PulseGuide) is refused until the server is restarted; Park and
+  AbortSlew still work. Action ``Status`` reports ``watch_state`` and
+  ``watch_error``.
 * A slew this server sent that PWI reports slewing but that does not move
   (``stall_time``, ``stall_move``) has failed -- PWI4 accepts a goto beyond
   its own axis limits, stops at the limit and reports slewing forever: the
@@ -126,6 +134,7 @@ import collections
 import concurrent.futures
 import contextlib
 import dataclasses
+import datetime
 import json
 import logging
 import math
@@ -183,6 +192,9 @@ log = logging.getLogger(__name__)
 DRIVER_VERSION = "0.1.0"
 PARKED = 0x408
 PWI_TIMEOUT = 0x502
+#: The limit watch failing every read this long (s, at least ten
+#: ``watch_interval``) refuses motion until it reads again.
+WATCH_ERROR_GRACE = 5.0
 #: The Alpaca Action that selects an M3 port (the sequencer's ``port_action``).
 PORT_ACTION = "SelectPort"
 TELESCOPE_ACTIONS = (
@@ -289,6 +301,14 @@ class PWIConfig:
     #: predicted to stop no further than this past the target (deg): the
     #: watch is for runaways, not for a goto decelerating onto its target.
     goto_margin: float = 1.0
+    #: The limit watch keeps its last this many reads (local time, PWI's own
+    #: clock, alt, mechanical azimuth, speeds) and logs them at ERROR with
+    #: every stop, so a stop can be told apart from late or jittered reads
+    #: (MINERVA T4, dry run 2026-11-28/29: five slews stopped near targets).
+    limit_history: int = 10
+    #: Log every limit-watch read during motion of ours (slew, park, home)
+    #: at INFO, one line each: a night's full slew profiles for one mount.
+    trace_slews: bool = False
     #: A slew of ours is complete once the mount is this close to its target
     #: (deg; RA/Dec, or alt/az and mechanical azimuth) and not moving, what
     #: ever PWI's own flag says (PWI2's ``moving`` can stick True).
@@ -329,6 +349,13 @@ class PWIConfig:
     az_wrap_max: float | None = None
     #: Reads reuse a PWI reply this recent (s).
     status_max_age: float = 0.3
+    #: PWI2 whose own clock (``status.jd``) has not advanced for this long
+    #: (s, wall clock) has lost its controller, whatever it says: read it as
+    #: not connected. MINERVA T4, 2026-11-26: the ACR controller dropped off
+    #: the network and PWI2 went on answering with its last status, frozen
+    #: at that second, ``connected`` and both axes enabled, for hours.
+    #: None: off.
+    pwi_frozen_after: float | None = 30.0
     #: A slew or offset that finds tracking off within this long (s) of our
     #: own ``tracking on`` re-reads PWI until it reports tracking, before
     #: refusing (night 2026-11-09: MINERVA T2's PWI2 still read tracking
@@ -352,6 +379,13 @@ class PWIConfig:
     home_alt: float | None = None
     home_az: float | None = None
     home_tolerance: float = 1.0
+    #: A PWI2 home counts as ended only once ``is_finding_home`` has read
+    #: false this long (s), or PWI2 reports the encoders set. MINERVA T4,
+    #: 2026-11-26: PWI2's home read not finding home for a moment between
+    #: its azimuth and altitude phases; the home read as done at 30 s, the
+    #: recovery ladder stopped the mount and it was left unhomed. (A full
+    #: home: azimuth ~30 s, ~30 s still, then altitude.)
+    home_settle: float = 8.0
     home_record: str | None = None
     #: Moves while PWI does not report the mount homed are refused unless
     #: this is true AND the command line says --allow-unhomed (engineering).
@@ -418,6 +452,8 @@ class PWIConfig:
             raise ValueError("need stall_time > 0 and stall_move > 0")
         if cfg.slew_settle < 0 or cfg.slew_noisy_time <= 0 or cfg.slew_arrive_timeout <= 0:
             raise ValueError("need slew_settle >= 0, slew_noisy_time > 0, slew_arrive_timeout > 0")
+        if cfg.limit_history < 1:
+            raise ValueError("limit_history must be at least 1")
         if cfg.track_speed_max <= 0 or cfg.goto_margin < 0 or cfg.slew_tolerance <= 0:
             raise ValueError("need track_speed_max > 0, goto_margin >= 0, slew_tolerance > 0")
         if cfg.m3_retries < 0 or cfg.m3_resend_after <= 0:
@@ -471,6 +507,35 @@ def same_model(a: str | None, b: str | None) -> bool:
     return ntpath.basename(a.strip()).lower() == ntpath.basename(b.strip()).lower()
 
 
+def pwi_clock(st: PWIStatus) -> tuple[str | None, float | None]:
+    """PWI's own time stamp on a status, as reported (PWI2 ``status.jd``
+    or ``status.utc``; PWI4 ``response.timestamp_utc``) and in seconds
+    (None where absent or unparsed): when PWI took the reading, as opposed
+    to when robofast received it."""
+    raw = st.raw
+    jd = raw.get("status.jd")
+    if jd:
+        try:
+            return jd, float(jd) * 86400.0
+        except ValueError:
+            return jd, None
+    for key in ("response.timestamp_utc", "status.utc"):
+        text = raw.get(key)
+        if text:
+            try:
+                d = datetime.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+            except ValueError:
+                return text, None
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=datetime.UTC)
+            return text, d.timestamp()
+    return None, None
+
+
+def _fmt_opt(x: float | None, fmt: str) -> str:
+    return "-" if x is None else format(x, fmt)
+
+
 def coast_deg(config: PWIConfig, speed: float) -> float:
     """How far (deg) a mount moving at ``speed`` (deg/s) goes before a stop
     sent now takes hold: ``stop_distance`` scaled as the square of the
@@ -522,6 +587,29 @@ def target_altaz(ra_h: float, dec: float, lst_h: float, lat: float) -> tuple[flo
 # -- the mount logic -------------------------------------------------------------------
 
 
+@dataclass
+class _WatchRead:
+    """One limit-watch read, kept for the log (``limit_history``)."""
+
+    t: float  # local monotonic, halfway between asking and the answer
+    clock: str | None  # PWI's own time stamp, as reported
+    clock_s: float | None  # the same in seconds
+    alt: float
+    mech: float | None
+    speeds: tuple[float, float] | None  # (alt, mech az) deg/s, the decision's
+    last: tuple[float, float] | None  # the last interval's
+    note: str = ""
+
+    def fields(self) -> str:
+        v, vm = self.speeds or (None, None)
+        v1, vm1 = self.last or (None, None)
+        text = (
+            f"alt {self.alt:.3f} mech {_fmt_opt(self.mech, '.3f')} v {_fmt_opt(v, '+.2f')}"
+            f" v1 {_fmt_opt(v1, '+.2f')} vm {_fmt_opt(vm, '+.2f')} vm1 {_fmt_opt(vm1, '+.2f')}"
+        )
+        return f"{text} ({self.note})" if self.note else text
+
+
 class PWIMount:
     """Telescope, focuser and rotator logic over a :class:`PWIClient` (one loop)."""
 
@@ -535,6 +623,8 @@ class PWIMount:
         self._lock = asyncio.Lock()
         self._moving_since = -1e9
         self._homing_since: float | None = None
+        #: Since when a PWI2 home of ours has read not finding home (home_settle).
+        self._home_quiet_since: float | None = None
         self._homing_axes: tuple[int, ...] = ()
         self._home_at: tuple[float, float] | None = None
         #: Axes this process saw homed (for a PWI that reports no homed flag).
@@ -557,6 +647,13 @@ class PWIMount:
         self._watch_latched = False
         #: Why the limit watch is not enforcing the sky limits now (None: it is).
         self.watch_suspended: str | None = None
+        #: The limit watch itself: "not started", "running", or why it ended
+        #: ("dead: ..."; set by the server when its task ends). Motion is
+        #: refused once it has ended, until the server is restarted.
+        self.watch_state = "not started"
+        #: Why the running watch has failed every read for a while (None: it
+        #: has not); motion is refused until it reads again.
+        self.watch_failing: str | None = None
         self._park_task: asyncio.Task | None = None
         #: The record of homes robofast commanded (a PWI4 without a homed flag).
         self.home_record = HomeRecord(config.home_record_path())
@@ -566,6 +663,8 @@ class PWIMount:
         #: Its alt/az target (None for RA/Dec) and mechanical azimuth target.
         self._goto_altaz: tuple[float, float] | None = None
         self._goto_mech: float | None = None
+        #: When (monotonic s) the last slew of ours was armed.
+        self._slew_armed_at: float | None = None
         self._stall_ref: tuple[float, float, float] | None = None  # (t, alt, az)
         #: An RA/Dec slew's target, apparent (precessed once, at the slew).
         self._goto_app: tuple[float, float] | None = None
@@ -592,6 +691,10 @@ class PWIMount:
         self.models = config.model_files()
         self._model_due = True
         self._pwi_up = False
+        #: PWI2's last clock reading and since when (wall) it has read so;
+        #: it stood still past ``pwi_frozen_after`` (:meth:`_frozen`).
+        self._pwi_clock: tuple[str, float] | None = None
+        self._pwi_frozen = False
         self._was_connected: bool | None = None
         self._was_port: int | None = None
         #: Every setmodel sent: (port, file, error or None), once its outcome
@@ -619,7 +722,36 @@ class PWIMount:
             assert self._st is not None
             return self._st
 
+    def _frozen(self, st: PWIStatus) -> PWIStatus:
+        """``pwi_frozen_after``: ``st`` as not connected if PWI2's clock has
+        stood still that long. Wall time, not ``time.monotonic``: virtual
+        time (robofast/testing/virtual_time.py) moves the latter only, and
+        the simulator's clock follows the wall."""
+        after = self.config.pwi_frozen_after
+        clock = st.raw.get("status.jd") or st.raw.get("status.utc")
+        if after is None or st.backend != "pwi2" or not clock:
+            return st
+        wall = time.time()
+        if self._pwi_clock is None or self._pwi_clock[0] != clock:
+            if self._pwi_frozen:
+                log.warning("PWI2's clock moves again (%s): its status is live", clock)
+                self._pwi_frozen = False
+            self._pwi_clock = (clock, wall)
+            return st
+        if wall - self._pwi_clock[1] < after or not st.connected:
+            return st
+        if not self._pwi_frozen:
+            log.error(
+                "PWI2's clock has stood at %s for %.0f s: it has lost the mount's controller"
+                " (reading it as not connected)",
+                clock,
+                wall - self._pwi_clock[1],
+            )
+            self._pwi_frozen = True
+        return dataclasses.replace(st, connected=False)
+
     def _take(self, st: PWIStatus, t: float) -> None:
+        st = self._frozen(st)
         if self._prev is not None and t - self._prev[0] > 0.05:
             dt = t - self._prev[0]
             self.speed = _sep_deg(st.alt_deg, st.az_deg, self._prev[1], self._prev[2]) / dt
@@ -748,6 +880,7 @@ class PWIMount:
     ) -> None:
         """A slew this server sends: watch it for a stall (:meth:`_check_stall`)."""
         self._slew_active = True
+        self._slew_armed_at = time.monotonic()
         self._goto_alt = target_alt
         self._goto_altaz = altaz
         self._goto_mech = mech
@@ -1119,13 +1252,22 @@ class PWIMount:
         if self._homing_since is None:
             return False
         st = st or await self.status()
+        now = time.monotonic()
         if st.finding_home:
+            self._home_quiet_since = None
             return True
-        if time.monotonic() - self._homing_since < 2.0:
+        if now - self._homing_since < 2.0:
             return True
         if st.backend == "pwi4" and st.slewing:
             return True
+        if st.backend == "pwi2" and st.homed is not True:
+            # Between its phases PWI2 can read not finding home (home_settle).
+            if self._home_quiet_since is None:
+                self._home_quiet_since = now
+            if now - self._home_quiet_since < self.config.home_settle:
+                return True
         self._homing_since = None
+        self._home_quiet_since = None
         self._home_at = (st.alt_deg, st.az_deg)
         log.info("homing done (axes %s); PWI homed: %s", self._homing_axes, st.homed)
         if st.tracking:
@@ -1194,7 +1336,29 @@ class PWIMount:
 
     # -- checks -------------------------------------------------------------------------
 
-    async def _ready(self, what: str, *, motion: bool = True) -> PWIStatus:
+    def watch_down(self) -> str | None:
+        """Why the limit watch cannot stop a runaway now (None: it can, or
+        it is off by config, ``watch_interval`` 0)."""
+        if self.watch_state.startswith("dead"):
+            return self.watch_state
+        return self.watch_failing
+
+    def _check_watch(self, what: str) -> None:
+        down = self.watch_down()
+        if down is not None:
+            until = "the PWI server is restarted" if down.startswith("dead") else "it reads again"
+            raise AlpacaException(
+                INVALID_OPERATION,
+                f"{what}: limit watch not running ({down}); motion refused until {until}"
+                " (Park and AbortSlew still work)",
+            )
+
+    async def _ready(self, what: str, *, motion: bool = True, watchless: bool = False) -> PWIStatus:
+        """Refuse a command PWI cannot carry out now. ``watchless``: the
+        command may run without the limit watch (Park: a fixed target inside
+        the limits, and the safe state)."""
+        if not watchless:
+            self._check_watch(what)
         st = await self.status(0)
         if not st.connected:
             raise AlpacaException(
@@ -1350,7 +1514,7 @@ class PWIMount:
     async def park(self) -> None:
         if self.park_state == "parked" and await self.at_park():
             return
-        st = await self._ready("Park")
+        st = await self._ready("Park", watchless=True)
         cfg = self.config
         mech = await self._place_azimuth(st, cfg.park_az % 360.0, "Park")
         if st.tracking:
@@ -1411,6 +1575,7 @@ class PWIMount:
         self._homing_axes = (0, 1) if axis is None else (axis,)
         self.homed_here -= set(self._homing_axes)
         self._homing_since = time.monotonic()
+        self._home_quiet_since = None
         self._home_at = None
         self._disarm_slew()
         self.slew_error = None
@@ -1548,6 +1713,10 @@ class PWIMount:
             "watch_stops": self.watch_stops,
             "watch_glitches": self.watch_glitches,
             "watch_suspended": self.watch_suspended,
+            # The limit watch's own health: "running", "not started", or
+            # "dead: ..."; watch_error says why motion is refused (None: it is not).
+            "watch_state": self.watch_state,
+            "watch_error": self.watch_down(),
             "homed": self.is_homed(st),
             "homed_here": sorted(self.homed_here),
             "home_record": sorted(self.home_record.axes(st)),
@@ -1625,6 +1794,49 @@ class PWIMount:
             or time.monotonic() - self._moving_since < self.config.slew_report_min
         )
 
+    def _trace_line(self, r: _WatchRead) -> str:
+        """One limit-watch read, compact (``trace_slews``): absolute local
+        monotonic time and PWI's own clock as reported, so lines difference."""
+        armed = self._slew_armed_at
+        age = None if armed is None or not self._slew_active else r.t - armed
+        return (
+            f"t {r.t:.3f} pwi {r.clock or '-'} {r.fields()}"
+            f" goto {_fmt_opt(self._goto_alt, '.3f')}/{_fmt_opt(self._goto_mech, '.3f')}"
+            f" armed {_fmt_opt(age, '.2f')} s"
+        )
+
+    def _limit_history(
+        self,
+        reads: collections.deque[_WatchRead],
+        goto_alt: float | None,
+        goto_mech: float | None,
+        ended: bool,
+    ) -> str:
+        """The read history logged with a stop: what the watch saw, newest
+        last, times relative to the newest read (local monotonic, and PWI's
+        own clock where its status carries one). ``v``/``vm`` are the speeds
+        the decision used (two intervals), ``v1``/``vm1`` the last interval's."""
+        cfg = self.config
+        armed = self._slew_armed_at
+        since = "-" if armed is None else f"{time.monotonic() - armed:.2f} s"
+        head = (
+            f"LIMIT history ({len(reads)} reads, newest last): goto alt"
+            f" {_fmt_opt(goto_alt, '.3f')} mech az {_fmt_opt(goto_mech, '.3f')}"
+            f"{' (slew just ended)' if ended else ''}, goto_margin {cfg.goto_margin:g},"
+            f" slew armed {since} ago, watch_interval {cfg.watch_interval:g}"
+        )
+        if not reads:
+            return head
+        new = reads[-1]
+        head += f"; newest read t {new.t:.3f} pwi {new.clock or '-'}"
+        lines = [head]
+        for r in reads:
+            dc = None
+            if r.clock_s is not None and new.clock_s is not None:
+                dc = r.clock_s - new.clock_s
+            lines.append(f"  dt {r.t - new.t:+7.3f} pwi {_fmt_opt(dc, '+7.3f')} {r.fields()}")
+        return "\n".join(lines)
+
     async def watch(self) -> None:
         cfg = self.config
         glitch = cfg.glitch_speed or 2.0 * cfg.slew_speed
@@ -1634,6 +1846,25 @@ class PWIMount:
         # 16 deg/s slew measured at 21.6 deg/s, "would coast to 95").
         hist: collections.deque[tuple[float, float, float | None]] = collections.deque(maxlen=3)
         confirmed = False  # fast motion of no slew of ours, confirmed by a re-read
+        # limit_history: the last reads, for the log of a stop (diagnosis only).
+        reads: collections.deque[_WatchRead] = collections.deque(maxlen=cfg.limit_history)
+
+        def keep(
+            t: float,
+            st: PWIStatus,
+            speeds: tuple[float, float] | None,
+            last: tuple[float, float] | None,
+            note: str = "",
+        ) -> None:
+            # Diagnosis only: a fault here must never end the watch itself.
+            try:
+                clock, clock_s = pwi_clock(st)
+                r = _WatchRead(t, clock, clock_s, st.alt_deg, st.az_mech_deg, speeds, last, note)
+                reads.append(r)
+                if cfg.trace_slews and self._commanded_motion():
+                    log.info("slew trace: %s", self._trace_line(r))
+            except Exception:
+                log.exception("limit watch: could not record a read")
 
         def rates(t: float, alt: float, mech: float | None, ref) -> tuple[float, float]:
             dt = t - ref[0]
@@ -1642,8 +1873,9 @@ class PWIMount:
             vm = (mech - ref[2]) / dt if mech is not None and ref[2] is not None else 0.0
             return (alt - ref[1]) / dt, vm
 
-        while True:
-            await asyncio.sleep(cfg.watch_interval)
+        async def step() -> None:
+            # One read and its verdict. ``return`` ends this read early.
+            nonlocal confirmed
             if self._model_due and self.models:
                 with contextlib.suppress(PWIError):
                     await self.check_model()
@@ -1652,7 +1884,7 @@ class PWIMount:
             except PWIError:
                 hist.clear()
                 confirmed = False
-                continue
+                return
             await self._check_stall(st)
             why = self._watch_suspend_reason(st)
             if why != self.watch_suspended:
@@ -1679,10 +1911,10 @@ class PWIMount:
                 # Speeds start afresh once the frame is the sky's again.
                 hist.clear()
                 confirmed = False
-                continue
+                return
             t, alt, mech = self._st_at, st.alt_deg, st.az_mech_deg
             if hist and t - hist[-1][0] <= 1e-3:
-                continue  # the same read again
+                return  # the same read again
             v1, vm1 = rates(t, alt, mech, hist[-1]) if hist else (0.0, 0.0)
             if abs(v1) > glitch or abs(vm1) > glitch:
                 # Measure the next read from scratch: this one is not motion.
@@ -1694,9 +1926,10 @@ class PWIMount:
                     vm1,
                 )
                 self.watch_glitches += 1
+                keep(t, st, None, (v1, vm1), "bad read, skipped")
                 hist.clear()
                 confirmed = False
-                continue
+                return
             fast = max(abs(v1), abs(vm1)) > cfg.track_speed_max
             confirmed = confirmed and fast
             if hist and fast and not confirmed and not self._commanded_motion():
@@ -1706,9 +1939,9 @@ class PWIMount:
                     st2 = await self.status(0)
                 except PWIError:
                     hist.clear()
-                    continue
+                    return
                 if self._st_at - t <= 1e-3:
-                    continue  # no fresh read to be had
+                    return  # no fresh read to be had
                 t2, alt2, mech2 = self._st_at, st2.alt_deg, st2.az_mech_deg
                 v2, vm2 = rates(t2, alt2, mech2, hist[-1])
                 if max(abs(v2), abs(vm2)) <= cfg.track_speed_max:
@@ -1721,12 +1954,16 @@ class PWIMount:
                         v2,
                     )
                     self.watch_glitches += 1
+                    keep(t, st, None, (v1, vm1), "suspect, read again")
+                    keep(t2, st2, None, (v2, vm2), "re-read: no motion")
                     hist.append((t2, alt2, mech2))
-                    continue
+                    return
                 if abs(v2) > glitch or abs(vm2) > glitch:
                     self.watch_glitches += 1
+                    keep(t2, st2, None, (v2, vm2), "re-read bad, skipped")
                     hist.clear()
-                    continue
+                    return
+                keep(t, st, None, (v1, vm1), "suspect, read again")
                 # Confirmed: the re-read is this sample (the first stays
                 # out of the speeds; it may be the one that was wrong), and
                 # this motion is not read twice again while it lasts.
@@ -1735,7 +1972,8 @@ class PWIMount:
             ref = hist[0] if hist else None
             hist.append((t, alt, mech))
             if ref is None:
-                continue  # one read is no speed
+                keep(t, st, None, None, "first read")
+                return  # one read is no speed
             v, vm = rates(t, alt, mech, ref)
             # A mount that has stopped (the last interval) coasts nowhere,
             # whatever the interval before it saw (a slew just ended on its
@@ -1745,12 +1983,15 @@ class PWIMount:
                 v = v1
             if abs(vm1) < cfg.moving_speed:
                 vm = vm1
+            keep(t, st, (v, vm), (v1, vm1))
             goto_alt, goto_mech = self._goto_alt, self._goto_mech
             done = self._done_goto
+            ended = False
             if not self._slew_active and done is not None and done[0] >= ref[0]:
                 # A slew just ended on its target: these speeds still hold
                 # its last reads (moving toward that target).
                 goto_alt, goto_mech = done[1], done[2]
+                ended = True
             m = cfg.limit_margin
             near, stop, rest = self._limit_check(alt, v, cfg.min_alt - m, cfg.max_alt + m, goto_alt)
             what = f"altitude {alt:.2f} deg at {v:.2f} deg/s (would coast to {rest:.2f})"
@@ -1770,14 +2011,58 @@ class PWIMount:
             elif stop and not self._watch_latched:
                 self._watch_latched = True
                 self.watch_stops += 1
+                try:
+                    history = self._limit_history(reads, goto_alt, goto_mech, ended)
+                except Exception as exc:  # diagnosis only: the stop goes out regardless
+                    history = f"LIMIT history: could not format ({exc!r})"
                 if self._slew_active:
                     # A slew of ours, stopped short: Slewing reports it failed.
                     self._fail_slew(f"LIMIT: {what}: slew stopped")
                 else:
                     self._disarm_slew()
                     log.error("LIMIT: %s: stop", what)
+                log.error("%s", history)
                 with contextlib.suppress(PWIError):
                     await self._send(self.pwi.stop, "stop (limit watch)")
+
+        self.watch_state = "running"
+        errors = 0  # unexpected exceptions in a row
+        failing_since: float | None = None
+        logged_at = -1e9
+        while True:
+            await asyncio.sleep(cfg.watch_interval)
+            try:
+                await step()
+            except Exception as exc:
+                # A bug or an unexpected read must not end the watch (it
+                # would leave the server moving the mount unwatched): log
+                # it, measure afresh, back off a little and read again.
+                errors += 1
+                now = time.monotonic()
+                if failing_since is None:
+                    failing_since = now
+                if errors == 1 or now - logged_at >= 60.0:
+                    logged_at = now
+                    log.exception(
+                        "limit watch: unexpected error (%d in a row); carrying on", errors
+                    )
+                hist.clear()
+                confirmed = False
+                grace = max(WATCH_ERROR_GRACE, 10 * cfg.watch_interval)
+                if self.watch_failing is None and now - failing_since >= grace:
+                    self.watch_failing = (
+                        f"limit watch failing for {now - failing_since:.0f} s"
+                        f" ({errors} errors in a row, latest {exc!r})"
+                    )
+                    log.critical("%s: motion refused until it reads again", self.watch_failing)
+                await asyncio.sleep(cfg.watch_interval)
+            else:
+                if failing_since is not None:
+                    log.warning("limit watch: reading again after %d error(s)", errors)
+                    if self.watch_failing is not None:
+                        log.critical("limit watch recovered: motion allowed again")
+                    self.watch_failing = None
+                errors, failing_since = 0, None
 
     # -- focuser ----------------------------------------------------------------------
 
@@ -1926,6 +2211,7 @@ class PWIServer(ThreadingHTTPServer):
         self._http_thread: threading.Thread | None = None
         self._discovery: _Discovery | None = None
         self._watch: concurrent.futures.Future | None = None
+        self._stopping = False
         self.mount: PWIMount = self._run_sync(self._build())
         self.mount.unhomed_ok = config.allow_unhomed_moves and allow_unhomed
         if self.mount.unhomed_ok:
@@ -2042,7 +2328,10 @@ class PWIServer(ThreadingHTTPServer):
 
     def _common(self, device: str, member: str, client: int) -> Any:
         cfg = self.config
-        pwi_version = self.mount.version or "(version not read)"
+        # PWI2 has no version to report; PWI4 has none until its first status.
+        pwi_version = self.mount.version or (
+            "(reports no version)" if cfg.backend == "pwi2" else "(version not read)"
+        )
         return {
             "connected": self.connected(device, client),
             "connecting": False,
@@ -2429,13 +2718,37 @@ class PWIServer(ThreadingHTTPServer):
         self._http_thread.start()
         if self.config.watch_interval > 0:
             self._watch = asyncio.run_coroutine_threadsafe(self.mount.watch(), self._loop)
+            self._watch.add_done_callback(self._watch_ended)
         if self.config.discovery_port is not None:
             host = self.server_address[0]
             self._discovery = _Discovery(host, self.config.discovery_port, self.server_address[1])
             self._discovery.start()
         return self
 
+    def _watch_ended(self, fut: concurrent.futures.Future) -> None:
+        """The limit watch's task ended. Only :meth:`stop` may end it: any
+        other end (an exception that escaped it, a return) leaves the mount
+        unwatched, so every new motion command is refused from now on."""
+        if self._stopping:
+            return
+        if fut.cancelled():
+            why = "cancelled"
+        elif fut.exception() is not None:
+            why = f"ended by {fut.exception()!r}"
+        else:
+            why = "returned"
+        self.mount.watch_state = f"dead: {why}"
+        log.critical(
+            "LIMIT WATCH ENDED (%s) while the server runs: nothing stops a slew leaving the"
+            " limits; motion commands are refused until the PWI server is restarted",
+            why,
+            exc_info=fut.exception() if not fut.cancelled() else None,
+        )
+
     def stop(self) -> None:
+        if not self._loop.is_running():
+            return  # stopped already: a second stop would wait on a dead loop
+        self._stopping = True
         if self._discovery is not None:
             self._discovery.stop()
         if self._watch is not None:
@@ -2447,8 +2760,24 @@ class PWIServer(ThreadingHTTPServer):
             self._http_thread.join(timeout=5)
         with contextlib.suppress(Exception):
             asyncio.run_coroutine_threadsafe(self.mount.pwi.aclose(), self._loop).result(5)
+        with contextlib.suppress(Exception):
+            asyncio.run_coroutine_threadsafe(_cancel_pending(), self._loop).result(5)
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._loop_thread.join(timeout=5)
+
+
+async def _cancel_pending() -> None:
+    """Cancel and finish the loop's background tasks (the park finisher, the
+    setmodel check) before the loop stops. Left pending, they were destroyed
+    later by the garbage collector, and asyncio logged "Task was destroyed
+    but it is pending!" as an ERROR wherever that happened (PR #173's CI,
+    2026-11-24)."""
+    me = asyncio.current_task()
+    tasks = [t for t in asyncio.all_tasks() if t is not me and not t.done()]
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.wait(tasks, timeout=2)
 
 
 def main(argv: list[str] | None = None) -> None:

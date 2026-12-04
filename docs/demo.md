@@ -25,10 +25,10 @@ directory as the `rv-night` artifact.
 | weather | the real weather bridge (`robofast.weather_bridge`, a child process) with the shipped `sites/minerva/weather.yaml`, reading a fake site Redis server and fake SAO weather pages |
 | enclosure | the Aqawan PAC simulator and the real Alpaca Dome server (`aqawan_server`) |
 | safety | the real supervisor (`supervisor_service`, a child process), with `sites/minerva/aqawan1.json`'s safety settings (park before close, the dome heartbeat) and shorter timings, in the `robotic` operating mode (the site's default is `attended`; docs/modes.md) |
-| T1, T2 | fake mounts served over Alpaca; simulated star-field imagers on simulated focusers (autofocus and imaging) |
+| T1, T2 | the telescopes `aqawan1.json` names (`NightSettings.telescopes`, the one place they come from): fake mounts served over Alpaca; simulated star-field imagers on simulated focusers (autofocus and imaging) |
 | guiders | one real guider service per telescope (`robofast.guider.service`, child processes): simulated FAU camera, tip/tilt and backlight |
 | KiwiSpec | the spectrograph PC simulator and the real KiwiSpec service (`kiwispec_service`, a child process) |
-| sequencer | the real sequencer service (`sequencer_service.build` and `run`) on `aqawan1.json`. It runs three times, as `deploy/robofast-sequencer@.service` does: evening calibrations, the night (the dispatch plan of `dispatch.example.json`, with autofocus triggers and the console's `operator_control`), and morning calibrations |
+| sequencer | the real sequencer service (`sequencer_service.build` and `run`) on `aqawan1.json`. It runs three times, as `deploy/robofast-sequencer@.service` does: evening calibrations, the night (the dispatch plan of `dispatch.example.json`, with autofocus triggers and the console's `operator_control`), and morning calibrations, sharing the night's decisions (telescopes given up, cameras disabled, power cycles) through its night state file in the output directory (docs/recovery.md) |
 
 One simulated clock (`clock.json` in `--out`, `robofast/clock.py`)
 gives every process its time: the scheduler, the sequencer (FITS times and
@@ -68,7 +68,13 @@ run in real seconds, shortened. The whole night is `n20261109` everywhere.
 6. **A ToO** (a `SPECTRUM` request group with a `too` entry) is dropped
    into the scheduler's drop box. It is taken next, ahead of every normal
    request.
-7. **T2's mount fails** during a two-telescope spectrum. T2 drops out, is
+The director's roles follow the night's telescope list
+(`rv_night.roles`): the first telescope (T1) takes the imaging field and
+finishes the interrupted spectrum; the last (T2) gets the mount fault and
+the console's pause and park. Below, the names are those of the default
+list.
+
+7. **T2's mount fails** during a spectrum every telescope feeds. T2 drops out, is
    made safe and backs off. T1 finishes the spectrum alone. The fault
    clears, and T2 comes back.
 8. **The observer console** pauses T2 (an operator hold through
@@ -158,8 +164,16 @@ camera** in place of the fakes. Everything else stays simulated as above:
 the weather (forced safe), the Aqawan PAC simulator and Dome server (the
 *simulated* roof opens; the real enclosure is never contacted), the
 supervisor, the guiders (simulated FAU cameras that acquire and guide on
-synthetic star fields wherever the real mount points) and KiwiSpec. A
-telescope you do not name stays simulated. It is for an attended session
+synthetic star fields wherever the real mount points) and KiwiSpec. The
+night's telescopes are exactly those you name with `--telescope`, under any
+names (`t1`, `t2` and `t4` is a three-telescope night): no simulated
+telescope is added for a name you do not give, and a name needs no entry
+anywhere in the code. A name the site config (`--site-config`) does not
+list only has its camera's cooler left alone (a warning). The dispatch
+plan's telescopes are the night's: each one's entry from
+`sites/minerva/dispatch.example.json` (Aqawan 1's: T1, T2), or, for a
+telescope it does not list, a copy of its first telescope's without the
+filters; the rehearsal's altitude limits for all. It is for an attended session
 with the **enclosure closed**: it checks that the sequencer drives the real
 mounts and cameras through a whole night (slews, tracking, exposures,
 downloads, headers, the end of the night) without opening anything.
@@ -244,8 +258,69 @@ python -m robofast.testing.rehearsal --out /tmp/rehearsal \
   Before evening twilight nothing is observed until the Sun is at -12 deg;
   `--ignore-twilight` observes at once, keeping targets 45 deg from the Sun
   (only with the enclosure closed).
-* **No autofocus** on a real telescope (dark frames cannot be focused: a
-  log line says so). The real camera takes light frames (the shutter opens
+* **A real night** (`--requests`, `--dispatch`, `--calibration`): a
+  roof-closed try of a production night, with the roof, the weather and the
+  FAU guide cameras simulated and everything else as production runs it:
+
+  ```sh
+  python -m robofast.testing.rehearsal --out /data/rehearsal/n20261129 \
+      --telescope t1=127.0.0.1:11121/0 --camera t1=127.0.0.1:7151/0 \
+      --telescope t2=127.0.0.1:11122/0 --camera t2=127.0.0.1:7152/0 \
+      --az-window t2=117,264 --recovery t1=t1-recovery.json \
+      --site-config /etc/robofast/aqawan1.json \
+      --dispatch /etc/robofast/dispatch.json --requests /etc/robofast/requests.json \
+      --calibration /etc/robofast/aqawan1-calibration.json \
+      --kiwispec http://127.0.0.1:8130 --catalog-guide \
+      --i-know-the-enclosure-is-closed --end-action leave
+  ```
+
+  * `--requests FILE`: the real request groups (the format of
+    `sites/minerva/requests.example.json` and of `python -m
+    robofast.sites.minerva.target_sheet export`), checked by the request
+    model before anything starts, instead of invented ones. Each keeps its
+    own exposure times and counts. The rehearsal's cameras have no filter
+    wheel, so a filter is dropped (taken unfiltered; one log line per
+    request); a group with lamp frames (`ARC`, `LAMP_FLAT`) is skipped (a
+    log line); a request only for a telescope not in the rehearsal is noted
+    (it is never scheduled).
+  * `--dispatch FILE`: production's dispatch plan entry (its altitude
+    limits, `max_sun_alt` -12, `min_moon_sep`, weights, seeing) instead of
+    `sites/minerva/dispatch.example.json`; without `--requests`, its own
+    request file (relative to it). The rehearsal always replaces its
+    `state`, `too_dropbox` and `record` with its own under `--out` (never
+    production's files), drops `imports`, the telescopes' `filters`, and
+    sets `lamps` and `sequences` empty, and the altitude limits a degree
+    inside the guard's.
+  * `--calibration FILE`: production's calibration plan, run as
+    `deploy/robofast-sequencer@.service` and
+    `robofast-calibrations@.service` do: in the **evening** only if the Sun
+    is above 0 deg at the start; then the night waits for the Sun below -6
+    (production's `robofast.when --sun-below -6`); the dispatch observes
+    below its `max_sun_alt`; the night ends at **morning twilight** (the Sun
+    above `max_sun_alt` and rising), not when the requests are done; then
+    the **morning** calibrations only if the Sun is above -12; then the end
+    action, then the morning report (`robofast.morning`,
+    docs/morning_report.md: `report-<night>.md` in `--out`). Calibrations go
+    through the same guarded devices (no lease: the simulated roof stays
+    closed), as test frames (and through `--kiwispec`'s `--test-frames`
+    service). **Never a lamp or the LED**: only the cameras' biases and
+    darks and the spectrograph's `bias` and `dark` frames are taken; `thar`,
+    `fiberflat` (lamps), `slitflat` (the slit-flat LED) and the plan's
+    `sequences` are skipped with a log line each (the backlight stays
+    simulated). A calibration run that fails is a problem in the checks and
+    the night goes on, as in production.
+  * With any of them the night has no fixed length: `--duration`, if
+    given, is only an upper bound on the night (from its start at Sun -6);
+    without them the default is still 2 h.
+* **`--az-window NAME=LO,HI`**: the guard refuses that mount's slews to an
+  azimuth outside LO..HI deg, and the dispatch scheduler is given the same
+  window (2 deg inside it) as that telescope's `min_az`/`max_az`
+  (docs/design.md): it never sends that telescope a target that leaves the
+  window during the visit (which the guard would refuse, starting the
+  recovery ladder), while another telescope still takes it; a spectrum's
+  other feeds are chosen the same way. (The invented targets are still
+  chosen inside every window.)
+* **No autofocus** (dark frames cannot be focused: a log line says so). The real camera takes light frames (the shutter opens
   inside the closed enclosure); nothing measures their content (no FWHM, no
   plate solving). The frames, the frame index and the spectrum sidecars are
   written as usual, the headers with the real mount's pointing.
@@ -274,7 +349,8 @@ python -m robofast.testing.rehearsal --out /tmp/rehearsal \
   rendered by `robofast.testing.skysim.GuiderSky` through the guider
   service's `sim.sky` section) instead of one synthetic star: the real
   FAU's sensor (ZWO ASI174, 1936 x 1216), plate scale and fiber position
-  (`sites/minerva/guider_tN.example.json`), the target a few pixels off
+  (`sites/minerva/guider_tN.example.json`; for a telescope without one,
+  T3 or T4, `instruments.json` `telescopes.tN.fau`), the target a few pixels off
   the fiber (a pointing error), full-frame acquisition as on the real FAU.
   `--catalog-source` (`gaia`, the default; `ucac4` or `2mass`, from IRSA)
   and `--catalog-dir` (default `$ROBOFAST_CATALOG_DIR`, else
@@ -290,15 +366,17 @@ every slew of a real mount (commanded position, the mount's position after
 it, the pointing error and how long it took), any telescope dropped at the
 preflight and every recovery (preflight and night: what each rung did), every frame (exposure time,
 download time and rate, the header's pointing), anything the guard refused,
-the simulated roof and the end action. The checks: no telescope dropped, spectra fed by every
+the simulated roof, the calibrations and the end action. The checks: no telescope dropped, spectra fed by every
 real telescope, no autofocus on a real one, the night ended by itself,
 nothing refused by the guard, every slew within the limits and ended
 (one cut short by a telescope error is that error's), the safety
 invariants above (never a spectrum unguided, every abort before a park,
 every park before the roof closes), a sidecar with the barycentric
 correction for every spectrum, every real frame on disk with the mount's
-pointing within a degree of its target, one night name, and every real
-mount not tracking after the end action. The tests
+pointing within a degree of its target, one night name, every real
+mount not tracking after the end action, and (a real night) every
+calibration run done or skipped as production would, without a lease, and
+only dark frames (`tests/core/test_rehearsal_real_night.py`). The tests
 (`tests/e2e/test_rehearsal.py`, `tests/core/test_rehearsal_guard.py`;
 recovery: `tests/e2e/test_rehearsal_recovery.py`,
 `tests/core/test_pwi_recovery.py`, with PWI2 simulators) run it

@@ -22,7 +22,9 @@ next observation, and it decides from scratch, RTS2/POCS-style:
    * for each light configuration, at the start, middle and end of its part
      of the visit: altitude within the telescope's ``[min_alt, max_alt]``,
      airmass at most ``max_airmass``; hour angle within ``[min_ha, max_ha]``
-     at its start and end; and the Moon at least ``min_moon_sep`` away
+     at its start and end; azimuth within the telescope's ``[min_az,
+     max_az]`` (if it has an azimuth window) at the start, middle and end;
+     and the Moon at least ``min_moon_sep`` away
      (a configuration's ``min_lunar_distance``) and, if the configuration
      sets ``max_lunar_phase``, at most that fraction illuminated; if it
      sets ``max_seeing``, the seeing now (the plan's seeing source,
@@ -104,6 +106,15 @@ a configuration can do it, the configuration is *refused*: ``FAILED`` at
 once, with the reasons (logged, in the plan record's ``refused`` entry and
 in :attr:`DispatchScheduler.refused`). Both are kept in the state file, so a
 restart does not try again.
+
+A telescope whose camera the sequencer disabled for the night (a cooler
+that cannot reach its setpoint: :meth:`DispatchScheduler.set_camera_available`)
+gets no configuration whose kind takes camera frames (``camera``:
+imaging, darks, flats, focus, pointing runs, lamp frames) while it is
+disabled: the reason is "<telescope>'s camera is disabled (...)". That is
+not a refusal: the configuration goes to another telescope, or waits (and
+expires at the end of its window). Spectra and spectrograph calibrations
+are still scheduled on it.
 
 Spectra fed by several telescopes
 ---------------------------------
@@ -279,6 +290,14 @@ class TelescopeLimits:
     #: Hour angle limits, hours.
     min_ha: float = -12.0
     max_ha: float = 12.0
+    #: Azimuth window, deg (N through E): every light configuration's
+    #: target must stay within ``min_az..max_az`` at the start, middle and
+    #: end of its part of the visit (a mount that may only point there, e.g.
+    #: one whose cable wrap or a neighbour limits it). ``min_az`` greater
+    #: than ``max_az`` is a window through north (e.g. 300..60). The default
+    #: 0..360 is no limit.
+    min_az: float = 0.0
+    max_az: float = 360.0
     #: M3 ports it can select (the sequencer's ``port_action``); a
     #: configuration naming another port is not for this telescope.
     ports: list[str] = field(default_factory=list)
@@ -309,7 +328,25 @@ class TelescopeLimits:
         limits = cls(**d)
         if limits.min_alt >= limits.max_alt or limits.min_ha >= limits.max_ha:
             raise ValueError(f"{what}: empty altitude or hour-angle range")
+        if not (
+            0.0 <= limits.min_az <= 360.0
+            and 0.0 <= limits.max_az <= 360.0
+            and limits.min_az != limits.max_az
+        ):
+            raise ValueError(f"{what}: min_az, max_az must be distinct, in 0..360 deg")
         return limits
+
+    @property
+    def az_limited(self) -> bool:
+        """It has an azimuth window (not the whole 0..360)."""
+        return not (self.min_az == 0.0 and self.max_az == 360.0)
+
+    def az_inside(self, az: float) -> bool:
+        """``az`` (deg) is inside the azimuth window."""
+        az %= 360.0
+        if self.min_az <= self.max_az:
+            return self.min_az <= az <= self.max_az
+        return az >= self.min_az or az <= self.max_az  # through north
 
 
 @dataclass
@@ -501,6 +538,10 @@ class DispatchScheduler:
         #: Why the spectrograph is down (:meth:`set_spectrograph_available`),
         #: or None: while it is down no SPECTRUM configuration is scheduled.
         self.spectrograph_down: str | None = None
+        #: Telescopes whose camera the sequencer disabled tonight, and why
+        #: (:meth:`set_camera_available`): nothing that needs the camera is
+        #: scheduled on them.
+        self.camera_down: dict[str, str] = {}
         #: Target vetting at intake (:class:`robofast.vetting.Vetter`,
         #: docs/sky.md), and its results by group id.
         self.vetter = vetter
@@ -555,6 +596,29 @@ class DispatchScheduler:
         self.spectrograph_down = down
         log.warning("spectrograph %s", "available again" if down is None else f"down: {down}")
         self._record(self.clock(), "spectrograph", available=available, reason=reason)
+
+    def set_camera_available(self, telescope: str, available: bool, reason: str = "") -> None:
+        """The sequencer's verdict on ``telescope``'s science camera (module
+        doc, "What a telescope cannot do"): while it is disabled (a cooler
+        that cannot reach its setpoint), no configuration whose kind uses
+        the camera is scheduled on that telescope; they go to another
+        telescope, or wait. Spectra still are. Not kept in the state file:
+        the sequencer says it at the start of every night."""
+        if telescope not in self.limits:
+            return
+        if available:
+            if self.camera_down.pop(telescope, None) is None:
+                return
+            log.warning("%s: camera available again", telescope)
+        else:
+            why = reason or "disabled"
+            if self.camera_down.get(telescope) == why:
+                return
+            self.camera_down[telescope] = why
+            log.warning("%s: camera disabled: %s", telescope, why)
+        self._record(
+            self.clock(), "camera", telescope=telescope, available=available, reason=reason
+        )
 
     def set_capabilities(self, telescope: str, caps: dict[str, bool]) -> None:
         """What ``telescope`` can do, read from its devices by the sequencer
@@ -699,7 +763,7 @@ class DispatchScheduler:
                 **self._seeing_record(now),
                 **self._summary(None, cands),
             )
-            return Idle(self.config.idle_poll, "nothing observable")
+            return self._idle_answer(now)
         self._idle.discard(telescope)
         req = best.request
         visit = self._new_visit(req, now, best.score)
@@ -734,6 +798,30 @@ class DispatchScheduler:
         self._wake_feed(obs)
         return obs
 
+    def _idle_answer(self, now: datetime) -> Idle:
+        """Nothing is observable: wait ``idle_poll``, or less if a pending
+        request's window opens (or a cadence gap ends) sooner. Polling alone
+        wasted up to ``idle_poll`` whenever a window opened (night1124:
+        about 30 s of every 113 s spectrum cycle). Other changes (a rising
+        target, the Moon, the seeing) still wait for the next poll."""
+        soonest: datetime | None = None
+        for req in self.requests.values():
+            if req.done:
+                continue
+            times = [w.start for w in req.windows if w.start > now]
+            if req.cadence is not None:
+                last = max(self.visits.get(req.id, ()), default=None)
+                if last is not None:
+                    times.append(last + timedelta(seconds=req.cadence.min_interval))
+            for t in times:
+                if t > now and (soonest is None or t < soonest):
+                    soonest = t
+        wait = self.config.idle_poll
+        if soonest is not None:
+            # A second past the opening, so the request fits when asked.
+            wait = min(wait, max(1.0, (soonest - now).total_seconds() + 1.0))
+        return Idle(wait, "nothing observable")
+
     async def peek(self, telescope: str) -> Observation | Idle | None:
         """What :meth:`next_observation` would answer now, without handing
         it out, recording it or changing any state."""
@@ -749,7 +837,7 @@ class DispatchScheduler:
             return None
         best, _ = self._best(telescope, now, sky_now)
         if best is None:
-            return Idle(self.config.idle_poll, "nothing observable")
+            return self._idle_answer(now)
         return self._make_observation(self._new_visit(best.request, now, best.score))
 
     def report(
@@ -890,6 +978,10 @@ class DispatchScheduler:
         self._refuse_undoable(group.requests)
         log.info("request group %s received (%s)", group.id, group.submitter or "no submitter")
         self._save_state()
+        # Idle telescopes ask again now instead of at their next idle poll
+        # (a ToO already did this; an ordinary request waited up to idle_poll).
+        for tel in sorted(self._idle):
+            self._call_preempt(tel, "next", f"new request group {group.id}")
         return group.id
 
     def _vet(self, group: RequestGroup, now: datetime) -> None:
@@ -1036,7 +1128,11 @@ class DispatchScheduler:
         except Exception:
             log.exception("preempt(%s, %s)", telescope, policy)
             accepted = False
-        log.warning("%s: preempt (%s) for %s: %s", telescope, policy, reason, accepted)
+        # Routine (two-telescope spectra preempt for their feed): INFO, and a
+        # refusal WARNING (night1124 logged ~330 a night at WARNING).
+        (log.info if accepted else log.warning)(
+            "%s: preempt (%s) for %s: %s", telescope, policy, reason, accepted
+        )
         self._record(
             self.clock(),
             "preempt",
@@ -1360,6 +1456,8 @@ class DispatchScheduler:
                         why = requestable(self.sequences[ic.sequence], c.type)
                         if why is not None:
                             reasons.append(why)
+        if telescope in self.camera_down and any(c.kind.camera for c in configs):
+            reasons.append(f"{telescope}'s camera is disabled ({self.camera_down[telescope]})")
         if any(c.kind.spectrograph for c in configs):
             if self.spectrograph_down is not None:
                 reasons.append(f"spectrograph down ({self.spectrograph_down})")
@@ -1455,6 +1553,16 @@ class DispatchScheduler:
             lst1 = sky_now.lst_hours + (t1 - sky_now.when).total_seconds() / 3600.0 / sky.SIDEREAL
             ha0 = sky.hour_angle(lst0, c.target.ra_hours)
             ha1 = ha0 + (lst1 - lst0)
+            if limits.az_limited:
+                azs = [
+                    sky.azimuth(ha, c.target.dec_deg, self.site.latitude)
+                    for ha in (ha0, (ha0 + ha1) / 2.0, ha1)
+                ]
+                if not all(math.isfinite(a) and limits.az_inside(a) for a in azs):
+                    shown = ", ".join(f"{a:.1f}" for a in azs)
+                    cand.reasons.append(
+                        f"{name}: azimuth {shown} outside [{limits.min_az:g}, {limits.max_az:g}]"
+                    )
             # (The full range [-12, 12] is no limit, even across the wrap.)
             if (ha_lo > -12.0 or ha_hi < 12.0) and not (ha_lo <= ha0 and ha1 <= ha_hi):
                 cand.reasons.append(

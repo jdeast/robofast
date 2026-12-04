@@ -53,14 +53,24 @@ service's ``GET /status``, answering and not ``failed``.
 
 Every reconnection runs the device owner's ``on_connect`` hook: a cooled
 camera's cooler is set again there (robofast/cooling.py; MINERVA T1's
-Andor driver switches it off on a reconnect).
+Andor driver switches it off on a reconnect). A camera's **cooling fault**
+(its cooler on, the CCD not at its setpoint after the settle time:
+:class:`~robofast.cooling.CoolingFault`) climbs the camera's ladder too;
+there each rung also sets the cooler again and must see the CCD reach its
+setpoint (``recover``'s ``check``) before it counts as a recovery, and an
+exhausted ladder disables the camera for the night rather than giving up
+on the telescope (robofast/sequencer.py, docs/cooling.md).
 
 On a telescope served by robofast's PWI server (it answers
 ``Action("Status")``), ``reconnect`` and ``restart`` also reconnect PWI to
 the mount: ``Action("MountConnect")`` if PWI says it is not connected, then
 ``Action("MotorsEnable")`` if both axes are disabled (a freshly started
 PWI's state, not a drive fault: an axis PWI disabled while connected is left
-alone).
+alone). PWI answers both at once and acts later, so each is followed by
+polling ``Status`` until PWI reports the mount connected (both axes
+enabled), at most ``mount_connect_timeout`` s each: a controller still
+booting after its power cycle connects only later (MINERVA T3/T4
+2026-11-26).
 
 After each rung the device must answer (``verify``: a read of a member,
 within ``verify_timeout``) or the next rung is tried. A PWI telescope must
@@ -77,11 +87,23 @@ A quiet ``escalate_window`` resets it.
 Power cycling is guarded: only outlets the policy names (and the PDU
 server marks ``cycle``: never the enclosure controller, the weather
 station, the network or anything else the safety path needs), at most
-``max_powercycles`` a night and once per ``min_interval`` s, and only with
-the telescope parked (``requires_parked``) and the camera idle and, if
+``max_powercycles`` a night and once per ``min_interval`` s (counted over
+the whole night, every sequencer run of it: the evening calibrations, the
+night, its restarts and the morning calibrations; robofast/night_state.py;
+MINERVA dry run 2026-11-29), and only with
+the telescope parked (``requires_parked``; the telescope's own outlet also
+when PWI is connected and reports an axis disabled -- a drive fault, which
+the cycle clears -- and the mount, stopped, holds still: ``fault_still_time``,
+``fault_still_deg``; MINERVA T3 2026-11-26; or when PWI answers but cannot
+connect to the mount's controller even after ``MountConnect``: MINERVA T4
+2026-11-26) and the camera idle and, if
 ``camera_warm_above`` is set, warmer than that (so a cooled CCD is never
 cut off cold) -- each check skipped only for the device being cycled
-itself when it cannot answer.
+itself when it cannot answer, with one exception: a camera that cannot
+answer (one disabled for the night, say) is not exposing, so it counts as
+idle for another device's cycle (``recovery_cycle_camera_silent``; MINERVA
+T2 2026-11-29). ``camera_warm_above`` still refuses another device's cycle
+when the camera's temperature is unknown.
 
 An exhausted ladder is **escalated** (robofast/escalation.py): an agent
 hook, if configured, gets the incident to try a fix, and a person always
@@ -92,6 +114,7 @@ applies to every device; a device's own ``escalate`` is merged over it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -102,6 +125,7 @@ from typing import Any
 
 from robofast.cancel import isolated
 from robofast.escalation import EscalationPolicy
+from robofast.owner import GrantRevoked
 
 log = logging.getLogger(__name__)
 
@@ -163,6 +187,18 @@ class DevicePolicy:
     #: The ``home`` rung's bound (s): a CDK700 homes in 33-58 s, but azimuth
     #: may first travel ~100 deg to its NoWrap sensor (docs/pwi.md).
     home_timeout: float = 300.0
+    #: After ``MountConnect``: how long (s) to wait for PWI to report the
+    #: mount connected, and after ``MotorsEnable`` for both axes enabled.
+    #: PWI answers the command at once and connects later: a mount controller
+    #: still booting after its panel power cycle (MINERVA T3/T4 2026-11-26,
+    #: T2 2026-11-25) was not connected 5 s after it, and was a few minutes
+    #: later.
+    mount_connect_timeout: float = 120.0
+    #: The telescope's own power cycle with the mount not parked (module
+    #: doc): the mount must not move by more than ``fault_still_deg`` on
+    #: either axis in ``fault_still_time`` s.
+    fault_still_time: float = 5.0
+    fault_still_deg: float = 0.05
     #: The last step: the agent hook and its limits (robofast/escalation.py).
     escalate: dict[str, Any] | bool | None = None
 
@@ -324,7 +360,7 @@ class RecoveryLadder:
         event: Callable[..., None] | None = None,
         pdu: Callable[[str], Any] = PDUSwitch,
         hook: Callable[[dict[str, Any], float], Awaitable[str]] = run_hook,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         bad = set(policies) - set(DEVICES)
@@ -340,13 +376,20 @@ class RecoveryLadder:
         self.event = event or (lambda what, **kw: None)
         self.pdu = pdu
         self.hook = hook
-        self.clock = clock
+        # time.monotonic read at each call, not bound here (virtual time
+        # patches it: robofast/testing/virtual_time.py).
+        self.clock = clock or (lambda: time.monotonic())
         self.sleep = sleep
         #: Next rung per device, when it last failed, power cycles tonight.
         self.level: dict[str, int] = {}
         self.last_failure: dict[str, float] = {}
         self.cycles: dict[str, list[float]] = {}
         self.history: list[RecoveryResult] = []
+        #: Called with the device kind as each power cycle is counted (before
+        #: the PDU is asked): the sequencer keeps the night's count in its
+        #: night state file (robofast/night_state.py), so the next run of
+        #: the night (the morning calibrations, a restart) honours it.
+        self.on_cycle: Callable[[str], None] | None = None
 
     @classmethod
     def from_config(cls, telescope: str, d: dict[str, Any], **kw: Any) -> RecoveryLadder:
@@ -370,6 +413,13 @@ class RecoveryLadder:
         escalation brought it back)."""
         self.level.pop(kind, None)
         self.last_failure.pop(kind, None)
+
+    def restore_cycles(self, kind: str, ages: list[float]) -> None:
+        """Tonight's earlier power cycles of ``kind``, ``ages`` s ago (an
+        earlier run of the night: robofast/night_state.py): they count
+        towards ``max_powercycles`` and ``min_interval`` as this run's own."""
+        now = self.clock()
+        self.cycles[kind] = sorted(now - max(0.0, float(a)) for a in ages)
 
     async def verify(self, kind: str, *, reconnect, probe, call=None) -> None:
         """Check ``kind`` answers and (a PWI telescope) is usable, as after a
@@ -399,6 +449,8 @@ class RecoveryLadder:
         others: Callable[[str, str], Awaitable[Any]] | None = None,
         call: Callable[..., Awaitable[Any]] | None = None,
         mount: MountAccess | None = None,
+        check: Callable[[], Awaitable[Any]] | None = None,
+        check_time: float = 0.0,
     ) -> RecoveryResult:
         """Climb ``kind``'s ladder (module doc). ``reconnect()`` drops its
         client (it may return an awaitable: the guider's asks its service);
@@ -407,7 +459,10 @@ class RecoveryLadder:
         preconditions); ``call(member, *args)`` calls one of its methods
         (a telescope's PWI actions and ``FindHome``; None: none). ``mount``
         reaches the telescope itself, to bring it back after a power cycle
-        with ``requires_pwi_stop``."""
+        with ``requires_pwi_stop``. ``check()``, if given, runs after each
+        rung's verify and must pass too (a camera's cooling fault: the CCD
+        back at its setpoint, robofast/cooling.py), bounded by a further
+        ``check_time`` s."""
         pol = self.policies[kind]
         now = self.clock()
         if now - self.last_failure.get(kind, -1e18) > pol.escalate_window:
@@ -424,12 +479,14 @@ class RecoveryLadder:
                 # The cycle, its boot, and the home after it (module doc).
                 bound += pol.home_timeout
             try:
-                async with asyncio.timeout(bound + pol.verify_timeout):
+                async with asyncio.timeout(bound + pol.verify_timeout + check_time):
                     await self._rung(rung, kind, pol, reconnect, probe, others, call, mount)
                     # A mount whose own power was cut counts only once homed.
                     await self._verify(
                         kind, pol, reconnect, probe, call, homed=rung == "powercycle"
                     )
+                    if check is not None:
+                        await check()
             except Skipped as exc:
                 why = str(exc)
                 tried.append((rung, f"skipped: {why}"))
@@ -533,10 +590,113 @@ class RecoveryLadder:
             return
         await call("Action", "MountConnect", "")
         self.event("recovery_mount_connect", device=kind)
-        pwi = (await self._status(probe, call) or {}).get("pwi") or {}
+        wait = self._connect_wait(kind)
+        pwi = await self._until(
+            probe,
+            call,
+            lambda p: p.get("connected") is not False,
+            wait,
+            f"PWI did not connect to the mount within {wait:.0f} s of MountConnect",
+        )
         if pwi.get("az_enabled") is False and pwi.get("alt_enabled") is False:
             await call("Action", "MotorsEnable", "")
             self.event("recovery_motors_enable", device=kind)
+            await self._until(
+                probe,
+                call,
+                lambda p: p.get("az_enabled") is not False and p.get("alt_enabled") is not False,
+                wait,
+                f"the axes were not enabled within {wait:.0f} s of MotorsEnable",
+            )
+
+    def _connect_wait(self, kind: str) -> float:
+        pol = self.policies.get(kind) or self.policies.get("telescope")
+        return pol.mount_connect_timeout if pol is not None else DevicePolicy.mount_connect_timeout
+
+    async def _until(self, probe, call, ok, timeout: float, why: str) -> dict[str, Any]:
+        """Poll the PWI server's ``Status`` until ``ok(pwi)``, at most
+        ``timeout`` s (PWI answers MountConnect and MotorsEnable at once and
+        acts later); its last ``pwi`` entry."""
+        deadline = self.clock() + timeout
+        while True:
+            pwi = (await self._status(probe, call) or {}).get("pwi") or {}
+            if ok(pwi):
+                return pwi
+            if self.clock() >= deadline:
+                raise RuntimeError(why)
+            await self.sleep(min(2.0, max(timeout / 20, 0.05)))
+
+    async def _stopped_on_fault(self, pol: DevicePolicy, probe, call) -> str | None:
+        """Why the telescope's own outlet may be cycled although the mount is
+        not parked (module doc), or None. PWI must be connected (so its
+        status is the controller's) and report an axis disabled (a drive
+        fault: the cycle is what clears it); the mount is stopped
+        (``AbortSlew``, best effort: a home in progress) and must then be
+        still -- not tracking, and within ``fault_still_deg`` on both axes
+        over ``fault_still_time`` s. MINERVA T3, 2026-11-26: an azimuth
+        commutation fault during the ladder's own home left the mount
+        unhomed and unparked, and the guard refused the panel cycle that
+        clears such a fault."""
+        st = await self._status(probe, call)
+        pwi = (st or {}).get("pwi") or {}
+        if pwi.get("connected") is False:
+            return await self._controller_lost(probe, call)
+        if pwi.get("connected") is not True:
+            return None
+        off = [a for a in ("az", "alt") if pwi.get(f"{a}_enabled") is False]
+        if not off:
+            return None
+        assert call is not None
+        with contextlib.suppress(Exception):
+            await call("AbortSlew")
+        await self.sleep(pol.fault_still_time)
+        now = ((await self._status(probe, call)) or {}).get("pwi") or {}
+        if now.get("connected") is not True or now.get("tracking"):
+            return None
+        for key, wrap in (("alt_deg", None), ("az_deg", 360.0)):
+            a, b = pwi.get(key), now.get(key)
+            if not isinstance(a, int | float) or not isinstance(b, int | float):
+                return None
+            d = abs(b - a)
+            if wrap is not None:
+                d = min(d, wrap - d)
+            if d > pol.fault_still_deg:
+                return None
+        errs = [
+            f"{axis}: {err[1] or err[0]}"
+            for axis, err in (
+                ("az", pwi.get("az_motor_error")),
+                ("alt", pwi.get("alt_motor_error")),
+            )
+            if isinstance(err, list | tuple) and len(err) == 2 and err[0]
+        ]
+        return f"not parked, but stopped with the {' and '.join(off)} axis disabled" + (
+            f" ({'; '.join(errs)})" if errs else ""
+        )
+
+    async def _controller_lost(self, probe, call) -> str | None:
+        """Why the telescope's own outlet may be cycled although the mount is
+        not parked, when PWI is not connected to it (module doc), or None:
+        PWI answers (the rungs before restarted it) but cannot connect to
+        the mount's controller, so nothing drives the mount and only its
+        power brings the controller back. MINERVA T4, 2026-11-26: the ACR
+        controller dropped off the network with the mount unparked."""
+        if call is None:
+            return None
+        try:
+            await call("Action", "MountConnect", "")
+        except Exception:
+            return None  # PWI itself does not answer: not the controller's fault
+        self.event("recovery_mount_connect", device="telescope")
+        wait = self._connect_wait("telescope")
+        try:
+            await self._until(probe, call, lambda p: p.get("connected") is not False, wait, "")
+        except RuntimeError:
+            return (
+                f"not parked, but PWI cannot connect to the mount's controller"
+                f" ({wait:.0f} s after MountConnect)"
+            )
+        return None
 
     async def _until_still(self, probe, poll: float = 1.0) -> None:
         """Until the mount stops (homing reads as Slewing)."""
@@ -602,7 +762,7 @@ class RecoveryLadder:
                 await self._mount_up(kind, probe, call)
             return
         assert rung == "powercycle" and pol.powercycle is not None
-        await self._may_cycle(kind, pol, probe, others)
+        await self._may_cycle(kind, pol, probe, others, call)
         pc = pol.powercycle
         pwi = bool(pc.get("requires_pwi_stop"))
         if pwi:
@@ -612,6 +772,11 @@ class RecoveryLadder:
             self.event("recovery_pwi_stop", device=kind, output=out[-200:])
         try:
             self.cycles.setdefault(kind, []).append(self.clock())
+            if self.on_cycle is not None:
+                try:
+                    self.on_cycle(kind)
+                except Exception:  # keeping the count must not stop the rung
+                    log.exception("%s %s: recording the power cycle", self.telescope, kind)
             await self.pdu(str(pc["pdu"])).cycle(
                 int(pc["switch"]), action=str(pc.get("action", POWERCYCLE_ACTION))
             )
@@ -674,7 +839,7 @@ class RecoveryLadder:
                 f"{self.telescope} {kind}: PWI restarted, mount not reinitialized: {why[:120]}"
             )
 
-    async def _may_cycle(self, kind: str, pol: DevicePolicy, probe, others) -> None:
+    async def _may_cycle(self, kind: str, pol: DevicePolicy, probe, others, call=None) -> None:
         done = self.cycles.get(kind, [])
         if len(done) >= pol.max_powercycles:
             raise RuntimeError(f"already power-cycled {len(done)} time(s) tonight")
@@ -693,10 +858,40 @@ class RecoveryLadder:
 
         if pol.requires_parked:
             parked = await read("telescope", "AtPark")
-            if parked is False or (parked is None and kind != "telescope"):
+            if parked is False and kind == "telescope":
+                why = await self._stopped_on_fault(pol, probe, call)
+                if why is None:
+                    raise RuntimeError("the telescope is not parked")
+                self.event("recovery_cycle_unparked", device=kind, reason=why)
+            elif parked is False or (parked is None and kind != "telescope"):
                 raise RuntimeError("the telescope is not parked")
         if pol.requires_camera_idle:
-            state = await read("camera", "CameraState")
+            if kind == "camera" or others is None:
+                state = await read("camera", "CameraState")
+            else:
+                try:
+                    state = await others("camera", "CameraState")
+                except GrantRevoked:
+                    raise  # fenced, not silent: no cycle
+                except Exception as exc:
+                    # A camera that cannot answer is not exposing for robofast:
+                    # it does not hold back another device's cycle (MINERVA T2
+                    # 2026-11-29: a camera disabled for the night blocked the
+                    # panel cycle of a mount whose controller had dropped).
+                    why = str(exc) or type(exc).__name__
+                    log.warning(
+                        "%s: %s power cycle: camera not answering, treated as idle: %s",
+                        self.telescope,
+                        kind,
+                        why[:200],
+                    )
+                    self.event(
+                        "recovery_cycle_camera_silent",
+                        device=kind,
+                        reason="camera not answering: treated as idle",
+                        error=why[:200],
+                    )
+                    state = 0
             if state not in (None, 0) or (state is None and kind != "camera"):
                 raise RuntimeError(f"the camera is not idle (state {state})")
         if pol.camera_warm_above is not None:

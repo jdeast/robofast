@@ -160,7 +160,7 @@ something. robofast's client sends only the allowlisted ones
 
 | Action | Moves | Powers | robofast |
 |---|---|---|---|
-| iodine stage to a named position / to mm (`i2stage_move`, `i2stage_movef`) | **yes** (Thorlabs stage, up to 150 mm) | | allowed; arrival polled (stopped -- two consecutive readings agree -- and at the position the live server names as the one asked for, or within `stage_tolerance` of a millimetre target), bounded by `stage_timeout` |
+| iodine stage to a named position / to mm (`i2stage_move`, `i2stage_movef`) | **yes** (Thorlabs stage, up to 150 mm) | | allowed; through the legacy server only right after an `i2stage_get_pos` that answered (else the job fails: "A stage that does not answer"); never with `stage_fixed`; arrival polled (stopped -- two consecutive readings agree -- and at the position the live server names as the one asked for, or within `stage_tolerance` of a millimetre target), bounded by `stage_timeout` |
 | home the iodine stage (`i2stage_home`) | **yes** | | allowed (client only; the service does not home on its own) |
 | reconnect the stage (`i2stage_connect`) | **yes** (home, out, in) | **yes** (PDU outlet off/on) | allowed in the client; **the service never sends it** (legacy did, automatically, after a stuck move) |
 | `i2stage_disconnect` | | | allowed (client only) |
@@ -277,6 +277,48 @@ spectrograph PC are correct. So the service hard-codes neither:
   by more than `stage_tolerance`, `/status` raises an alarm saying the
   server is authoritative. Set it only with values confirmed on the
   spectrograph PC, before any hardware use (`sites/minerva/README.md`).
+
+### A stage that does not answer: no move through the legacy server
+
+The legacy server's `i2stage_move` (and `i2stage_movef`) reads the stage
+(`self.motorI2.getPos()`) **outside** its `try` block, and the server has
+no exception handling around its dispatch: with the stage not connected
+that read raises (or blocks), the accept loop ends, and the listener is dead
+while the process stays alive. MINERVA 2026-12-04 13:11 UTC: the server had
+answered `i2stage_get_pos` with `fail` ("The Iodine stage isn't connected")
+for two hours when a calibration job sent `i2stage_move`; the server died.
+
+So, with the stage on the legacy server (no `"aux"` stage), the service
+reads the stage (`i2stage_get_pos`) right before every move. A read that
+fails (a `fail` reply, no reply) refuses the move: the job fails with
+"iodine stage not answering; not moving it: the legacy server dies on a
+move to a disconnected stage (...)", and the reading's error is the stage's
+alarm in `/status` (until a read answers again). The service never sends
+`i2stage_home`, and never `i2stage_connect` (it power-cycles the stage's
+outlet on the bench PDU): reconnecting the stage is a person's job. Through
+the aux server (docs/kiwispec_aux.md) a stage that does not answer fails
+the move without killing anything.
+
+### A fixed iodine stage
+
+For a night with the stage dead (JDE, 2026-12-04), the service can run with
+the stage not driven at all, assumed to rest at one named position:
+
+    "stage_fixed": "in"
+
+With it the service never sends a stage command and never reads the stage
+(so there is no stage alarm). It takes only frames whose iodine position is
+the fixed one: biases and darks (always `in`), science frames asking for
+`in` (or naming none, with `default_iodine` `in`), `/configure` `iodine:
+"in"`; any other position (`out` for a template, `flat`, millimetres) fails
+the job (or `/configure`) with "the iodine stage is fixed at 'in'
+(stage_fixed): a frame with the iodine 'out' cannot be taken". Every
+frame's header has `I2POSAF` and `I2POSAS` `UNKNOWN`, `I2POSSS` the
+requested position, and `I2FIXED = 'in'` ("Iodine stage not driven:
+position assumed"); the frame's result has `iodine.fixed` and a warning.
+`/status` reports `stage_fixed`. Set it only once the stage is known to be
+at that position (seen on the PC, or its last good reading). Default:
+`null` (the stage is driven).
 
 ### Sharing the spectrograph between enclosures
 
@@ -464,6 +506,75 @@ raises an alarm ("start it by hand"). `/status` `camera_restarts` lists the
 recent ones, with how long each took. The next exposure still checks the
 CCD temperature, so a frame is never taken before the CCD is back in range.
 
+### Restarting the spectrograph PC's server
+
+`spectrograph_server.py` can hang with its process still alive. MINERVA,
+2026-12-02 13:45 UTC: in a site network outage its listener and pressure
+thread stopped silently; from then on every command got `[Errno 104]
+Connection reset by peer`. On the night of 2026-12-03/04 three spectra
+failed (`led_turn_off: connection lost`), the sequencer marked the
+spectrograph down and re-checked it every 5 minutes, and nothing could bring
+it back without a person: someone killed the hung python process and ran
+its scheduled task again (11:21 UTC; it listened again 50 s later).
+
+**The evidence (the service).** Every refresh judges whether the server
+answered at all: `/status` `server_unreachable` says why it looks
+unreachable (every read of it in the refresh failed at the transport --
+refused, reset, no reply, a garbled reply -- or the refresh ran out of
+time before any answered; reads the aux server serves do not count), with
+`server_unreachable_since`; None once it answers. A `fail` reply
+(`i2stage_get_pos: fail`) is an answer, and an alarm such as a pressure out
+of range says nothing about it.
+
+**The rung (the sequencer).** The enclosure config's spectrograph entry
+takes a restart hook:
+
+```json
+"spectrograph": {"type": "kiwispec", "url": "http://127.0.0.1:8130",
+                 "restart": {"command": ["/usr/local/lib/robofast/hooks/kiwispec-restart"],
+                             "timeout": 300, "settle": 10,
+                             "max_restarts": 1, "min_interval": 1800}}
+```
+
+(`{"url": ..., "method"?: "POST"}` instead of `command` calls an HTTP
+endpoint.) While the spectrograph is marked down, a recovery check that
+fails with `server_unreachable` set runs the hook
+(`robofast.recovery.run_hook`, bounded by `timeout`), waits `settle` and
+checks again at once; a passing check marks the spectrograph up, the plan
+is told, and spectra resume. The guards: never for an alarm alone, never
+while the service is busy or a job is queued or running (another
+enclosure's), at most `max_restarts` a night (default 1; kept in the night
+state, so the morning calibrations or a restarted sequencer count tonight's)
+and `min_interval` s apart (default 1800). Events: `spectrograph_restart`
+(`ok`, `output` or `error`, `seconds`; a failed hook is an alarm) and, with
+the restarts used up and the server still unreachable `min_interval` after
+the last one, `spectrograph_restart_exhausted` (critical, once: a person
+must restart it); the checks go on as before. The status snapshot's `spectrograph`
+shows `restarts` and `max_restarts`. With two enclosures sharing the
+spectrograph, give the hook to one enclosure's sequencer only.
+
+**The hook's contract** (as docs/recovery.md, "The restart hook"): it
+restarts the server and **exits 0 only once it listens again** (a TCP
+connect to its port, or a harmless read such as `get_spec_pressure`
+answering); any other exit, or none within `timeout`, is a failed
+restart. It must **kill the hung process first** (`taskkill /F` of the
+server's python process), then run its scheduled task: Windows Task
+Scheduler still shows a hung task as "Running" and will not start a second
+instance. The server takes about **50 s** to start (it re-initializes the
+iodine stage), so `timeout` must allow for that. It does nothing else, and
+its output (the last 300 characters, in the event) must not print secrets.
+The site's hook lives in the site's deployment, with its host names and
+credentials, not in this repository.
+
+**The status timeout.** A fresh status (`GET /status?refresh=1`) reads
+every sensor first, bounded by the service's `status_timeout` (15 s); on
+the real PC each command is a new connection through the tunnel, 1-2 s, so
+a refresh takes 8-15 s. `KiwiSpecRemote` waits `refresh_timeout` (45 s;
+the spectrograph entry's `refresh_timeout`) for it, not its plain
+`timeout` (10 s): on 2026-12-04 every recovery check ended in a
+`ReadTimeout`, healthy server or not. A refresh that runs out of time is an
+alarm ("status refresh timed out") only until the next one completes.
+
 ### Vacuum
 
 The spectrograph is, for now, isolated from its pump: the pump side is at
@@ -554,10 +665,12 @@ switch the pump or its valves.
 | undefined command / lamp-off `time_tracker_check` | the simulator's listener dies, as the real one does; robofast never sends these |
 | CCD temperature out of range | the exposure is refused before `Acquire`; `/status` alarms |
 | iodine stage stuck | the job fails after `stage_timeout`; nothing is exposed |
+| iodine stage not connected (`i2stage_get_pos` `fail`) | no move is sent (the legacy server would die); the job fails at once; `/status` alarms; the server lives on |
 | spectrograph server restart mid-exposure | the camera finishes the frame; it is saved once the server is back (within `save_timeout`); the meter is reported lost |
 | camera restart mid-exposure | the job fails at once; the next exposure reconnects |
 | SI Image wedged (takes commands, never answers) | each exposure fails within its bound; after `camera_restart_after` failures SI Image is killed and started again at once, and the next exposure works |
 | raw file damaged, or changed during the rewrite | the raw file is left untouched; `/status` alarms |
+| spectrograph server unreachable (its listener down or resetting every connection, the service up) | `/status` `server_unreachable`; the sequencer's restart rung runs the site hook (once a night by default) and resumes spectra once a check passes ("Restarting the spectrograph PC's server") |
 | camera hung during an abort | `/abort` returns after `abort_timeout` with `ended: false`; the job is cancelled, the camera connection dropped, the claim released |
 
 ### Night names and times

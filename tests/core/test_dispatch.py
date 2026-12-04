@@ -236,6 +236,46 @@ def test_hour_angle_limits():
     assert by_id(d, "t2")["west-r"].ok
 
 
+def test_azimuth_window_per_telescope():
+    """A telescope's azimuth window (``min_az``/``max_az``): a target outside
+    it is not for that telescope, but still for one without the window (the
+    hardware rehearsal's --az-window; a mount the guard would refuse)."""
+    east, west = group("east", ha=-2.5, dec=10.0), group("west", ha=2.5, dec=10.0)
+    d = make(
+        [east, west],
+        limits={"t1": tlimits(min_az=180.0, max_az=300.0), "t2": tlimits()},
+    )
+    assert "azimuth" in _reasons(d, "east-r") and "outside [180, 300]" in _reasons(d, "east-r")
+    assert by_id(d, "t1")["west-r"].ok
+    assert by_id(d, "t2")["east-r"].ok and by_id(d, "t2")["west-r"].ok
+    # Over the whole visit: a target about to leave the window is not taken.
+    leaving = group("leaving", ha=-0.2, dec=10.0, exptime=3600)  # south: az ~ 175 -> ~ 220
+    d = make([leaving], limits={"t1": tlimits(min_az=150.0, max_az=190.0), "t2": tlimits()})
+    assert "azimuth" in _reasons(d, "leaving-r")
+    # A window through north (min_az > max_az).
+    north = group("north", ha=0.0, dec=70.0)
+    d = make([north, east], limits={"t1": tlimits(min_az=300.0, max_az=60.0), "t2": tlimits()})
+    assert by_id(d, "t1")["north-r"].ok
+    assert "azimuth" in _reasons(d, "east-r")
+    with pytest.raises(ValueError, match="min_az"):
+        TelescopeLimits.from_dict(
+            {"instruments": ["imager"], "min_alt": 21, "max_alt": 83, "min_az": 10, "max_az": 10},
+            "t1",
+        )
+
+
+async def test_azimuth_window_sends_a_spectrum_to_the_telescope_that_can_point():
+    """With the next observation, not just ``evaluate``: t1 (window west)
+    gets the western target although the eastern one ranks higher; t2 (no
+    window) gets the eastern one. (Spectra: test_rv_spectra.py.)"""
+    east, west = group("east", ha=-2.5, dec=10.0, priority=5), group("west", ha=2.5, dec=10.0)
+    d = make([east, west], limits={"t1": tlimits(min_az=180.0, max_az=300.0), "t2": tlimits()})
+    obs = await d.next_observation("t1")
+    assert isinstance(obs, Observation) and obs.name.startswith("west"), obs
+    obs2 = await d.next_observation("t2")
+    assert isinstance(obs2, Observation) and obs2.name.startswith("east"), obs2
+
+
 def test_moon_separation():
     moon = sky.sky_now(MINERVA, NIGHT).moon  # topocentric (GCRS) place
     g = group("near-moon")
@@ -1013,3 +1053,30 @@ async def test_a_calstage_position_is_a_hard_constraint_and_reaches_the_observat
     assert not c.ok and "t2 has no calstage position 'sky'" in c.reasons
     obs = await run_visit(d, "t1")
     assert obs.calstage == "sky"
+
+
+async def test_regression_20261125_idle_until_the_next_window_opens():
+    """night1124: about 30 s of every spectrum cycle was spent idle, because
+    a request's window opened between polls (idle_poll). Now the idle wait
+    ends when the soonest pending window opens."""
+    opens = NIGHT + timedelta(seconds=95)
+    d = make(
+        [group("w", windows=[{"start": opens.isoformat(), "end": "2026-11-16T00:00:00Z"}])],
+        config=DispatchConfig(idle_poll=600.0),
+    )
+    idle = await d.next_observation("t1")
+    assert isinstance(idle, Idle) and idle.seconds == pytest.approx(96.0)
+    peeked = await d.peek("t1")
+    assert isinstance(peeked, Idle) and peeked.seconds == pytest.approx(96.0)
+    # Nothing pending opens later: the full idle_poll.
+    d2 = make([], config=DispatchConfig(idle_poll=600.0))
+    assert (await d2.next_observation("t1")).seconds == 600.0
+
+
+async def test_a_new_request_wakes_an_idle_telescope():
+    d = make([])
+    p = Preempts()
+    d.set_preempt_callback(p)
+    assert isinstance(await d.next_observation("t1"), Idle)
+    await d.submit(group("new"))
+    assert p.calls == [("t1", "next", "new request group new")]

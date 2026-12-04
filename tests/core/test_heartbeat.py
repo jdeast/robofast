@@ -18,12 +18,16 @@ HEARTBEAT = dict(heartbeat_interval=0.05, heartbeat_timeout=0.4, heartbeat_max_l
 
 
 async def test_healthy_supervisor_keeps_the_enclosure_open(make_rig):
-    rig = make_rig(safety=HEARTBEAT, heartbeat_timeout=0.4)
+    # Looser than HEARTBEAT: a healthy loop on 4 slow, busy cores (the fast
+    # tier runs -n 2) once went past 0.3 s and tripped the 0.4 s watchdog.
+    slack = dict(heartbeat_interval=0.1, heartbeat_timeout=1.0, heartbeat_max_loop_age=0.75)
+    rig = make_rig(safety=slack, heartbeat_timeout=1.0)
     await rig.start()
     await wait_until(rig.exposing, 5)
-    await asyncio.sleep(1.0)  # well past the heartbeat timeout
-    assert rig.dome_open() and rig.dome.watchdog_trips == 0
-    assert rig.supervisor.status()["pinged_ago"] < 0.2
+    await asyncio.sleep(2.5)  # well past the heartbeat timeout
+    alarms = [a for a in rig.supervisor.alarms if "heartbeat" in a]
+    assert rig.dome_open() and rig.dome.watchdog_trips == 0, alarms
+    assert rig.supervisor.status()["pinged_ago"] < 0.5
 
 
 async def test_stuck_enclosure_loop_withholds_the_heartbeat(make_rig, monkeypatch):

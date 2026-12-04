@@ -1113,3 +1113,184 @@ async def test_the_simulators_expmeter_log_is_bounded(sim):
     for i in range(cap + 500):
         sim.expmeter_readings.append((float(i), 1.0))
     assert len(sim.expmeter_readings) == cap and sim.expmeter_readings[-1][0] == cap + 499
+
+
+# -- the spectrograph PC's server: reachable or not (docs/kiwispec.md) -----------------
+
+
+async def test_a_slow_refresh_outlasts_the_clients_plain_timeout(make_rig):
+    """MINERVA 2026-12-04: each legacy command is a new connection through
+    the tunnel (1-2 s), so ``/status?refresh=1`` took 8-15 s, past
+    KiwiSpecRemote's 10 s timeout: every recovery check ended in a
+    ReadTimeout, healthy server or not. A refresh waits ``refresh_timeout``,
+    and the sequencer's recovery check passes and marks it up."""
+    sim = await KiwiSpecSim(SimConfig(**FAST, latency=2.0)).start()
+    cfg = service_config(sim, status_timeout=20.0)
+    cfg.spectrograph.max_reply_timeout = 5.0
+    server = await KiwiSpecServer(cfg).start(status_loop=False)
+    try:
+        remote = KiwiSpecRemote(server.url)
+        t0 = time.monotonic()
+        st = await remote.status(refresh=True)
+        assert time.monotonic() - t0 > remote.timeout  # longer than the plain timeout
+        assert st["alarms"] == [] and st["server_unreachable"] is None
+        rig = make_rig(seq=dict(spectrograph_recovery_interval=1.0))
+        seq = rig.sequencer
+        seq.spectrograph = remote
+        seq._spectrograph_mark_down("3 faults in a row")
+        async with asyncio.timeout(120):
+            while seq.spectrograph_down is not None:
+                await asyncio.sleep(0.5)
+        [check] = rig.timeline.events("spectrograph_check", "seq")
+        assert check.detail["ok"] is True
+        assert rig.timeline.events("spectrograph_up", "seq")
+    finally:
+        await server.stop()
+        await sim.stop()
+
+
+async def test_an_unreachable_server_is_told_apart_from_its_alarms(sim, service):
+    k = service.kiwispec
+    await k.refresh()
+    assert k.server_unreachable is None
+    # An alarm the server reports (here the CCD): it answers, it is up.
+    sim.set_fault("ccd_warm")
+    await k.refresh()
+    assert k.alarms() and k.server_unreachable is None
+    sim.set_fault("ccd_warm", False)
+    # Every connection reset (MINERVA 2026-12-04: [Errno 104]).
+    sim.set_fault("reset")
+    await k.refresh()
+    assert "KiwiSpecProtocolError" in k.server_unreachable
+    assert "reset by peer" in k.server_unreachable
+    since = k.server_unreachable_since
+    assert since is not None
+    await k.refresh()
+    assert k.server_unreachable_since == since  # since the first
+    sim.set_fault("reset", False)
+    # A connection closed with no reply is the server's "fail": an answer.
+    sim.set_fault("drop")
+    await k.refresh()
+    assert k.server_unreachable is None
+    sim.set_fault("drop", False)
+    # Its listener gone: refused.
+    await sim.crash()
+    await k.refresh()
+    assert "KiwiSpecUnreachable" in k.server_unreachable
+    st = k.status()
+    assert st["server_unreachable"] == k.server_unreachable and st["alarms"]
+    await sim.restart("spec", downtime=0.0)
+    await k.refresh()
+    assert k.server_unreachable is None and k.server_unreachable_since is None
+    assert k.alarms() == []
+
+
+class _Reads:
+    """A spectrograph-server client whose status reads fail as told."""
+
+    def __init__(self, **errors):
+        self.errors = errors
+
+    async def _do(self, name, value):
+        await asyncio.sleep(0)
+        if name in self.errors:
+            raise self.errors[name]
+        return value
+
+    async def cell_heater_temp(self):
+        return await self._do("cell_heater_temp", 55.0)
+
+    async def cell_heater_get_set_temp(self):
+        return await self._do("cell_heater_get_set_temp", 55.0)
+
+    async def stage_position(self):
+        from robofast.devices.kiwispec_client import StagePosition
+
+        return await self._do("stage_position", StagePosition(11.0, "in"))
+
+    async def spec_pressure(self):
+        return await self._do("spec_pressure", 0.001)
+
+    async def pump_pressure(self):
+        return await self._do("pump_pressure", 1.0)
+
+
+class _Ccd:
+    async def ccd_temperature(self):
+        return -90.0
+
+    async def close(self):
+        pass
+
+
+def _kiwispec(spec) -> KiwiSpec:
+    cfg = KiwiSpecConfig.from_dict(
+        {
+            "spectrograph": {"host": "127.0.0.1", "port": 1},
+            "camera": {"host": "127.0.0.1", "port": 2},
+            "telescopes": ["T1"],
+            "flux_source": "none",
+        }
+    )
+    return KiwiSpec(cfg, spec, _Ccd())
+
+
+RESET = KiwiSpecProtocolError("x: connection lost: [Errno 104] Connection reset by peer")
+READS = (
+    "cell_heater_temp",
+    "cell_heater_get_set_temp",
+    "stage_position",
+    "spec_pressure",
+    "pump_pressure",
+)
+
+
+async def test_a_fail_reply_is_an_answer_not_an_unreachable_server():
+    errors = {m: RESET for m in READS}
+    k = _kiwispec(_Reads(**errors))
+    await k.refresh()
+    assert k.server_unreachable and "Errno 104" in k.server_unreachable
+    # One read answers "fail" (i2stage_get_pos: fail): the server is up.
+    k.spec = _Reads(**{**errors, "stage_position": KiwiSpecFailed("i2stage_get_pos: fail")})
+    await k.refresh()
+    assert k.server_unreachable is None
+    assert any("i2stage_get_pos: fail" in a for a in k.alarms())
+    # A timeout counts as no reply; one read answering does not.
+    k.spec = _Reads(**{**errors, "spec_pressure": KiwiSpecTimeout("no reply within 5 s")})
+    await k.refresh()
+    assert k.server_unreachable
+    k.spec = _Reads(stage_position=RESET)
+    await k.refresh()
+    assert k.server_unreachable is None
+
+
+async def test_reads_the_aux_server_serves_do_not_judge_the_legacy_server():
+    class Routed(_Reads):
+        def routes_to_legacy(self, method):
+            return method == "stage_position"
+
+    k = _kiwispec(Routed(**{m: RESET for m in READS if m != "stage_position"}))
+    await k.refresh()
+    assert k.server_unreachable is None  # the stage (legacy) answered
+    k.spec = Routed(stage_position=KiwiSpecUnreachable("cannot connect: refused"))
+    await k.refresh()
+    assert "stage: KiwiSpecUnreachable" in k.server_unreachable
+    assert "heater" not in k.server_unreachable
+
+
+async def test_a_refresh_that_runs_out_of_time_alarms_until_one_completes():
+    class Slow(_Reads):
+        delay = 30.0
+
+        async def cell_heater_temp(self):
+            await asyncio.sleep(self.delay)
+            return 55.0
+
+    spec = Slow()
+    k = _kiwispec(spec)
+    await k.refresh()
+    assert "status refresh timed out" in k.alarms()
+    assert "status refresh timed out" in k.server_unreachable
+    spec.delay = 0.0
+    await k.refresh()
+    assert k.alarms() == [] and k.server_unreachable is None

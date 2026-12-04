@@ -297,6 +297,9 @@ async def test_the_sequencer_sets_the_rates_and_resets_them(make_rig):
     before each exposure, back to 0 when the observation ends."""
     plan = StaticPlan([follow_obs(count=2)], ["t1"])
     rig = make_rig(plan=plan)
+    # Eros's rate at a fixed time: on the host's clock it drifts out of the
+    # tolerance below (2026-12-04: 87.4"/h).
+    rig.sequencer.clock = lambda: datetime(2026, 11, 6, 6, 0, tzinfo=UTC)
     tel = rig.tels[0]
     tel.CanSetRightAscensionRate = tel.CanSetDeclinationRate = True
     await rig.start()

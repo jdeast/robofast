@@ -13,6 +13,15 @@ either repository, so anything not in that code is marked *assumed*.
 * Telnet framing: the legacy client used ``telnetlib``, which refuses every
   telnet option the server offers, then writes ``vt100\\r\\n`` as plain text
   (``aqawan.py:116``), presumably answering a terminal-type prompt.
+  **Measured on MINERVA's real PACs (2026-12-04, firmware R9.1b and R9.4a):**
+  no greeting, no telnet negotiation, no prompt and no line terminator; each
+  command line gets one reply, timestamped (``Success=TRUE 2026/12/04,21:07:40,
+  ...``; ``STATUS`` starts ``Timestamp=...``). ``vt100`` is just an unknown
+  command (``Success=FALSE, Unknown command <time>``); legacy got away with it
+  because it wrote the command straight after and its comma-split parser
+  ignored the extra reply. This client therefore sends no terminal-type line
+  (``terminal_type=None``, the default) and ends a reply by ``idle_end`` of
+  silence.
 * Then the command plus ``\\r\\n``. The legacy loop re-sends the command
   every 0.5 s until *any* bytes come back, unboundedly (``aqawan.py:120-124``,
   commented "repeatedly?! why is this necessary?"). Its terminator is spelled
@@ -266,28 +275,43 @@ class TelnetFilter:
         return bytes(out)
 
 
-def _clean(segment: str, command: str) -> str:
+def _clean(segment: str, command: str, skip_unknown: bool = False) -> str:
     lines = [ln.strip() for ln in segment.replace("\r", "\n").split("\n")]
     drop = (command, TERMINAL_TYPE.decode())
-    return "\n".join(ln for ln in lines if ln and ln not in drop)
+    return "\n".join(
+        ln
+        for ln in (_UNKNOWN_TTYPE.sub("", x).strip() if skip_unknown else x for x in lines)
+        if ln and ln not in drop
+    )
 
 
-def split_reply(text: str, command: str) -> tuple[str | None, bool]:
+def split_reply(text: str, command: str, skip_unknown: bool = False) -> tuple[str | None, bool]:
     """The reply in ``text`` (telnet-filtered, decoded) and whether it is complete.
 
     Segments end at the ``#>`` prompt; echoed command and terminal-type lines
     are dropped, and the first non-empty segment is the reply. A reply
     followed by a prompt is complete; one without (the trailing segment) is
-    not yet, and the caller decides by silence.
+    not yet, and the caller decides by silence. ``skip_unknown``: drop the
+    real PAC's 'Unknown command' answer to a terminal-type line we sent.
     """
     *terminated, trailing = text.split(PROMPT.decode())
     for seg in terminated:
-        reply = _clean(seg, command)
+        reply = _clean(seg, command, skip_unknown)
         if reply:
             return reply, True
-    reply = _clean(trailing, command)
+    reply = _clean(trailing, command, skip_unknown)
     return (reply or None), False
 
+
+#: The real PAC's answer to a stray terminal-type line, never a command's reply
+#: unless the command was itself unknown (only allowed commands are sent).
+_UNKNOWN_TTYPE = re.compile(
+    r"^Success\s*=\s*FALSE\s*,\s*Unknown command(\s*\d{4}/\d{2}/\d{2},\d{2}:\d{2}:\d{2})?",
+    re.IGNORECASE,
+)
+
+#: The real PAC's reply timestamp (its own clock), e.g. ``2026/12/04,21:07:22``.
+_PAC_TIME = re.compile(r"\s*\d{4}/\d{2}/\d{2},\d{2}:\d{2}:\d{2}\s*$")
 
 _SUCCESS = re.compile(r"Success\s*=\s*(TRUE|FALSE)\s*,?\s*(.*)", re.IGNORECASE | re.DOTALL)
 
@@ -302,7 +326,7 @@ def check_success(command: str, reply: str) -> str:
     if m is None:
         raise PACProtocolError(f"{command}: no Success= in reply {reply[:200]!r}")
     if m.group(1).upper() != "TRUE":
-        raise PACRefused(command, m.group(2).strip())
+        raise PACRefused(command, _PAC_TIME.sub("", m.group(2)).strip())
     return reply
 
 
@@ -422,7 +446,8 @@ class PACClient:
         allow_hardware: bool = False,
         connect_timeout: float = 2.0,
         command_timeout: float = 4.0,
-        resend_after: float = 0.5,
+        resend_after: float = 2.0,
+        terminal_type: bytes | None = None,
         max_attempts: int = 3,
         idle_end: float = 0.3,
         read_only: bool = False,
@@ -442,6 +467,8 @@ class PACClient:
         self.connect_timeout = connect_timeout
         self.command_timeout = command_timeout
         self.resend_after = resend_after
+        #: Legacy's ``vt100`` first line; the real PAC answers it 'Unknown command'.
+        self.terminal_type = terminal_type
         self.max_attempts = max_attempts
         self.idle_end = idle_end
         self._lock = asyncio.Lock()
@@ -505,7 +532,8 @@ class PACClient:
         telnet = TelnetFilter()
         text = b""
         try:
-            writer.write(TERMINAL_TYPE + b"\r\n")
+            if self.terminal_type:
+                writer.write(self.terminal_type + b"\r\n")
             line = command.encode() + b"\r\n"
             attempts = 0
             max_attempts = 1 if command in NO_RESEND else self.max_attempts
@@ -513,7 +541,9 @@ class PACClient:
             last_rx = time.monotonic()
             while True:
                 now = time.monotonic()
-                reply, complete = split_reply(text.decode("ascii", "replace"), command)
+                reply, complete = split_reply(
+                    text.decode("ascii", "replace"), command, bool(self.terminal_type)
+                )
                 if reply is not None and (complete or now - last_rx >= self.idle_end):
                     return reply
                 if reply is None and (attempts == 0 or now - sent_at >= self.resend_after):
@@ -535,7 +565,9 @@ class PACClient:
                 except TimeoutError:
                     continue
                 if not chunk:  # the PAC hung up
-                    reply, _ = split_reply(text.decode("ascii", "replace"), command)
+                    reply, _ = split_reply(
+                    text.decode("ascii", "replace"), command, bool(self.terminal_type)
+                )
                     if reply is not None:
                         return reply
                     raise PACProtocolError(f"PAC {command}: connection closed without a reply")

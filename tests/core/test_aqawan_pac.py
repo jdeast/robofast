@@ -49,6 +49,16 @@ def client(sim: AqawanSim, **kw) -> PACClient:
     return PACClient("127.0.0.1", sim.port, **{**FAST, **kw})
 
 
+#: The legacy driver's guessed PAC (a terminal-type first line, then a settle
+#: time that drops commands), for the tests of the client's re-send logic; the
+#: real PAC (the simulator's default) has none of it.
+LEGACY_GUESS = dict(terminal_type_line=True, prompt=True, negotiate=True, terminator="\r\n")
+
+
+def legacy_client(sim: AqawanSim, **kw) -> PACClient:
+    return client(sim, terminal_type=b"vt100", **kw)
+
+
 async def test_status_is_parsed_into_typed_values(make_sim):
     sim = make_sim()
     c = client(sim)
@@ -58,14 +68,14 @@ async def test_status_is_parsed_into_typed_values(make_sim):
     assert st.entry_door1 == "CLOSED" and st.op_mode == "AUTO"
     assert isinstance(st.uptime, float) and st.temperatures["EnclTemp"] == 12.0
     assert st.heartbeat == 0  # expired at power-on
-    # The terminal-type/settle quirk dropped the first command; one re-send fixed it.
-    assert sim.dropped == 1 and c.resends == 1
+    # The real PAC: one line, one reply; nothing dropped or re-sent.
+    assert sim.dropped == 0 and c.resends == 0
 
 
 async def test_legacy_timing_one_resend(make_sim):
     """With the legacy 0.5 s re-send and a 0.3 s settle, a command costs ~0.5 s."""
-    sim = make_sim(settle=0.3)
-    c = PACClient("127.0.0.1", sim.port)
+    sim = make_sim(settle=0.3, **LEGACY_GUESS)
+    c = PACClient("127.0.0.1", sim.port, terminal_type=b"vt100", resend_after=0.5)
     t0 = time.monotonic()
     await c.status()
     assert 0.45 < time.monotonic() - t0 < 1.5
@@ -187,8 +197,8 @@ async def test_nothing_listening_is_an_error():
 
 async def test_resends_are_bounded(make_sim):
     """A PAC that drops everything: max_attempts sends, then a timeout."""
-    sim = make_sim(settle=10.0)
-    c = client(sim, resend_after=0.1, max_attempts=3, command_timeout=3.0)
+    sim = make_sim(settle=10.0, **LEGACY_GUESS)
+    c = legacy_client(sim, resend_after=0.1, max_attempts=3, command_timeout=3.0)
     t0 = time.monotonic()
     with pytest.raises(PACTimeout, match="after 3 attempts"):
         await c.command("HEARTBEAT")
@@ -198,8 +208,8 @@ async def test_resends_are_bounded(make_sim):
 
 async def test_reset_pac_is_never_resent(make_sim):
     """RESET_PAC is not idempotent: one send, even when nothing comes back."""
-    sim = make_sim(settle=10.0)
-    c = client(sim, resend_after=0.1, max_attempts=3, command_timeout=3.0)
+    sim = make_sim(settle=10.0, **LEGACY_GUESS)
+    c = legacy_client(sim, resend_after=0.1, max_attempts=3, command_timeout=3.0)
     with pytest.raises(PACTimeout, match="after 1 attempts"):
         await c.command("RESET_PAC")
     assert sim.dropped == 1 and c.resends == 0
@@ -307,3 +317,60 @@ def test_hardware_addresses_are_refused_by_default(make_sim):
         PACClient("localhost", 22004)  # an IP literal only: resolve and check first
     with pytest.raises(ValueError):
         AqawanSim(NOT_LOOPBACK)
+
+
+# -- MINERVA's real PACs (2026-12-04) ---------------------------------------------
+
+#: Replies recorded from the real Aqawan 1 PAC (firmware R9.1b), byte for byte:
+#: no prompt, no terminator, every reply timestamped by the PAC's clock.
+REAL_VT100 = "Success=FALSE, Unknown command 2026/12/04,21:07:22"
+REAL_STATUS = (
+    "Timestamp=2026/12/04,21:07:23, SWVersion=7, FWVersion=R9.1b, ICDVersion=1.1, "
+    "SystemUpTime=762189, Shutter1=CLOSED, Shutter2=CLOSED, EnclOpMode=AUTO, Error=TRUE, "
+    "Fault=TRUE, PendantStowed=FALSE, LightsOn=FALSE, WallFanOpMode=AUTO, OTAblowerOpMode=AUTO, "
+    "StormLocked=FALSE, FenceClosed=FALSE, TrapKeyOn=TRUE, GoFastOn=FALSE, PoleFanExhaustTach=11, "
+    "PanelFanTach=92, PanelFanCtrlVmax=10, EntryDoor1=CLOSED, EntryDoor2=CLOSED, PanelDoor=CLOSED, "
+    "EnclTemp=10.2, EnclHumidity=64.8, EnclIntakeTemp=7.6, EnclExhaustTemp=6.4, "
+    "PanelExhaustTemp=8.7, UltimateClosed=FALSE, 24VPSU_OK=TRUE, Heartbeat=0"
+)
+REAL_GET_FAULTS = "Success=TRUE 2026/12/04,21:07:43, Estop 2026/11/26,01:24:20"
+
+
+def test_the_real_status_reply_parses():
+    st = parse_status(REAL_STATUS)
+    assert st.shutters == ("CLOSED", "CLOSED") and st.fault is True and st.error is True
+    assert st.heartbeat == 0 and st.lights_on is False
+
+
+def test_a_real_refusal_reason_loses_the_pac_timestamp():
+    with pytest.raises(PACRefused) as info:
+        check_success("vt100", REAL_VT100)
+    assert info.value.reason == "Unknown command"
+    assert check_success("GET_FAULTS", REAL_GET_FAULTS) == REAL_GET_FAULTS
+
+
+def test_the_vt100_reply_was_taken_for_the_status_reply():
+    """The 2026-11-27 failure: the client wrote vt100 then STATUS, and the real
+    PAC's answer to vt100 ('Unknown command') was parsed as the STATUS reply."""
+    text = REAL_VT100 + REAL_STATUS  # no terminators on the real wire
+    assert split_reply(text, "STATUS")[0].startswith("Success=FALSE")
+    assert split_reply(REAL_VT100 + "\n", "STATUS", skip_unknown=True) == (None, False)
+
+
+async def test_status_from_a_real_pac(make_sim):
+    """The simulator's default is the real PAC; the client sends no vt100 line."""
+    sim = make_sim()
+    c = client(sim)
+    st = await c.status()
+    assert st.shutters == ("CLOSED", "CLOSED") and "Timestamp" in st.raw
+    assert sim.commands() == ["STATUS"]  # no 'vt100' reached the PAC
+    assert c.resends == 0
+
+
+async def test_a_legacy_style_client_still_gets_the_status(make_sim):
+    """With terminal_type set (legacy's habit), the PAC's 'Unknown command' for
+    it is skipped, not taken for the command's reply."""
+    sim = make_sim()
+    c = legacy_client(sim)
+    st = await c.status()
+    assert st.shutters == ("CLOSED", "CLOSED")

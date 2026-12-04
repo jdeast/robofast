@@ -186,7 +186,7 @@ class PACConfig:
     port: int = 22004
     connect_timeout: float = 2.0
     command_timeout: float = 4.0
-    resend_after: float = 0.5
+    resend_after: float = 2.0  # real PAC: first byte after up to ~0.65 s; it never drops a line
     max_attempts: int = 3
     idle_end: float = 0.3
 

@@ -158,7 +158,9 @@ async def test_open_and_close_in_the_legacy_order(make_rig):
     # The PAC refuses to open until it has had a heartbeat; the caller sees why.
     with pytest.raises(DriverException, match="Heartbeat timer expired"):
         await dome.call("OpenShutter")
-    assert (await dome.call("Action", "Heartbeat", "")).startswith("Success=TRUE")  # + the PAC's time
+    assert (await dome.call("Action", "Heartbeat", "")).startswith(
+        "Success=TRUE"
+    )  # + the PAC's time
     await dome.call("OpenShutter")
     assert await dome.get("ShutterStatus") == OPENING
     assert await dome.get("Slewing") is True

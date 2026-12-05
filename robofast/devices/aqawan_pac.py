@@ -566,8 +566,8 @@ class PACClient:
                     continue
                 if not chunk:  # the PAC hung up
                     reply, _ = split_reply(
-                    text.decode("ascii", "replace"), command, bool(self.terminal_type)
-                )
+                        text.decode("ascii", "replace"), command, bool(self.terminal_type)
+                    )
                     if reply is not None:
                         return reply
                     raise PACProtocolError(f"PAC {command}: connection closed without a reply")

@@ -71,7 +71,6 @@ _IAC_DO_TTYPE = bytes([255, 253, 24])
 MODES = ("ok", "hang", "silent", "garble", "slow")
 
 
-
 def _stamp(text: str, command: str, ts: str) -> str:
     """Timestamp a reply as MINERVA's real PACs do (seen 2026-12-04):
     ``Timestamp=<ts>, ...`` first in STATUS; ``Success=TRUE <ts>, ...``;

@@ -144,6 +144,16 @@ by ``filter_timeout``); the port is selected with the telescope's Alpaca
 (not an error of that telescope: see "Several telescopes"), so nothing is
 ever observed through the wrong filter or port.
 
+A spectrum never names a port (its light reaches the fiber through the
+telescope's own fiber port). A telescope with a ``spectrum_port``
+(:class:`TelescopeUnit`; the enclosure config's ``telescopes.<name>.spectrum_port``)
+selects that port the same way, before the slew, for every spectrum it
+leads or joins, so an imaging visit that left the M3 on the imager port
+cannot leave the next spectrum without its guide camera and fiber
+(MINERVA's FAU port; mixed imaging and spectra on one telescope). The
+pointing model is then that port's. ``spectrum_port`` needs a
+``port_action``. Without it the M3 stays where it is for spectra.
+
 Saving images
 -------------
 With an :class:`~robofast.imaging.Imaging` (``imaging=``), every frame
@@ -675,6 +685,11 @@ class TelescopeUnit:
     camera: DeviceOwner
     filterwheel: DeviceOwner | None = None
     port_action: str | None = None
+    #: The M3 port a spectrum (leader or member) is taken through, selected
+    #: with ``port_action`` before the slew, as for an observation naming a
+    #: port (MINERVA: the FAU port, which holds the guide camera and the
+    #: fiber pick-off). None: spectra leave the M3 where it is.
+    spectrum_port: str | None = None
     #: The TRES front end's calibration stage: an Alpaca FilterWheel whose
     #: ``Names`` are its positions (docs/tres_frontend.md); optional.
     calstage: DeviceOwner | None = None
@@ -3052,8 +3067,9 @@ class Sequencer:
             raise SpectrographFault(f"the spectrograph is marked down: {self.spectrograph_down}")
         if obs.light and await tel.get("AtPark"):
             await tel.call("Unpark")
-        if obs.port is not None:
-            await self._select_port(state, unit, tel, obs.port)
+        port = self._port_for(unit, obs)
+        if port is not None:
+            await self._select_port(state, unit, tel, port)
         if obs.filter is not None:
             await self._select_filter(state, unit, obs.filter)
         if obs.calstage is not None:
@@ -3101,7 +3117,7 @@ class Sequencer:
                 how = {k: acq[k] for k in ACQ_KEYS if k in acq}
                 if how:
                     extra["acquisition"] = how
-                sigma = self._pointing_sigma(unit, obs.port)
+                sigma = self._pointing_sigma(unit, port)
                 if sigma is not None:
                     extra["pointing_sigma"] = sigma
                 if obs.guide_offset is not None:
@@ -3155,7 +3171,7 @@ class Sequencer:
             await self._vendor_model_off(state, unit, tel)
             lst = float(await tel.get("SiderealTime"))
             cra, cdec, applied = unit.pointing.command(
-                ra, dec, lst, obs.port, self.clock(), guided=obs.guide
+                ra, dec, lst, self._port_for(unit, obs), self.clock(), guided=obs.guide
             )
             self._event(
                 "pointing_applied",
@@ -4432,6 +4448,19 @@ class Sequencer:
         if not cur:
             return {}
         return {k: cur.get(k) for k in ("group", "request", "configuration")}
+
+    @staticmethod
+    def _port_for(unit: TelescopeUnit, obs: Observation) -> str | None:
+        """The M3 port ``obs`` is taken through: the one it names, else the
+        telescope's ``spectrum_port`` for a light frame of a fiber kind (a
+        spectrum, leader or member), else None (the M3 stays where it is)."""
+        if obs.port is not None:
+            return obs.port
+        if unit.spectrum_port is not None and obs.light:
+            handler = OBSERVATION_KINDS.get(obs.kind)
+            if handler is not None and handler.fiber:
+                return unit.spectrum_port
+        return None
 
     async def _select_port(
         self, state: _Generation, unit: TelescopeUnit, tel: Grant, port: str

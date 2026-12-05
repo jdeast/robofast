@@ -523,6 +523,44 @@ async def test_two_telescopes_feed_one_spectrum(make_rig, tmp_path):
     assert [f for t, _, f in plan.files if t == leader] == [[str(files[0].relative_to(tmp_path))]]
 
 
+async def test_a_spectrum_after_imaging_goes_back_to_the_spectrum_port(make_rig, tmp_path):
+    """MINERVA on-sky prep 2026-12-06 (mixed imaging and spectra on T1): an
+    imaging visit leaves the M3 on the imager port; the next spectrum, which
+    names no port, must select the telescope's ``spectrum_port`` (the FAU:
+    guide camera and fiber) before its slew, on the leader and the member."""
+    plan = StaticPlan(
+        [
+            {"name": "img", "exptime": 0.1, "count": 1, "port": "1", "telescopes": ["t1"]},
+            spectrum_target(),
+        ],
+        ["t1", "t2"],
+    )
+    rig = rv_rig(make_rig, tmp_path, plan, port_action="SelectPort")
+    for unit in rig.sequencer.units.values():
+        unit.spectrum_port = "2"
+    await run_to_end(rig)
+    [frame] = rig.spec.science()
+    assert sorted(frame["telescopes"]) == ["t1", "t2"]
+    assert [t.port for t in rig.tels] == ["2", "2"]
+    start = rig.timeline.events("expose", "spectrograph")[0].t
+    for name in ("t1", "t2"):
+        mine = [e for e in events(rig, "port_selected") if e.detail["telescope"] == name]
+        on_target = [e for e in events(rig, "on_target") if e.detail["telescope"] == name]
+        want = ["1", "2"] if name == "t1" else ["2"]
+        assert [e.detail["port"] for e in mine] == want
+        # The spectrum's port before the spectrum's slew, and before it exposes.
+        assert mine[-1].t < on_target[-1].t < start
+
+
+async def test_without_a_spectrum_port_a_spectrum_leaves_the_m3_alone(make_rig, tmp_path):
+    plan = StaticPlan([spectrum_target()], ["t1", "t2"])
+    rig = rv_rig(make_rig, tmp_path, plan, port_action="SelectPort")
+    await run_to_end(rig)
+    assert rig.spec.science()
+    assert not events(rig, "port_selected")
+    assert [t.port for t in rig.tels] == [None, None]
+
+
 async def test_a_member_failing_mid_exposure_does_not_kill_the_spectrum(make_rig, tmp_path):
     plan = StaticPlan([spectrum_target(exptime=1.5)], ["t1", "t2"])
     rig = rv_rig(make_rig, tmp_path, plan)

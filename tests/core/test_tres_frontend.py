@@ -29,7 +29,12 @@ from robofast.config import device_address, telescopes
 from robofast.devices.calstage_redis import LegacyKeys, LegacyRedisConfig
 from robofast.devices.mearth_roof_port import HardwareNotAllowed
 from robofast.devices.pi_gcs import MOVING, GCSAxis, GCSError, GCSTimeout
-from robofast.devices.tres_frontend_server import TRESFrontEndConfig, TRESFrontEndServer
+from robofast.devices.tres_frontend_server import (
+    Job,
+    Snapshot,
+    TRESFrontEndConfig,
+    TRESFrontEndServer,
+)
 from robofast.devices.tres_frontend_sim import C663Sim
 from robofast.dispatch import TelescopeLimits
 from robofast.plan import StaticPlan
@@ -268,6 +273,32 @@ async def test_a_move_that_stops_short_is_reported(serve):
     assert await settle(fw) == 1
     status = json.loads(await fw.put("Action", timeout=3, Action="Status", Parameters=""))
     assert status["fault"] is None
+
+
+def test_a_read_from_before_the_move_command_is_not_its_outcome(serve):
+    """CI flake 2026-12-04 (test_a_move_that_stops_short_is_reported, under
+    load): a status read that began before MOV reached the controller shows
+    the stage still resting at its old place; once start_grace had passed it
+    was taken as the move having stopped short there, a false fault."""
+    s = serve(start_grace=0.0)
+    stage = s.stage
+
+    async def check(job: Job, snap: Snapshot) -> str | None:
+        stage.job, stage.fault = job, None
+        await stage._check_job(snap)
+        return stage.fault
+
+    t0 = time.monotonic()
+    old = Snapshot(position=0.0, moving=False, referenced=True, at=t0 - 0.01)
+    # MOV not yet taken: nothing is judged
+    assert s._run_sync(check(Job("move", 10.0, t0 - 1.0), old)) is None
+    # MOV taken after the read began: the read is from before the move
+    assert s._run_sync(check(Job("move", 10.0, t0 - 1.0, sent=t0), old)) is None
+    # a read after MOV that still shows the old place is a real stop
+    after = Snapshot(position=0.0, moving=False, referenced=True, at=t0 + 0.01)
+    fault = s._run_sync(check(Job("move", 10.0, t0 - 1.0, sent=t0), after))
+    assert fault == "stopped at 0.000 mm, target 10.000 mm"
+    stage.job = None
 
 
 async def test_a_jammed_stage_is_halted_after_move_timeout(serve):

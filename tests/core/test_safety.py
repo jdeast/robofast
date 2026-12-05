@@ -136,12 +136,13 @@ async def test_sequencer_cannot_command_the_dome(make_rig):
 
 
 async def test_roll_off_parks_before_closing(make_rig):
-    """park_before_close: with no sequencer to park, safety parks, then closes."""
+    """park_before_close, a routine close (the lease released): with no
+    sequencer to park, safety parks, then closes."""
     rig = make_rig(safety=dict(park_before_close=True, park_wait=1.0))
     await rig.start(sequencer=False)
     lease = await _open(rig)
     rig.tel.Unpark()  # a lease is granted only on a parked telescope
-    rig.weather.set_safe(False)
+    lease.release()
     await wait_until(rig.dome_closed, 3)
     assert rig.parked()
     park = rig.timeline.commands(device="t1.telescope", source_prefix="safety", outcome="sent")
@@ -149,7 +150,131 @@ async def test_roll_off_parks_before_closing(make_rig):
     close_t = [e.t for e in close if e.what == "CloseShutter"]
     assert any(e.what == "Park" for e in park)
     assert min(e.t for e in park if e.what == "Park") < min(close_t)
+    assert not rig.timeline.events("close_without_park_wait")
+
+
+# -- an emergency close does not wait for the park (JDE 2026-12-05) ------------------------
+
+#: A park that takes 2 s, well inside park_wait's parking half (3 s).
+SLOW_PARK = dict(park_before_close=True, park_wait=6.0)
+
+
+def _slow_park(rig, seconds: float = 2.0) -> None:
+    for tel in rig.tels:
+        tel._park_time = seconds
+
+
+def _sent(rig, what: str, **kw) -> list[float]:
+    return [c.t for c in rig.timeline.commands(outcome="sent", **kw) if c.what == what]
+
+
+def _closes(rig) -> list[float]:
+    return _sent(rig, "CloseShutter", device="dome")
+
+
+def _parks(rig) -> list[float]:
+    return _sent(rig, "Park", source_prefix="safety")
+
+
+async def test_an_unsafe_close_goes_out_at_once_and_parks_alongside(make_rig):
+    """Weather unsafe with park_before_close (MINERVA's): the close goes out
+    at once, not after park_wait, and the supervisor parks the telescope
+    alongside it."""
+    rig = make_rig(safety=SLOW_PARK)
+    await rig.start(sequencer=False)
+    lease = await _open(rig)
+    rig.tel.Unpark()
+    _slow_park(rig)
+    t0 = time.monotonic()
+    rig.weather.set_safe(False)
+    await asyncio.wait_for(lease.revoked.wait(), 1)
+    lease.release()  # the sequencer's cleanup ends (having parked nothing)
+    await wait_until(lambda: _closes(rig), 1, what="close sent")
+    assert _closes(rig)[0] - t0 < 0.5  # park_wait is 6 s
+    await wait_until(lambda: _parks(rig), 1, what="park sent")
+    assert not rig.parked()  # still parking while the roof closes
+    ev = rig.timeline.events("close_without_park_wait")
+    assert len(ev) == 1 and ev[0].detail["why"].startswith("weather")
+    await wait_until(rig.dome_closed, 2, what="closed")
+    await wait_until(rig.parked, 4, what="parked alongside the close")
+    assert not any("not confirmed parked" in a for a in rig.supervisor.alarms)
+    assert len(_parks(rig)) == 1  # one park, not one per pass
+
+
+async def test_an_operator_emergency_close_goes_out_at_once(make_rig):
+    """An operator's EMERGENCY CLOSE: no wait for the sequencer's cleanup or
+    the park; the park (its cleanup half included) runs alongside."""
+    rig = make_rig(safety=SLOW_PARK)
+    await rig.start(sequencer=False)
+    lease = await _open(rig)
+    rig.tel.Unpark()
+    _slow_park(rig)
+    t0 = time.monotonic()
+    rig.supervisor.operator_close("alice", "lightning", emergency=True)
+    await wait_until(lambda: _closes(rig), 1, what="close sent")
+    assert _closes(rig)[0] - t0 < 0.5
+    ev = rig.timeline.events("close_without_park_wait")
+    assert len(ev) == 1 and "emergency close" in ev[0].detail["why"]
+    assert not _parks(rig)  # the park is still waiting for the cleanup (3 s)
+    await wait_until(rig.dome_closed, 2, what="closed")
+    await wait_until(lambda: _parks(rig), 4, what="park sent")
+    await wait_until(rig.parked, 3, what="parked")
+    assert any("did not finish cleanup" in a for a in rig.supervisor.alarms)
     lease.release()
+
+
+async def test_a_routine_close_still_waits_for_a_slow_park(make_rig):
+    rig = make_rig(safety=SLOW_PARK)
+    await rig.start(sequencer=False)
+    lease = await _open(rig)
+    rig.tel.Unpark()
+    _slow_park(rig)
+    lease.release()
+    await wait_until(lambda: _closes(rig), 4, what="close sent")
+    assert _closes(rig)[0] - _parks(rig)[0] >= 2.0  # after the 2 s park
+    assert rig.parked()
+    assert not rig.timeline.events("close_without_park_wait")
+    await wait_until(rig.dome_closed, 2)
+
+
+async def test_an_emergency_during_a_routine_park_closes_at_once(make_rig):
+    """Rain starting while a routine close waits for its park: the close goes
+    out at once; the park carries on to the end."""
+    rig = make_rig(safety=SLOW_PARK)
+    await rig.start(sequencer=False)
+    lease = await _open(rig)
+    rig.tel.Unpark()
+    _slow_park(rig)
+    lease.release()  # routine: park first
+    await wait_until(lambda: _parks(rig), 1, what="park sent")
+    await asyncio.sleep(0.5)
+    assert not _closes(rig)  # waiting for the park
+    t1 = time.monotonic()
+    rig.weather.set_safe(False)
+    await wait_until(lambda: _closes(rig), 1, what="close sent")
+    assert _closes(rig)[0] - t1 < 0.5
+    assert not rig.parked()  # the park (2 s) is not over
+    assert rig.timeline.events("close_without_park_wait")[0].detail["why"].startswith("weather")
+    await wait_until(rig.parked, 3, what="the park finished")
+    assert len(_parks(rig)) == 1
+    assert not any("not confirmed parked" in a for a in rig.supervisor.alarms)
+
+
+async def test_a_stop_ends_a_park_running_alongside_the_close(make_rig):
+    """Stopping the supervisor with a background park still running: it is
+    cancelled and waited for, never left behind."""
+    rig = make_rig(safety=SLOW_PARK)
+    await rig.start(sequencer=False)
+    await _open(rig)
+    rig.tel.Unpark()
+    sup = rig.supervisor
+    sup.operator_close("alice", "smoke", emergency=True)
+    await wait_until(lambda: _closes(rig), 1, what="close sent")
+    task = sup._park_task
+    assert task is not None and not task.done()  # waiting for the lease's cleanup
+    await rig.stop()
+    assert task.done() and sup._park_task is None
+    assert rig.timeline.events("supervisor_stop")
 
 
 async def test_a_new_lease_during_park_before_close_is_not_parked_or_closed_on(make_rig):
@@ -415,9 +540,9 @@ async def test_an_operator_emergency_close_waits_for_the_park_too(make_rig):
 
 
 async def test_without_the_interlock_unsafe_weather_closes_on_an_unparked_telescope(make_rig):
-    """The default (park_before_close alone): an emergency closes after
-    park_wait, parked or not -- rain on the optics is worse than an unlikely
-    roof contact."""
+    """The default (park_before_close alone): an emergency closes at once,
+    parked or not -- rain on the optics is worse than an unlikely roof
+    contact."""
     rig = make_rig(safety=dict(park_before_close=True, park_wait=1.0))
     await rig.start(sequencer=False)
     await _open(rig)
@@ -427,9 +552,28 @@ async def test_without_the_interlock_unsafe_weather_closes_on_an_unparked_telesc
     rig.weather.set_safe(False)
     await wait_until(rig.dome_closed, 3)
     assert not rig.parked()
-    # park_wait (cleanup half + parking half) + shutter travel, with slack
-    assert time.monotonic() - t0 < 1.0 + 1.0
+    # no wait for the park: a pass or two + shutter travel, with slack
+    assert time.monotonic() - t0 < 0.5
     assert not rig.timeline.events("close_blocked")
+
+
+async def test_the_interlock_holds_an_unsafe_close_for_a_slow_park(make_rig):
+    """The interlock keeps its semantics: even in rain the close waits until
+    the (slow) park is over, and goes out only then."""
+    rig = make_rig(safety={**INTERLOCK, "park_wait": 6.0})
+    await rig.start(sequencer=False)
+    lease = await _open(rig)
+    rig.tel.Unpark()
+    _slow_park(rig)
+    rig.weather.set_safe(False)
+    await asyncio.wait_for(lease.revoked.wait(), 1)
+    lease.release()
+    await wait_until(lambda: _parks(rig), 1, what="park sent")
+    await asyncio.sleep(1.0)
+    assert not _closes(rig) and rig.dome_open()
+    await wait_until(rig.dome_closed, 4, what="closed once parked")
+    assert _closes(rig)[0] - _parks(rig)[0] >= 2.0
+    assert not rig.timeline.events("close_without_park_wait")
 
 
 async def test_an_operator_emergency_close_is_cleared_once_closed(make_rig):

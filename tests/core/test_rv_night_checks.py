@@ -98,3 +98,39 @@ async def test_the_simulated_night_keeps_its_emergency_log_in_its_own_directory(
         assert EmergencyGate(cfg).latched is None
     finally:
         await night.close()
+
+
+def roof_close(*mount_events: tuple[float, str, str], rain: bool) -> Outcome:
+    """The roof opens at t 1 and closes at t 20 (in the rain from t 19 if
+    ``rain``), with t1 and t2 slewing at t 2 and these mount events."""
+    o = Outcome(
+        out=Path("."),
+        settings=NightSettings(telescopes=("t1", "t2")),
+        timelines={"night": Timeline()},
+    )
+    o.dome_log.extend([(1.0, "OPEN"), (20.0, "CLOSE")])
+    if rain:
+        o.weather.append((19.0, "unsafe"))
+    o.mount_events.extend([(2.0, "t1", "slew"), (2.0, "t2", "slew"), *mount_events])
+    return o
+
+
+def test_a_routine_close_must_follow_every_park():
+    assert (
+        safety_violations(roof_close((10.0, "t1", "park"), (10.0, "t2", "park"), rain=False)) == []
+    )
+    late = roof_close((10.0, "t1", "park"), (21.0, "t2", "park"), rain=False)
+    assert safety_violations(late) == ["CLOSE at 20.00 with t2 not parked (last: slew)"]
+
+
+def test_a_rain_close_goes_out_at_once_and_parks_within_park_wait():
+    """JDE 2026-12-05: an emergency close does not wait for the park, but
+    every telescope must still park, within park_wait after it."""
+    from robofast.testing.rv_night import SIM_PARK_WAIT
+
+    ok = roof_close((19.9, "t1", "park"), (21.0, "t2", "park"), rain=True)
+    assert safety_violations(ok) == []
+    never = roof_close((21.0, "t1", "park"), (20.0 + SIM_PARK_WAIT + 1, "t2", "park"), rain=True)
+    assert safety_violations(never) == [
+        f"CLOSE at 20.00 (rain) with t2 not parked within {SIM_PARK_WAIT:g} s after (last: slew)"
+    ]

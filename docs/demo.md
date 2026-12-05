@@ -149,8 +149,10 @@ prints every check that failed:
 * **safety invariants (as checked by the demo)**: the roof never opens while the weather is unsafe
   or within the reopen hold after it clears; no spectrum starts unless
   every telescope it lists is guiding; in every cleanup, every abort (the
-  spectrograph and the cameras) comes before the first park; every close
-  of the roll-off roof comes after every telescope has finished parking;
+  spectrograph and the cameras) comes before the first park; every
+  routine close of the roll-off roof comes after every telescope has
+  finished parking, and an emergency close (in the rain) goes out at once
+  with every unparked telescope parked within `park_wait` after it;
 * **outputs**: a science sidecar for every spectrum, each with the
   barycentric correction, guide statistics and the flux-weighted midpoint;
   at least one spectrum ended on counts; the biases and darks on the
@@ -373,7 +375,7 @@ real telescope, no autofocus on a real one, the night ended by itself,
 nothing refused by the guard, every slew within the limits and ended
 (one cut short by a telescope error is that error's), the safety
 invariants above (never a spectrum unguided, every abort before a park,
-every park before the roof closes), a sidecar with the barycentric
+every park before a routine close, within `park_wait` of a rain close), a sidecar with the barycentric
 correction for every spectrum, every real frame on disk with the mount's
 pointing within a degree of its target, one night name, every real
 mount not tracking after the end action, and (a real night) every

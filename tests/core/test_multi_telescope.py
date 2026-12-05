@@ -276,7 +276,7 @@ async def test_roll_off_parks_every_telescope_in_parallel_before_closing(make_ri
     await asyncio.wait_for(lease.wait_open(), 5)
     for tel in rig.tels:
         tel.Unpark()
-    rig.weather.set_safe(False)
+    lease.release()  # a routine close (an emergency does not wait: test_safety.py)
     await wait_until(rig.dome_closed, 4)
     assert rig.parked()
     tl = rig.timeline
@@ -286,7 +286,6 @@ async def test_roll_off_parks_every_telescope_in_parallel_before_closing(make_ri
     assert max(e.t for e in parks) < close
     # parallel: the second Park went out before the first telescope had parked (0.3 s)
     assert abs(parks[0].t - parks[1].t) < 0.15
-    lease.release()
 
 
 async def test_roll_off_closes_anyway_when_one_telescope_hangs(make_rig):
@@ -299,10 +298,9 @@ async def test_roll_off_closes_anyway_when_one_telescope_hangs(make_rig):
         tel.Unpark()
     rig.tels[0].hang()
     t0 = time.monotonic()
-    rig.weather.set_safe(False)
+    lease.release()  # a routine close: it waits for the park, bounded
     await wait_until(rig.dome_closed, park_wait + 2)
-    # bounded: half park_wait for the sequencer, half for parking (in parallel)
+    # bounded: half park_wait for parking (the cleanup is over), in parallel
     assert time.monotonic() - t0 < park_wait + 1.0
     assert rig.parked(1) and not rig.parked(0)
     assert any("t1.telescope not confirmed parked" in a for a in rig.supervisor.alarms)
-    lease.release()

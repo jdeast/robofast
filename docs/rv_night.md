@@ -31,7 +31,14 @@ degrees.)
   several in `extra_params.telescopes`), or every telescope with such an
   instrument.
 * It is always guided (`guiding_config.mode` `ON`; `OFF` is refused). Its
-  instrument configs are light, with no `filter` or `port`. KiwiSpec's own
+  instrument configs are light, with no `filter` or `port`. The M3 port a
+  spectrum uses is the telescope's, not the request's: with
+  `"spectrum_port": "fau"` (and a `port_action`) in the enclosure config's
+  telescope entry, every spectrum the telescope leads or joins selects that
+  port before its slew, so an imaging visit that left the M3 on the imager
+  port does not leave the next spectrum without its guide camera and fiber
+  (MINERVA's FAU port; mixed imaging and spectra on one telescope, on-sky
+  prep 2026-12-06). Without it the M3 stays where it is. KiwiSpec's own
   `extra_params` (declared by its instrument type,
   `robofast/devices/kiwispec_instrument.py`): `iodine` (true/false;
   absent: the spectrograph service's default) and `target_counts`

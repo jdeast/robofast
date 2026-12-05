@@ -38,6 +38,11 @@ and optionally:
   Alpaca ``Action`` that selects an M3 port, given the port name as its
   parameter; without it, an observation that names a port fails rather than
   use the wrong one).
+* per telescope, ``spectrum_port``: the M3 port (a ``port_action``
+  parameter, e.g. ``"fau"``) every spectrum it leads or joins is taken
+  through, selected before the slew (needs ``port_action``; without it the
+  M3 stays where it is for spectra; robofast.sequencer, "Filters and M3
+  ports").
 * per telescope, ``calstage``: the TRES front end's calibration stage (an
   Alpaca FilterWheel whose ``Names`` are its positions,
   ``docs/tres_frontend.md``); an observation's ``calstage`` is selected by
@@ -231,6 +236,7 @@ TELESCOPE_KEYS = {
     "filterwheel",
     "calstage",
     "port_action",
+    "spectrum_port",
     "focuser",
     "rotator",
     "autofocus",
@@ -298,6 +304,15 @@ def build_units(
         port_action = entry.get("port_action")
         if port_action is not None and (not isinstance(port_action, str) or not port_action):
             raise ValueError(f"telescope {name!r}: port_action must be a non-empty string")
+        spectrum_port = entry.get("spectrum_port")
+        if spectrum_port is not None:
+            if not isinstance(spectrum_port, str) or not spectrum_port:
+                raise ValueError(f"telescope {name!r}: spectrum_port must be a non-empty string")
+            if port_action is None:
+                raise ValueError(
+                    f"telescope {name!r}: spectrum_port {spectrum_port!r} needs a port_action"
+                    " (the Action that selects an M3 port)"
+                )
         autofocus = None
         if entry.get("autofocus") is not None:
             if "focuser" not in owners:
@@ -375,6 +390,7 @@ def build_units(
                 lamps=lamps_owner,
                 lamp_setup=lamp_setup,
                 port_action=port_action,
+                spectrum_port=spectrum_port,
                 focuser=owners.get("focuser") if autofocus is not None else None,
                 autofocus=autofocus,
                 guider=guider,

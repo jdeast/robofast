@@ -253,8 +253,10 @@ of them, or the one chosen in the dialog), in this order:
    reopen. Not waited for: closing comes first.
 2. **Ask the safety supervisor** (`POST /close` with `"emergency": true`;
    the lease is revoked, the sequencer aborts and parks, the supervisor
-   closes; on a roll-off roof with `park_before_close` it parks the
-   telescopes first, bounded by `park_wait`). On an enclosure with the
+   closes at once; on a roll-off roof with `park_before_close` it parks
+   the telescopes alongside the close, not before it: an emergency close
+   never waits for the park or for `park_wait`, JDE 2026-12-05). On an
+   enclosure with the
    park-before-close interlock (`require_park_before_close`, for a roof
    that can hit an unparked telescope), even this close waits until every
    telescope reports `AtPark` (JDE 2026-11-23): the roof stays open, with a
@@ -322,8 +324,9 @@ network.
 
 ### Emergency close and park-before-close
 
-On a roll-off roof the supervisor parks the telescopes before it closes
-(`park_before_close`). **The dome channel does not wait for parking**: if
+On a roll-off roof the supervisor parks the telescopes when it closes
+(`park_before_close`: before a routine close, alongside an emergency one).
+**The dome channel does not park at all**: if
 the supervisor is not answering, nothing is there to park them, and the
 roof closes over the telescopes wherever they point. The dialog says so.
 Each enclosure chooses with `emergency_close.fallback`:

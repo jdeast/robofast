@@ -476,7 +476,10 @@ slews are not vetted against each other; MEarth North's telescopes can collide.
   alarm (after `park_interlock_escalate`, at once in an emergency); it
   never closes on an unparked telescope (JDE 2026-11-23). The price: a
   telescope that will not park holds the roof open in rain. Without the
-  interlock an emergency closes after `park_wait`, parked or not
+  interlock only a routine close waits for the park: an emergency closes
+  at once and parks alongside (JDE 2026-12-05: "it should try to park
+  before closing, but it should not delay an emergency close"), and an
+  emergency arising during a routine park ends the wait
   (`robofast/safety.py`, "Closing on unparked telescopes").
 - **Collision checking hook.** Before every slew the telescope task asks a
   `SlewGuard` (default: allow). MEarth North's **collision checker** will be
@@ -1104,7 +1107,7 @@ support is often worse. So:
 | evening start | Sun below -6° | `robofast.when` in the sequencer unit (`deploy/`) |
 | `night_rollover_hour` | 12 | `site` key: earlier local times belong to the previous night (every night name; `robofast/clock.py`) |
 | `record_top_n` | 5 | runners-up and rejected candidates recorded per decision |
-| `park_before_close` | off | roll-off roofs: park every telescope (bounded, in parallel) before closing |
+| `park_before_close` | off | roll-off roofs: park every telescope (bounded, in parallel) before a routine close, alongside an emergency one |
 | `park_wait` | 60 s | bound on that park |
 | `require_park_before_close` | off | the park-before-close interlock, for a roof that can hit an unparked telescope: **no close, not even an emergency**, until every telescope reports `AtPark`; a telescope that will not park keeps the enclosure open in rain (needs `park_before_close`) |
 | `park_interlock_escalate` | 300 s | a routine close held back by the interlock this long raises a critical alarm (an emergency one: at once); the enclosure stays open |

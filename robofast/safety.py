@@ -135,10 +135,18 @@ Closing on unparked telescopes
 On a roll-off roof, ``park_before_close`` gives the sequencer's cleanup half
 of ``park_wait`` to park, then parks every telescope itself (in parallel,
 bounded by the other half), then closes -- parked or not: rain on the optics
-is worse than an unlikely roof contact. Some roofs can hit some telescopes,
-though, so ``require_park_before_close`` (per enclosure, default off) adds
-an interlock (JDE 2026-11-02, extended 2026-11-23): **no close of any kind**
-until every telescope under the roof reports ``AtPark`` -- routine (a lease
+is worse than an unlikely roof contact. That wait is for a routine close
+only: it tries to park before closing, but never delays an emergency close
+(JDE 2026-12-05). In an emergency (:meth:`emergency`) the close goes out at
+once and the same park runs alongside it, in the background (bounded by
+``park_wait``, alarming as before on a telescope it cannot confirm parked),
+with a ``close_without_park_wait`` timeline event naming the emergency. An
+emergency that arises while a routine close is waiting for its park (rain
+starting mid-park) ends the wait: the close goes out at once and the park
+carries on. Some roofs can hit some telescopes, though, so
+``require_park_before_close`` (per enclosure, default off) adds an interlock
+(JDE 2026-11-02, extended 2026-11-23): **no close of any kind** until every
+telescope under the roof reports ``AtPark`` -- routine (a lease
 released or not renewed, an operator's ``stop``, a mode switch, a duty
 expiring) or emergency (:meth:`emergency`: weather unsafe or unknown, an
 enclosure fault, a shutter error, an operator's EMERGENCY CLOSE, the
@@ -187,7 +195,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from robofast.cancel import stop_tasks
+from robofast.cancel import stop_task, stop_tasks
 from robofast.modes import (
     ModePolicy,
     ModeSet,
@@ -218,6 +226,16 @@ MODE_NOTICE_FOR = 3600.0
 #: A ``ClearFaults`` note starting with this is the supervisor's automatic
 #: clear (the Aqawan server then also refuses an E-stop or a latch itself).
 AUTO_CLEAR_PREFIX = "auto:"
+#: How often a routine close waiting for its park looks for an emergency,
+#: which ends the wait (module doc, "Closing on unparked telescopes").
+_EMERGENCY_POLL = 0.2
+
+
+def _observed(task: asyncio.Task[None]) -> None:
+    """A background park's done callback: its exception (it should have
+    none) is logged, never left unobserved."""
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        log.error("%s ended with %r", task.get_name(), exc)
 
 _ESTOP = re.compile(r"\be[\s_-]?stop|\bemergency[\s_-]?stop", re.IGNORECASE)
 
@@ -583,6 +601,16 @@ class SafetySupervisor:
         self._closing_since: float | None = None
         self._opening_since: float | None = None
         self._parked_for_close = False
+        #: The park before a close (``park_before_close`` without the
+        #: interlock) runs as a task of its own, so an emergency close never
+        #: waits for it; one at a time. ``_park_gen`` counts the resets of
+        #: ``_parked_for_close``: a park that ends after one (the roof closed
+        #: meanwhile) does not count for the next close.
+        self._park_task: asyncio.Task[None] | None = None
+        self._park_gen = 0
+        #: The emergency a close went out on without waiting for its park
+        #: (the ``close_without_park_wait`` event, once per close).
+        self._closed_without_park: str | None = None
         #: The park-before-close interlock (``require_park_before_close``):
         #: an operator's emergency close (why; cleared once closed), and a
         #: routine close held back by unparked telescopes (why, since when,
@@ -1037,6 +1065,7 @@ class SafetySupervisor:
             await asyncio.sleep(min(self.config.poll_interval, 1.0))
         lease = OpenLease(next(self._lease_ids), holder, self.config.lease_ttl)
         self._lease = lease
+        self._stop_park()  # every telescope parked: the park is over, or moot
         self.timeline.event(self.name, "lease_granted", lease=lease.id, holder=holder)
         self._wake.set()
         return lease
@@ -1537,7 +1566,8 @@ class SafetySupervisor:
             if self._closing_since is not None:
                 self.timeline.event(self.name, "enclosure_closed", took=now - self._closing_since)
             self._closing_since = None
-            self._parked_for_close = False
+            self._park_again()
+            self._closed_without_park = None
             self._close_committed = False
             self._fault_escalated = False
             self._emergency_close = None
@@ -1562,19 +1592,22 @@ class SafetySupervisor:
             self._alarm(f"shutter still closing after {cfg.shutter_timeout} s; re-commanding")
             self._closing_since = now
         if cfg.park_before_close and not self._parked_for_close:
-            await self._park_before_close()
+            if cfg.require_park_before_close:
+                await self._park_before_close()  # the interlock: always waits
+            else:
+                await self._park_unless_emergency()
         if (
             cfg.require_park_before_close
             and not self._close_committed
             and not await self._close_interlock_clear()
         ):
-            self._parked_for_close = False  # park again on the next pass
+            self._park_again()  # park again on the next pass
             return
         if not self._close_committed and self._want_open(time.monotonic()):
             # A new lease was granted while we read the shutter or parked
             # (an idle release followed at once by more work): opening is
             # wanted again, so do not close on it; the next pass keeps it open.
-            self._parked_for_close = False
+            self._park_again()
             return
         # Committed: from here until the shutter reads CLOSED no lease is
         # granted (request_open). Set with no await since the check above,
@@ -1592,10 +1625,68 @@ class SafetySupervisor:
                 shutter=None if status is None else Shutter(status).name,
             )
 
+    def _park_again(self) -> None:
+        """The next close parks again; a park still running does not count
+        for it."""
+        self._parked_for_close = False
+        self._park_gen += 1
+
+    async def _park_unless_emergency(self) -> None:
+        """``park_before_close`` without the interlock (module doc): a routine
+        close waits for the park (bounded by ``park_wait``); an emergency --
+        one already, or one arising while waiting -- does not: the close goes
+        out at once and the park runs on alongside it."""
+        while not self._parked_for_close:
+            task = self._park_task
+            if task is None or task.done():
+                task = self._park_task = asyncio.create_task(
+                    self._park_in_background(self._park_gen), name=f"{self.name}-park"
+                )
+                task.add_done_callback(_observed)
+            why = self.emergency()
+            if why is not None:
+                if self._closed_without_park is None:
+                    self._closed_without_park = why
+                    log.warning("%s: %s: closing without waiting for the park", self.name, why)
+                    self.timeline.event(
+                        self.name, "close_without_park_wait", why=why, level="warning"
+                    )
+                return
+            # Wait for the park, but look for an emergency every
+            # _EMERGENCY_POLL: one ends the wait (the park carries on).
+            await asyncio.wait([task], timeout=_EMERGENCY_POLL)
+
+    async def _park_in_background(self, gen: int) -> None:
+        """The park of :meth:`_park_unless_emergency`, as a task: never
+        raises (an unexpected error alarms); counts for the close only if
+        no reset came meanwhile."""
+        try:
+            await self._park_all()
+        except Exception as exc:
+            log.exception("%s: park before close", self.name)
+            self._alarm(f"park before close failed: {exc!r}")
+        if gen == self._park_gen:
+            self._parked_for_close = True  # parked or not: close regardless
+
+    def _stop_park(self) -> asyncio.Task[None] | None:
+        """Cancel a park still running (a new lease: its sequencer has the
+        telescopes); the task, for whoever waits for it."""
+        task, self._park_task = self._park_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            self._park_again()
+        return task
+
     async def _park_before_close(self) -> None:
+        """The interlock's park (``require_park_before_close``): as
+        :meth:`_park_all`, waited for whatever the close."""
+        await self._park_all()
+        self._parked_for_close = True
+
+    async def _park_all(self) -> None:
         """Roll-off roofs: give the sequencer's cleanup a bounded chance to
-        park, then park every telescope ourselves (in parallel), then close
-        regardless."""
+        park, then park every telescope ourselves (in parallel); the close
+        goes ahead regardless."""
         cfg = self.config
         lease = self._lease
         if lease is not None and not lease.released.is_set():
@@ -1617,7 +1708,6 @@ class SafetySupervisor:
                 self._alarm(f"{tel.owner.name} not confirmed parked before close: {exc!r}")
 
         await asyncio.gather(*(park(t) for t in self._tels))
-        self._parked_for_close = True
 
     def emergency(self) -> str | None:
         """Why a close now would be an emergency (None: a routine close),
@@ -1874,6 +1964,10 @@ class SafetySupervisor:
                 again = exc
             except Exception as exc:
                 log.error("final CloseShutter failed: %r", exc)
+            try:  # a park still running alongside the close: over now
+                await stop_task(self._stop_park(), self.config.dome_timeout)
+            except asyncio.CancelledError as exc:
+                again = exc
             self.timeline.event(self.name, "supervisor_stop")
             if again is not None:
                 raise again

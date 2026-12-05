@@ -204,6 +204,11 @@ def dispatch_telescopes(entry: dict[str, Any], names: list[str]) -> dict[str, An
     return {n: json.loads(json.dumps(own.get(n) or first)) for n in names}
 
 
+#: The supervisor's ``park_wait`` in the simulated night (the safety
+#: invariants allow a rain close's park this long).
+SIM_PARK_WAIT = 10.0
+
+
 def _recording_telescope(name: str, events: list[tuple[float, str, str]]) -> Any:
     """A fake mount that logs every park, unpark, slew and fault with its
     ``time.monotonic()`` (ground truth for the safety checks)."""
@@ -664,7 +669,7 @@ class SimulatedNight:
             lease_ttl=3.0,
             shutter_timeout=5.0,
             dome_timeout=4.0,
-            park_wait=10.0,
+            park_wait=SIM_PARK_WAIT,
             heartbeat_interval=1.0,
             heartbeat_timeout=10.0,
         )
@@ -1420,20 +1425,36 @@ def safety_violations(o: Outcome) -> list[str]:
                 late.append("spectrograph")
             if late:
                 bad.append(f"{tag} cleanup #{gen}: an abort after a park ({', '.join(late)})")
-    # 4. Every park before close: at each CLOSE command after the roof had
-    #    opened, every mount's last motion was a park, completed.
+    # 4. Every park before a routine close: at each CLOSE command after the
+    #    roof had opened, every mount's last motion was a park, completed. A
+    #    close in the rain (an emergency) does not wait for the park (JDE
+    #    2026-12-05: "it should try to park before closing, but it should not
+    #    delay an emergency close"): there every mount not parking by then
+    #    must park within park_wait after it.
     opened = False
     for t, c in o.dome_log:
         if c.startswith("OPEN"):
             opened = True
         if c.startswith("CLOSE") and opened:
+            emergency = any(a <= t < b for a, b in unsafe_spans)
             for name in o.settings.telescopes:
                 last = [
                     e
                     for e in o.mount_events
                     if e[1] == name and e[0] <= t and e[2] != "fault cleared"
                 ]
-                if last and last[-1][2] != "park":
+                if emergency and last and last[-1][2] != "park":
+                    if not any(
+                        e[1] == name and e[2] == "park" and t < e[0] <= t + SIM_PARK_WAIT
+                        for e in o.mount_events
+                    ):
+                        bad.append(
+                            f"{c} at {t:.2f} (rain) with {name} not parked within"
+                            f" {SIM_PARK_WAIT:g} s after (last: {last[-1][2]})"
+                        )
+                elif emergency:
+                    continue  # parked, or parking alongside the close
+                elif last and last[-1][2] != "park":
                     bad.append(f"{c} at {t:.2f} with {name} not parked (last: {last[-1][2]})")
                 elif last and t - last[-1][0] < 0.3:
                     bad.append(f"{c} at {t:.2f} with {name} still parking")

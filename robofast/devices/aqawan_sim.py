@@ -71,6 +71,19 @@ _IAC_DO_TTYPE = bytes([255, 253, 24])
 MODES = ("ok", "hang", "silent", "garble", "slow")
 
 
+def _stamp(text: str, command: str, ts: str) -> str:
+    """Timestamp a reply as MINERVA's real PACs do (seen 2026-12-04):
+    ``Timestamp=<ts>, ...`` first in STATUS; ``Success=TRUE <ts>, ...``;
+    ``Success=FALSE, <reason> <ts>``."""
+    if command == "STATUS":
+        return f"Timestamp={ts}, {text}"
+    if text.startswith("Success=TRUE"):
+        return f"Success=TRUE {ts}" + text[len("Success=TRUE") :]
+    if text.startswith("Success=FALSE"):
+        return f"{text} {ts}"
+    return text
+
+
 @dataclass
 class _Shutter:
     state: str = "CLOSED"
@@ -89,10 +102,13 @@ class AqawanSim:
         open_time: float = 1.0,
         close_time: float = 1.0,
         heartbeat_timeout: float | None = 60.0,
-        settle: float = 0.3,
-        prompt: bool = True,
-        negotiate: bool = True,
+        settle: float = 0.0,
+        prompt: bool = False,
+        negotiate: bool = False,
         echo: bool = False,
+        terminal_type_line: bool = False,
+        terminator: str = "",
+        timestamps: bool = True,
         close_order: tuple[int, int] = (1, 2),
         slow_delay: float = 2.0,
     ) -> None:
@@ -102,6 +118,11 @@ class AqawanSim:
         self.open_time, self.close_time = open_time, close_time
         self.heartbeat_timeout = heartbeat_timeout
         self.settle, self.prompt, self.negotiate, self.echo = settle, prompt, negotiate, echo
+        self.terminal_type_line, self.terminator, self.timestamps = (
+            terminal_type_line,
+            terminator,
+            timestamps,
+        )
         self.close_order = close_order
         self.slow_delay = slow_delay
         self._lock = threading.RLock()
@@ -363,8 +384,11 @@ class AqawanSim:
 
     # -- the wire -------------------------------------------------------------------
 
-    def _frame(self, text: str) -> bytes:
-        return (text + ("\r\n\r\n#>" if self.prompt else "\r\n")).encode()
+    def _frame(self, text: str, command: str = "") -> bytes:
+        if self.timestamps:
+            text = _stamp(text, command, time.strftime("%Y/%m/%d,%H:%M:%S"))
+        end = "\r\n\r\n#>" if self.prompt else self.terminator
+        return (text + end).encode()
 
     async def _session(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -385,7 +409,7 @@ class AqawanSim:
                     line = raw.decode("ascii", "replace").strip()
                     if not line:
                         continue
-                    if ttype_at is None:
+                    if ttype_at is None and self.terminal_type_line:
                         ttype_at = time.monotonic()
                         if self.prompt:
                             writer.write(b"\r\n#>")
@@ -393,7 +417,7 @@ class AqawanSim:
                     if line.startswith("SIM "):
                         writer.write(self._frame(self._control(line.split()[1:])))
                         continue
-                    if time.monotonic() - ttype_at < self.settle:
+                    if ttype_at is not None and time.monotonic() - ttype_at < self.settle:
                         with self._lock:
                             self.dropped += 1
                         continue
@@ -410,7 +434,7 @@ class AqawanSim:
                     reply = self.execute(line)
                     if mode == "garble" and line == "STATUS":
                         reply = reply[: len(reply) * 2 // 5]
-                    writer.write(self._frame(reply))
+                    writer.write(self._frame(reply, line))
                     await writer.drain()
         except (ConnectionError, asyncio.CancelledError):
             pass

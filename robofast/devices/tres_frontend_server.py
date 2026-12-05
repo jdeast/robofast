@@ -223,6 +223,10 @@ class Job:
     target: float | None
     started: float
     seen_moving: bool = False
+    # When the controller took the command (MOV/FNL returned). A snapshot
+    # whose reads began before then shows the stage as it was before the
+    # command, not the job's outcome, and is not judged against it.
+    sent: float | None = None
 
 
 class Calstage:
@@ -277,6 +281,8 @@ class Calstage:
         job = self.job
         if job is None:
             return
+        if job.sent is None or snap.at < job.sent:
+            return
         cfg = self.config
         elapsed = time.monotonic() - job.started
         if snap.moving:
@@ -299,7 +305,7 @@ class Calstage:
         if done:
             self.job = None
             log.info("calstage: %s complete after %.1f s", job.kind, elapsed)
-        elif job.seen_moving or elapsed > cfg.start_grace:
+        elif job.seen_moving or time.monotonic() - job.sent > cfg.start_grace:
             self.job = None
             self.fault = why
             log.error("calstage: %s", why)
@@ -352,9 +358,10 @@ class Calstage:
             await self.axis.servo_on()
         log.info("calstage: move %.3f -> %.3f mm", snap.position, mm)
         self.fault = None
-        self.job = Job("move", float(mm), time.monotonic())
+        self.job = job = Job("move", float(mm), time.monotonic())
         try:
             await self.axis.move(mm)
+            job.sent = time.monotonic()
         except BaseException:
             self.job = None
             raise
@@ -377,9 +384,10 @@ class Calstage:
             await self.axis.servo_on()
         log.warning("calstage: reference move to the negative limit (FNL)")
         self.fault = None
-        self.job = Job("reference", None, time.monotonic())
+        self.job = job = Job("reference", None, time.monotonic())
         try:
             await self.axis.reference_negative()
+            job.sent = time.monotonic()
         except BaseException:
             self.job = None
             raise

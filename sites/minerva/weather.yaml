@@ -17,10 +17,10 @@
 # Sources (JDE 2026-10-31): the site Redis server is the required primary;
 # the ridge page and the cloud page are advisory backups (an "unsafe" from
 # them still closes; a failed or stale page does not). Rain is evaluated
-# everywhere but enforced nowhere yet: WXT-based rain (Redis and ridge) and
-# the cloud page's MEarth 998 rain sentinel are all shadow-only (reported as
-# "would close", IsSafe unaffected) until validated (enforce_rain; the 998
-# sentinel: JDE 2026-10-31).
+# everywhere. It is ENFORCED from the Redis WXT510 counters and intensity
+# (JDE 2026-11-23, see the redis source); the ridge page's WXT rain and the
+# MEarth 998 rain sentinel (cloud page and Redis m_bolt) stay shadow-only
+# (reported as "would close", IsSafe unaffected; 998: JDE 2026-10-31).
 
 # The site's own source types (minerva.ridge, minerva.sky_temps): a plug-in
 # shipped with robofast, loaded because it is listed here (docs/plugins.md).
@@ -60,7 +60,37 @@ sources:
     timestamps:          # the other timestamp keys and their staleness (s)
       boltwood_time: 300
       mbolt_time: 300
-    enforce_rain: false  # ACTION: validate the false-positive rate first
+    # RAIN IS ENFORCED (JDE 2026-11-23: "All 3 and enforce rain"): counter
+    # and intensity rain from this source make IsSafe false for rain_hold.
+    # Evidence: a replay of 11 years of the legacy weather log (2015-06 ..
+    # 2026-11, about 8.4 years of minute data, 1,054 rain episodes) through
+    # these rules, plus the 2-week shadow run (2026-10-31 .. 11-14):
+    #   - Rain onset is often dry: in 156 night episodes (~18 a year) the
+    #     WXT caught rain while the humidity limit still allowed open, and
+    #     in 98 of them humidity never reached its close limit at all.
+    #   - Intensity > 0 ungated gave 152 dry night false triggers over the
+    #     record; gated (humidity >= 75 % or 3 polls in a row) 1. The cost:
+    #     33 of the 1,054 episodes missed, all drizzle <= 0.56 mm. Wind does
+    #     make dry ticks (~12x the calm rate above 35 mph); the gate cut
+    #     wind-driven night triggers from 53 to 10. No gust gate: real
+    #     monsoon cells arrive with gust fronts.
+    #   - The station sometimes restores an old counter value and jumps back
+    #     (+131..+1547 mm in one poll, e.g. 2024-07-18, 2023-09-29): 15
+    #     false holds, all removed by max_step 5 mm, no real rain lost.
+    #   - 2021-02-25 .. 03-01 the WXT counted ~170 mm over 2 days at 9-34 %
+    #     humidity (a sensor fault): rain_fault_alarm flags such holds.
+    enforce_rain: true
+    # The MEarth 998 sentinel (m_bolt below) stays shadow-only (JDE
+    # 2026-10-31): it misses most rain and flags fog and dry spells.
+    enforce_rain_values: false
+    rain_rate_gate:
+      humidity_field: humidity
+      humidity: 75        # % : at or above it, one poll of intensity > 0 is rain
+      consecutive: 3      # else intensity > 0 in 3 polls in a row (60 s polls)
+    rain_fault_alarm:     # an alarm for a human; the hold is never lifted
+      humidity_field: humidity
+      after: 7200         # s of enforced rain hold ...
+      humidity_below: 40  # ... with humidity below this (%) the whole time
     # key -> field mapping. Values match the ridge page at the same moment
     # (temperature 8.7, humidity 100, pressure 22.69 vs 22.68 inHg,
     # rain_current = wxt510Rain 137.91, rain = totalRain 2240.33): the same
@@ -94,8 +124,8 @@ sources:
       # limit instead of falling back to Aurora.
       # m_bolt 998 is MEarth's rain flag (legacy oktoopen: "MearthCloud
       # reports 998.0 when it's raining"): a rain sentinel under this
-      # source's enforce_rain (shadow-only, JDE 2026-10-31), never a sky
-      # value (it failed the sky limit as "998 > -40", enforcing it).
+      # source's enforce_rain_values (false: shadow-only, JDE 2026-10-31),
+      # never a sky value (it failed the sky limit as "998 > -40", enforcing it).
       mearth:         {key: m_bolt, time: mbolt_time, missing_values: [0.0, -999.9],
                        rain_values: [998.0]}
       boltwood:       {key: boltwood, time: boltwood_time, missing_values: [0.0]}
@@ -139,12 +169,16 @@ sources:
       mearth: {enabled: true, field: sky_limit, side: high,
                open_offset: -2.0, close_offset: 0.0, range: [-100.0, 10.0]}
     rain_rates:
-      # Rain while the WXT intensity is above 0 (any rain).
+      # Rain while the WXT intensity is above 0 (any rain), gated by
+      # rain_rate_gate above.
       rain_intensity: 0.0
       hail_intensity: 0.0
     rain_counters:
-      rain_wxt:   {window: 600, threshold: 0.1}
-      rain_total: {window: 600, threshold: 0.1}
+      # >= 0.1 mm within 600 s (10 ticks at today's 0.01 mm resolution). A
+      # rise above max_step mm between two polls is a counter glitch (a new
+      # baseline, logged as a warning), not rain.
+      rain_wxt:   {window: 600, threshold: 0.1, max_step: 5.0}
+      rain_total: {window: 600, threshold: 0.1, max_step: 5.0}
 
   ridge:
     type: minerva.ridge
@@ -154,7 +188,7 @@ sources:
     # Advisory backup since 2026-10-31: its limits still close the roof,
     # but a failed or stale page does not.
     required: false
-    enforce_rain: false  # the same WXT510 as Redis
+    enforce_rain: false  # the same WXT510 as Redis: enforced there, shadow here
     # legacy limits['date']: utcnow() - 5 min (but frozen at startup there)
     stale_after: 300
     timeout: 10
@@ -178,8 +212,9 @@ sources:
       # `window` seconds of data time. A decrease is a counter reset.
       # Units: wxt510Rain in mm (plotweather.py); totalRain unverified (mm
       # assumed). Legacy disabled wxt510Rain-based rain detection because the
-      # WXT510 impact sensor "can be triggered by wind"; tune the threshold
-      # in shadow mode before relying on it.
+      # WXT510 impact sensor "can be triggered by wind". Shadow-only here
+      # (the Redis source enforces the same sensor); max_step defaults to
+      # 5 mm (the counter glitch guard, see the Redis source).
       wxt510Rain: {window: 600, threshold: 0.1}
       totalRain:  {window: 600, threshold: 0.1}
 

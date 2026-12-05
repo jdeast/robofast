@@ -43,15 +43,18 @@ async def test_no_lease_without_an_operator_on_duty(make_rig):
     with pytest.raises(RecoveryRefused, match="not on duty"):
         sup.duty_renew("alice")
     sup.duty_on("alice", "observing tonight")
-    lease = await asyncio.wait_for(sup.request_open("seq"), 2)
+    console = _console(sup, "alice")
+    lease = await asyncio.wait_for(sup.request_open("seq"), 3)
     renewer = asyncio.create_task(_renew(lease))
     try:
         await asyncio.wait_for(lease.wait_open(), 3)
         assert sup.status()["duty"]["on_duty"] == "alice"
         # Going off duty closes an attended-only enclosure at once.
+        console.cancel()
         sup.duty_off("alice", "going home")
         await asyncio.wait_for(lease.revoked.wait(), 1)
     finally:
+        console.cancel()
         renewer.cancel()
     assert "off duty" in lease.revoke_reason
     await wait_until(rig.dome_closed, 3, what="closed after off duty")
@@ -63,22 +66,16 @@ async def test_duty_expiry_alarms_then_closes(make_rig):
     await rig.start(sequencer=False)
     sup = rig.supervisor
     sup.duty_on("alice", "observing")
+    console = _console(sup, "alice")
     lease = await asyncio.wait_for(sup.request_open("seq"), 3)
-
-    async def renew_lease() -> None:
-        while True:
-            lease.renew()
-            await asyncio.sleep(0.1)
-
-    renewer = asyncio.create_task(renew_lease())
+    renewer = asyncio.create_task(_renew(lease))
     try:
         await asyncio.wait_for(lease.wait_open(), 3)
         # Renewed by the console: stays open past the ttl.
-        for _ in range(4):
-            await asyncio.sleep(0.3)
-            sup.duty_renew("alice")
+        await asyncio.sleep(1.2)
         assert rig.dome_open() and not sup.critical()
         # The console stops renewing: a critical alarm after duty_ttl ...
+        console.cancel()
         await wait_until(lambda: sup.critical(), 2, what="duty expiry alarm")
         assert "not renewed" in sup.critical()[0]
         assert rig.timeline.events("duty_expired")
@@ -90,6 +87,7 @@ async def test_duty_expiry_alarms_then_closes(make_rig):
         with pytest.raises(LeaseRevoked):
             lease.renew()
     finally:
+        console.cancel()
         renewer.cancel()
     lease.release()
     # No new lease until someone is on duty (again).
@@ -97,7 +95,11 @@ async def test_duty_expiry_alarms_then_closes(make_rig):
         await asyncio.wait_for(sup.request_open("seq"), 0.5)
     sup.duty_renew("alice")  # a late renewal brings the duty back
     assert not sup.critical()
-    await asyncio.wait_for(sup.request_open("seq"), 3)
+    console = _console(sup, "alice")
+    try:
+        await asyncio.wait_for(sup.request_open("seq"), 3)
+    finally:
+        console.cancel()
 
 
 async def test_a_late_renewal_within_the_grace_keeps_it_open(make_rig):
@@ -105,16 +107,19 @@ async def test_a_late_renewal_within_the_grace_keeps_it_open(make_rig):
     await rig.start(sequencer=False)
     sup = rig.supervisor
     sup.duty_on("alice", "observing")
+    console = _console(sup, "alice")
     lease = await asyncio.wait_for(sup.request_open("seq"), 3)
     renewer = asyncio.create_task(_renew(lease))
     try:
         await asyncio.wait_for(lease.wait_open(), 3)
+        console.cancel()
         await wait_until(lambda: sup.critical(), 2, what="duty expiry alarm")
         sup.duty_renew("alice")
         assert not sup.critical() and rig.timeline.events("duty_renewed_late")
         await asyncio.sleep(0.5)
         assert lease.live and rig.dome_open()
     finally:
+        console.cancel()
         renewer.cancel()
         lease.release()
 
@@ -123,6 +128,22 @@ async def _renew(lease) -> None:
     while True:
         lease.renew()
         await asyncio.sleep(0.1)
+
+
+def _console(sup, who: str) -> asyncio.Task:
+    """The observer console renewing duty every 0.1 s, as the real one does
+    on its own schedule. The 0.6 s duty_ttl is short so the tests are fast;
+    without this, a loaded machine (the 4-core gateway running every tier,
+    2026-11-24) let duty lapse before the lease was granted or the dome had
+    opened, and request_open timed out. Cancel it where a test means the
+    console to stop."""
+
+    async def renew() -> None:
+        while True:
+            sup.duty_renew(who)
+            await asyncio.sleep(0.1)
+
+    return asyncio.create_task(renew())
 
 
 async def test_unattended_enclosures_are_unaffected(make_rig):

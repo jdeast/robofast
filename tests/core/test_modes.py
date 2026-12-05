@@ -402,7 +402,7 @@ async def test_shadow_does_not_close_when_the_first_read_lands_inside_the_grace(
 async def test_shadow_acts_only_on_the_enforced_verdict(make_rig):
     # Inputs under validation (a source with enforce_rain false, an advisory
     # source failing) never move the bridge's IsSafe nor its freshness
-    # (test_weather_redis.py: test_rain_is_shadow_only_by_default,
+    # (test_weather_redis.py: test_shadow_rain_is_reported_not_enforced,
     # test_missing_rain_data_only_matters_when_enforced). So an enforced
     # verdict that stays safe and fresh, however long, never makes shadow
     # close -- well past the grace and many staleness bounds.

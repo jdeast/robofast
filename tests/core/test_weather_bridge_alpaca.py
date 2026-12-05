@@ -211,3 +211,83 @@ async def test_supervisor_closes_when_the_bridge_reports_unsafe(site):
             await asyncio.wait_for(task, 5)
         for o in owners:
             o.close()
+
+
+async def test_enforced_rain_closes_the_roof_and_keeps_it_closed(site):
+    """Rain is enforced (JDE 2026-11-23): the Redis WXT510 counter rising in
+    dry air (30 %, no other limit near) makes the bridge unsafe, the
+    supervisor closes, and once the rain has stopped the rain hold (1 h,
+    shipped) keeps it closed: a new open request is not granted."""
+    redis, _pages, state, server, _bridge = site
+    tl = Timeline()
+    dome = FakeDome()
+    owners = [
+        DeviceOwner(
+            "dome", lambda: dome, tl, default_timeout=0.5, privileged_members=ENCLOSURE_MEMBERS
+        ),
+        alpaca_owner("safetymonitor", "safetymonitor", server.address, tl, default_timeout=0.5),
+        alpaca_owner(
+            "observingconditions", "observingconditions", server.address, tl, default_timeout=0.5
+        ),
+    ]
+    sup = SafetySupervisor(
+        "safety",
+        dome=owners[0],
+        safety_monitor=owners[1],
+        observing_conditions=owners[2],
+        timeline=tl,
+        config=SafetyConfig(
+            allow_unattended_without_watchdog=True,
+            poll_interval=0.05,
+            read_timeout=0.5,
+            stale_after=2.0,
+            reopen_hold=0.3,
+            lease_ttl=2.0,
+            dome_timeout=0.5,
+        ),
+    )
+    task = asyncio.create_task(sup.run())
+    renewer = None
+    try:
+        lease = await asyncio.wait_for(sup.request_open("observer"), 5)
+
+        async def renew(lease) -> None:
+            while lease.live:
+                lease.renew()
+                await asyncio.sleep(0.1)
+
+        renewer = asyncio.create_task(renew(lease))
+        await asyncio.wait_for(lease.wait_open(), 5)
+        assert dome.state() == 0
+        db = redis.dbs[7]
+        assert float(db["humidity"]) == 30.0
+
+        # +0.12 mm on the WXT counter: rain, though the air is dry.
+        redis.dbs[7] = {**db, "rain_current": f"{float(db['rain_current']) + 0.12:.2f}"}
+        await wait_until(lambda: dome.state() == 1, 5, what="dome closed for rain")
+        assert lease.revoked.is_set()
+        assert "IsSafe=False" in lease.revoke_reason
+        assert "rain: redis.rain_wxt +0.12" in json.dumps(state.status)
+        renewer.cancel()
+        lease.release()
+
+        # The rain has stopped (the counter stays put), but the hold keeps
+        # the bridge unsafe: a new open request is not granted (2 s: many
+        # bridge polls and several reopen holds), and the roof stays shut.
+        again = asyncio.create_task(sup.request_open("observer"))
+        await asyncio.sleep(2.0)
+        assert not again.done()
+        assert dome.state() == 1
+        assert not sup.open_allowed() and not state.is_safe()
+        assert "rain: redis.rain_wxt +0.12" in json.dumps(state.status)
+        again.cancel()
+        with contextlib.suppress(BaseException):
+            await again
+    finally:
+        if renewer is not None:
+            renewer.cancel()
+        task.cancel()
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(task, 5)
+        for o in owners:
+            o.close()

@@ -501,6 +501,7 @@ function render(doc) {
     if (b && b.reachable) {
       if ((b.would_close || []).length) parts.push(h("p", {class: "warn"}, "would close: " + b.would_close.join("; ")));
       if (b.rain_until) parts.push(h("p", {class: "warn"}, "rain hold until " + b.rain_until));
+      for (const a of b.alarms || []) parts.push(h("p", {class: "warn"}, "alarm: " + a));
       for (const [sn, s] of Object.entries(b.sources || {})) {
         parts.push(h("div", {class: "card"}, h("strong", {}, sn), " ",
           s.shadow ? h("span", {class: "dim"}, "(shadow: logged, not in the verdict) ") : null,

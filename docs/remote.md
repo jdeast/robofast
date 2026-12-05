@@ -49,6 +49,7 @@ the site network; prefer the hop.
 | 7141 / 7142 | T1 / T2 PWI4 HTTP (8220, the PC's loopback: second hop, above) | `t1_pwi4.json`, `t2_pwi4.json` | T1: PWI4 4.1.6 installed; T2: not installed |
 | 7151 / 7152 | T1 / T2 ASCOM Remote (Alpaca: cameras, the PC's loopback 11111) | `aqawan1.json` cameras | installed (6.7.1, 32-bit server): camera 0 = science camera, 1 = ZWO; T2 filterwheel 0 |
 | 7161 / 7162 | T1 / T2 PDU through `scripts/snmp_relay.py` on the gateway (below) | `t1_pdu.json`, `t2_pdu.json` | relay: start it for the session |
+| 7179 | the site Redis (`starlord`, 192.33.141.47:6379, db 7: the ridge weather) | the weather bridge: a copy of `sites/minerva/weather.yaml` with the redis `url` `redis://127.0.0.1:7179/7` | read-only (the bridge sends only SELECT and MGET); its own ssh, so the control tunnel never restarts for it |
 
 Check what is forwarded before starting anything: `ss -ltn | grep ':71'`.
 
@@ -163,7 +164,13 @@ carries on with whatever it was last told.
 
 1. Weather bridge: `robofast-weather-bridge --config sites/minerva/weather.yaml`
    (off-site, sources it cannot reach read as unknown, so the weather is
-   unsafe and nothing opens).
+   unsafe and nothing opens). The required source, the site Redis, is not
+   reachable from off site: forward it (7179 above, through the gateway
+   as a plain `-L`, in an ssh of its own) and point a copy of the config's
+   redis `url` at `redis://127.0.0.1:7179/7`. If that ssh drops, Redis
+   reads unknown and the bridge reports unsafe: the roof closes. Rain is
+   enforced from Redis (`docs/weather_bridge.md`, Rain). The SAO pages
+   (ridge, cloud) are public HTTP and advisory.
 2. Aqawan: the shadow server, then (only per the caution) the control one.
 3. Telescope servers: `robofast-pwi-server` for T1 and T2 (PWI2 now, PWI4
    once installed: one or the other per telescope, never both).

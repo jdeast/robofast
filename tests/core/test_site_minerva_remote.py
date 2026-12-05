@@ -25,7 +25,7 @@ from robofast.timeline import Timeline
 REMOTE = Path(__file__).resolve().parents[2] / "sites" / "minerva" / "remote"
 
 #: The tunnel plan's localhost ports (docs/remote.md).
-TUNNEL_PORTS = {7100, 7101, 7102, 7141, 7142, 7151, 7152, 7162}
+TUNNEL_PORTS = {7100, 7101, 7102, 7141, 7142, 7151, 7152, 7162, 7179}
 
 
 def _json(name: str) -> dict:

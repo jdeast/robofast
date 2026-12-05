@@ -159,6 +159,12 @@ class NightSettings:
     #: weather lasts after the roof is shut.
     reopen_hold: float = 4.0
     bad_weather: float = 2.0
+    #: The bad weather is rain in dry air (the site Redis WXT510 counter
+    #: rising at 30 % humidity: enforced rain, JDE 2026-11-23). The bridge's
+    #: rain hold (shipped: 1 h) and its counter window (shipped: 600 s of
+    #: data time), shortened for the demo.
+    rain_hold: float = 5.0
+    rain_window: float = 3.0
     #: Bad weather arrives during this spectrum (counted from the night's start).
     weather_during_spectrum: int = 2
     #: How long the faulted telescope's mount (:func:`roles`) stays
@@ -292,6 +298,7 @@ class Outcome:
     t_start: float = 0.0
     t_end: float = 0.0
     reopen_hold: float = 0.0
+    rain_hold: float = 0.0
     errors: list[str] = field(default_factory=list)
     #: What the observer console answered during the night (endpoint -> facts).
     console: dict[str, Any] = field(default_factory=dict)
@@ -314,7 +321,9 @@ class SimulatedNight:
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
         self.s = settings or NightSettings()
-        self.outcome = Outcome(self.out, self.s, reopen_hold=self.s.reopen_hold)
+        self.outcome = Outcome(
+            self.out, self.s, reopen_hold=self.s.reopen_hold, rain_hold=self.s.rain_hold
+        )
         self.services: list[Service] = []
         self._bridge_address: str | None = None
         self.telescopes: dict[str, Telescope] = {}
@@ -388,8 +397,10 @@ class SimulatedNight:
             poll_interval=0.2,
             evaluate_interval=0.1,
             server_stale_after=3.0,
-            rain_hold=5.0,
+            rain_hold=self.s.rain_hold,
         )
+        for rule in raw["sources"]["redis"]["rain_counters"].values():
+            rule["window"] = self.s.rain_window
         path = self.out / "weather_bridge.json"
         path.write_text(json.dumps(raw, indent=1, default=str))
         self.bridge = Service(
@@ -415,12 +426,22 @@ class SimulatedNight:
         return self._bridge_address
 
     def set_weather(self, safe: bool) -> None:
+        """Bad weather is rain in dry air: the WXT510 counters rise 0.2 mm and
+        its intensity reads 1.2 mm/h at 30 % humidity, so only the enforced
+        rain rules (Redis) make it unsafe; good weather stops the rain (the
+        counters stay put). The bridge's rain hold then keeps it unsafe."""
         db = dict(self.redis.feed.dbs[7])
-        db["humidity"] = "30.0" if safe else "95.0"
+        ridge = self.pages.feed.ridge
+        if not safe:
+            for key, page_key in (("rain_current", "wxt510Rain"), ("rain", "totalRain")):
+                db[key] = f"{float(db[key]) + 0.2:.2f}"
+                if page_key in ridge:
+                    ridge[page_key] = float(ridge[page_key]) + 0.2
+        db["rain_intensity"] = "0.0" if safe else "1.2"
+        db["humidity"] = "30.0"
         self.redis.feed.dbs[7] = db
-        self.pages.feed.ridge["outsideHumidity"] = 30.0 if safe else 95.0
         self.outcome.weather.append((time.monotonic(), "safe" if safe else "unsafe"))
-        self._note(f"weather {'safe' if safe else 'UNSAFE (humidity 95 %)'}")
+        self._note(f"weather {'safe (rain stopped)' if safe else 'UNSAFE (rain, 30 % humidity)'}")
 
     def _start_aqawan(self) -> None:
         self.aqawan_sim = AqawanSim(
@@ -1341,14 +1362,15 @@ def safety_violations(o: Outcome) -> list[str]:
     close."""
     bad = []
     # 1. Never open while unsafe: no OPEN between bad weather and the end
-    #    of the reopen hold after it cleared.
+    #    of the reopen hold after it cleared. The bad weather is rain: the
+    #    bridge holds it at least rain_hold from its start (enforced rain).
     unsafe_spans = []
     t_bad = None
     for t, state in o.weather:
         if state == "unsafe" and t_bad is None:
             t_bad = t
         elif state == "safe" and t_bad is not None:
-            unsafe_spans.append((t_bad, t + o.reopen_hold))
+            unsafe_spans.append((t_bad, max(t, t_bad + o.rain_hold) + o.reopen_hold))
             t_bad = None
     if t_bad is not None:
         unsafe_spans.append((t_bad, float("inf")))

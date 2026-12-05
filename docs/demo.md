@@ -59,11 +59,13 @@ run in real seconds, shortened. The whole night is `n20261109` everywhere.
    KiwiSpec service, which sums it into each spectrum's flux-weighted
    midpoint. One target ends on those FAU counts. Each raw file is made
    legal FITS in place, verified (`docs/kiwispec.md`, "The raw file").
-5. **Bad weather** during the second spectrum: humidity goes to 95 %, the
+5. **Bad weather** during the second spectrum: rain in dry air (the site
+   Redis WXT510 counter rises at 30 % humidity; rain is enforced), the
    bridge reports unsafe, and the supervisor revokes the lease. The
    sequencer aborts the spectrum, stops the guiders and parks. The
-   supervisor closes the roof once the telescopes are parked. The weather
-   clears, the reopen hold passes, the roof reopens, and the interrupted
+   supervisor closes the roof once the telescopes are parked. The rain
+   stops, the bridge's rain hold and then the reopen hold pass (both
+   shortened for the demo), the roof reopens, and the interrupted
    target is observed again.
 6. **A ToO** (a `SPECTRUM` request group with a `too` entry) is dropped
    into the scheduler's drop box. It is taken next, ahead of every normal

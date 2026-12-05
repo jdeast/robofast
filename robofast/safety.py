@@ -237,6 +237,7 @@ def _observed(task: asyncio.Task[None]) -> None:
     if not task.cancelled() and (exc := task.exception()) is not None:
         log.error("%s ended with %r", task.get_name(), exc)
 
+
 _ESTOP = re.compile(r"\be[\s_-]?stop|\bemergency[\s_-]?stop", re.IGNORECASE)
 
 

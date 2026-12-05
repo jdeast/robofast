@@ -104,7 +104,9 @@ def roof_close(*mount_events: tuple[float, str, str], rain: bool) -> Outcome:
     """The roof opens at t 1 and closes at t 20 (in the rain from t 19 if
     ``rain``), with t1 and t2 slewing at t 2 and these mount events."""
     o = Outcome(
-        out=Path("."), settings=NightSettings(telescopes=("t1", "t2")), timelines={"night": Timeline()}
+        out=Path("."),
+        settings=NightSettings(telescopes=("t1", "t2")),
+        timelines={"night": Timeline()},
     )
     o.dome_log.extend([(1.0, "OPEN"), (20.0, "CLOSE")])
     if rain:
@@ -114,7 +116,9 @@ def roof_close(*mount_events: tuple[float, str, str], rain: bool) -> Outcome:
 
 
 def test_a_routine_close_must_follow_every_park():
-    assert safety_violations(roof_close((10.0, "t1", "park"), (10.0, "t2", "park"), rain=False)) == []
+    assert (
+        safety_violations(roof_close((10.0, "t1", "park"), (10.0, "t2", "park"), rain=False)) == []
+    )
     late = roof_close((10.0, "t1", "park"), (21.0, "t2", "park"), rain=False)
     assert safety_violations(late) == ["CLOSE at 20.00 with t2 not parked (last: slew)"]
 

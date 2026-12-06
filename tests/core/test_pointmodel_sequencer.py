@@ -143,6 +143,16 @@ async def test_pointing_run_builds_a_model_that_puts_the_next_target_on_the_axis
     assert not rig.timeline.events("telescope_error")
 
 
+def assert_vendor_off_once_per_generation(rig, mount):
+    """The vendor model-off went out exactly once in every generation that
+    slewed through the pointing model, before that generation's first slew."""
+    sent = [e.detail["gen"] for e in rig.timeline.events("vendor_model_off")]
+    slewed = [e.detail["gen"] for e in rig.timeline.events("pointing_applied")]
+    assert sent == sorted(set(slewed)), (sent, slewed)
+    assert mount.actions == [("model_off", "1")] * len(sent)
+    return sent
+
+
 async def test_drift_alarm_reaches_the_status_snapshot(make_rig, tmp_path):
     ra_h, dec = field_now(dec=30.0)
     plan = StaticPlan(
@@ -162,7 +172,10 @@ async def test_drift_alarm_reaches_the_status_snapshot(make_rig, tmp_path):
     model = pm.PointingModel(EQ, latitude=LAT)
     unit.pointing.set_model(BuiltModel(model, "t1", None, {}, 140.0, 0.3, 0.4, 30))
     await run(rig, imaging)
-    assert mount.actions == [("model_off", "1")]
+    # Once per generation, not once per test: on a loaded runner a stale
+    # weather read can revoke the lease and restart the target in a new
+    # generation, which sends it again (by design; see the test below).
+    assert_vendor_off_once_per_generation(rig, mount)
     [text] = unit.alarms
     assert "pointing drift" in text and text.startswith("t1 port None")
     [event] = rig.timeline.events("alarm")
@@ -171,6 +184,57 @@ async def test_drift_alarm_reaches_the_status_snapshot(make_rig, tmp_path):
     assert snap["telescopes"]["t1"]["alarms"] == [text]
     summary = unit.pointing.night_summary()["None"]
     assert summary["alarmed"] and summary["shift"] > 40
+
+
+async def test_regression_20261206_vendor_off_is_resent_once_in_a_restarted_generation(
+    make_rig, tmp_path
+):
+    """CI (pytest 3.14, 2026-12-06): a weather read went stale for > 0.6 s
+    mid-target, the lease was revoked and the target restarted in generation
+    2, which sent the vendor model-off again; the drift test assumed a
+    single generation and failed. The model-off is once per generation by
+    design (docs/pointing_model.md): between generations the telescope is
+    parked and may have been power-cycled by the recovery ladder, which
+    would bring the vendor model back. This forces that restart."""
+    ra_h, dec = field_now(dec=30.0)
+    plan = StaticPlan(
+        [{"name": "field", "ra_hours": ra_h, "dec_deg": dec, "exptime": 0.02, "count": 3}],
+        ["t1"],
+    )
+    rig, unit, mount, _, imaging = sky_rig(
+        make_rig, plan, tmp_path, vendor_off={"action": "model_off", "parameters": "1"}
+    )
+    model = pm.PointingModel(EQ, latitude=LAT)
+    unit.pointing.set_model(BuiltModel(model, "t1", None, {}, 140.0, 0.3, 0.4, 30))
+
+    def seen(what, **detail):
+        return any(
+            all(e.detail.get(k) == v for k, v in detail.items())
+            for e in rig.timeline.events(what)
+        )
+
+    async def interrupt():
+        async def until(what, **detail):
+            while not seen(what, **detail):
+                await asyncio.sleep(0.01)
+
+        await until("exposure_complete", gen=1)
+        rig.weather.set_safe(False)
+        await until("observe_finished", gen=1)
+        rig.weather.set_safe(True)
+
+    weather = asyncio.create_task(interrupt())
+    try:
+        await run(rig, imaging)
+    finally:
+        weather.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await weather
+    assert seen("observe_finished", gen=1, outcome="cancelled")
+    assert seen("observe_finished", gen=2, outcome="complete")
+    assert assert_vendor_off_once_per_generation(rig, mount) == [1, 2]
+    # One slew per generation, so one model-off each (no extra sends).
+    assert len(rig.timeline.events("pointing_applied")) == 2
 
 
 def test_pointing_model_configuration_dispatches():

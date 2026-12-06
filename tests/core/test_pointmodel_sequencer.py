@@ -209,8 +209,7 @@ async def test_regression_20261206_vendor_off_is_resent_once_in_a_restarted_gene
 
     def seen(what, **detail):
         return any(
-            all(e.detail.get(k) == v for k, v in detail.items())
-            for e in rig.timeline.events(what)
+            all(e.detail.get(k) == v for k, v in detail.items()) for e in rig.timeline.events(what)
         )
 
     async def interrupt():

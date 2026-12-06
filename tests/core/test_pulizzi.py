@@ -339,7 +339,9 @@ def test_hardware_needs_the_config_and_the_flag():
     ],
 )
 def test_config_validation(change, error):
-    base = {"outlets": LAMPS, "port": {"type": "sim"}}
+    # Port 0: the "unit name" case binds before it raises, and the default
+    # port may be in use on a machine running a real or simulated unit.
+    base = {"outlets": LAMPS, "port": {"type": "sim"}, "listen": "127.0.0.1:0"}
     with pytest.raises(ValueError, match=error):
         cfg = PulizziConfig.from_dict({**base, **change})
         PulizziServer(cfg).stop()

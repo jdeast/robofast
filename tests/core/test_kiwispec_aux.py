@@ -909,3 +909,63 @@ async def test_aux_server_reopens_the_stage_port_and_stops_the_stage_at_shutdown
         server.stop()
     assert not sim.moving and apt.MOT_MOVE_STOP in sim.commands
     assert server.opened["stage"].closed
+
+
+async def test_serial_url_port_opens_a_real_rfc2217_bridge():
+    """An ``rfc2217://`` URL through pyserial's real RFC 2217 client (the
+    socket:// tests take another path): a loopback RFC 2217 server (pyserial's
+    PortManager over ``loop://``, as the KiwiSpec PC's bridge) must open, and
+    bytes must round-trip. Regression: 2026-12-05 the aux server died at open
+    with ``NotImplementedError: write_timeout is currently not supported``."""
+    import socket
+    import threading
+
+    import serial
+    import serial.rfc2217
+
+    from robofast.devices.serial_url import SerialURLPort
+
+    lsock = socket.socket()
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(1)
+    port = lsock.getsockname()[1]
+    stop = threading.Event()
+
+    def bridge() -> None:
+        conn, _ = lsock.accept()
+        conn.settimeout(0.05)
+        ser = serial.serial_for_url("loop://", timeout=0.05)
+        class _Conn:  # PortManager writes its telnet negotiation with .write()
+            def write(self, data: bytes) -> None:
+                conn.sendall(data)
+
+        mgr = serial.rfc2217.PortManager(ser, _Conn())
+        while not stop.is_set():
+            try:
+                data = conn.recv(1024)
+                if not data:
+                    break
+                ser.write(b"".join(mgr.filter(data)))
+            except TimeoutError:
+                pass
+            out = ser.read(ser.in_waiting or 1)
+            if out:
+                conn.sendall(b"".join(mgr.escape(out)))
+            mgr.check_modem_lines()
+        conn.close()
+
+    t = threading.Thread(target=bridge, daemon=True)
+    t.start()
+    try:
+        p = await asyncio.to_thread(
+            SerialURLPort, f"rfc2217://127.0.0.1:{port}", baud=115200, name="heater"
+        )
+        try:
+            await p.write(b"tact?\r")
+            assert await p.read_until(b"\r", timeout=5) == b"tact?\r"
+        finally:
+            p.close()
+    finally:
+        stop.set()
+        t.join(5)
+        lsock.close()

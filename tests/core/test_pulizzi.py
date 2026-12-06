@@ -339,8 +339,8 @@ def test_hardware_needs_the_config_and_the_flag():
     ],
 )
 def test_config_validation(change, error):
-    # An ephemeral port: the default (127.0.0.1:11170) may be in use where the tests run
-    # (2026-12-06: the MINERVA KiwiSpec aux server); "unit name" is checked after the bind.
+    # Port 0: the "unit name" case binds before it raises, and the default
+    # port may be in use on a machine running a real or simulated unit.
     base = {"outlets": LAMPS, "port": {"type": "sim"}, "listen": "127.0.0.1:0"}
     with pytest.raises(ValueError, match=error):
         cfg = PulizziConfig.from_dict({**base, **change})

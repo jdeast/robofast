@@ -935,6 +935,7 @@ async def test_serial_url_port_opens_a_real_rfc2217_bridge():
         conn, _ = lsock.accept()
         conn.settimeout(0.05)
         ser = serial.serial_for_url("loop://", timeout=0.05)
+
         class _Conn:  # PortManager writes its telnet negotiation with .write()
             def write(self, data: bytes) -> None:
                 conn.sendall(data)

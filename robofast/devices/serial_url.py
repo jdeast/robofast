@@ -222,8 +222,11 @@ class SerialURLPort(_BufferedPort):
         self.name = name or url
         self.url = url
         try:
+            # pyserial's RFC 2217 client refuses any write_timeout (NotImplementedError at open:
+            # the MINERVA KiwiSpec heater bridge, 2026-12-05); its writes go to a TCP socket.
+            wt = None if url.startswith("rfc2217://") else 2.0
             self._ser = serial.serial_for_url(
-                url, baudrate=baud, rtscts=rtscts, timeout=0.05, write_timeout=2.0
+                url, baudrate=baud, rtscts=rtscts, timeout=0.05, write_timeout=wt
             )
         except (serial.SerialException, ValueError, OSError) as exc:
             raise PortError(f"{self.name}: cannot open {url!r}: {exc}") from exc

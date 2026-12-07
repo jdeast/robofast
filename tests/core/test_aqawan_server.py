@@ -40,7 +40,7 @@ from robofast.alpaca_client import (
     NotConnectedException,
     NotImplementedException,
 )
-from robofast.devices.aqawan_pac import HardwareNotAllowed, parse_status
+from robofast.devices.aqawan_pac import HardwareNotAllowed, PACError, parse_status
 from robofast.devices.aqawan_server import (
     CLOSED,
     CLOSING,
@@ -50,6 +50,7 @@ from robofast.devices.aqawan_server import (
     AqawanConfig,
     AqawanServer,
     aggregate,
+    parse_error_names,
 )
 from robofast.devices.aqawan_sim import AqawanSim
 from robofast.lease_client import RemoteSupervisor
@@ -973,5 +974,231 @@ async def test_auto_clear_leaves_an_emergency_close_latch(make_rig):
         with pytest.raises(InvalidOperationException, match="latch"):
             await dome.call("Action", "ClearFaults", f"{AUTO_CLEAR_PREFIX} test")
         assert gate.latched is not None
+    finally:
+        await s.stop()
+
+
+# -- non-critical errors (MINERVA Aqawan 2, 2026-12-07) --------------------------------
+
+#: Aqawan 2's GET_ERRORS reply, verbatim (2026-12-05), garbled time and all.
+AQAWAN2_ERRORS = (
+    "Success=TRUE 2026/12/05,15:43:22, DUPS_TVS 2026/11/25,21:21:3521:21:35,"
+    " SmokeAlarmPower 2026/11/25,21:21:35, PanelFansUnderSpd 2026/11/25,21:21:55,"
+    " PanelFansUnderSpd 2026/11/25,21:22:05, PanelFansUnderSpd 2026/12/02,21:21:27"
+)
+BROKEN = ["SmokeAlarmPower", "PanelFansUnderSpd", "DUPS_TVS"]
+#: Fast re-reads of the GET_ERRORS text for these tests.
+NONCRITICAL = dict(noncritical_errors=BROKEN, errors_refresh=0.2, errors_max_age=2.0)
+
+
+@pytest.mark.parametrize(
+    "text, names",
+    [
+        (AQAWAN2_ERRORS, ("DUPS_TVS", "SmokeAlarmPower", "PanelFansUnderSpd")),
+        ("Success=TRUE, SmokeAlarmPower 2026/11/25,21:21:35", ("SmokeAlarmPower",)),
+        ("Success=TRUE\nDUPS_TVS 2026/11/25,21:21:35\n", ("DUPS_TVS",)),
+        (None, None),
+        ("", None),
+        ("Success=TRUE 2026/12/05,15:43:22", None),  # Error set, but nothing named
+        ("Success=FALSE, Unknown command", None),
+        ("Errors=Motor overload", None),  # not the real PAC's format
+        ("Success=TRUE, Smoke alarm power lost!", None),
+        ("Success=TRUE, DUPS_TVS=1 2026/11/25,21:21:35", None),
+        ("garbage", None),
+    ],
+)
+def test_parse_error_names(text, names):
+    assert parse_error_names(text) == names
+
+
+@pytest.mark.parametrize(
+    "bad, match",
+    [
+        ({"noncritical_errors": "SmokeAlarmPower"}, "list"),
+        ({"noncritical_errors": ["Smoke Alarm"]}, "not a PAC error name"),
+        ({"noncritical_errors": ["EstopActive"]}, "E-stop"),
+        ({"errors_refresh": 60.0, "errors_max_age": 30.0}, "errors_refresh"),
+    ],
+)
+def test_noncritical_errors_config_is_checked(bad, match):
+    base = {"name": "x", "open_order": [1, 2]}
+    with pytest.raises(ValueError, match=match):
+        AqawanConfig.from_dict({**base, **bad})
+    cfg = AqawanConfig.from_dict({**base, "noncritical_errors": BROKEN})
+    assert cfg.noncritical_errors == tuple(BROKEN)
+    assert AqawanConfig.from_dict(base).noncritical_errors == ()
+
+
+def test_aggregate_with_a_noncritical_error():
+    open_error = _status(Shutter1="OPEN", Shutter2="OPEN", Error="TRUE")
+    assert aggregate(open_error, sequence=False, failed=None) == ERROR
+    assert aggregate(open_error, sequence=False, failed=None, errors_ok=True) == OPEN
+    # A Fault is never ignorable, nor a failed sequence.
+    both = _status(Shutter1="OPEN", Shutter2="OPEN", Error="TRUE", Fault="TRUE")
+    assert aggregate(both, sequence=False, failed=None, errors_ok=True) == ERROR
+    assert aggregate(open_error, sequence=False, failed="x", errors_ok=True) == ERROR
+
+
+def test_simulator_lists_errors_like_the_real_pac():
+    sim = AqawanSim()
+    sim.set_errors(["DUPS_TVS", "SmokeAlarmPower"])
+    assert "Error=TRUE" in sim.status_text(0.0)
+    assert parse_error_names(sim.execute("GET_ERRORS")) == ("DUPS_TVS", "SmokeAlarmPower")
+    assert sim.execute("CLEAR_ERRORS").startswith("Success=FALSE, errors still present")
+    assert sim.errors  # not clearable
+    sim.set_errors(["DUPS_TVS"], clearable=True)
+    assert sim.execute("CLEAR_ERRORS") == "Success=TRUE" and not sim.errors
+    assert "Error=FALSE" in sim.status_text(0.0)
+
+
+async def test_open_with_only_noncritical_errors(make_rig):
+    rig = make_rig({"heartbeat_timeout": None}, **NONCRITICAL)
+    rig.sim.set_errors(["DUPS_TVS", "SmokeAlarmPower", "PanelFansUnderSpd"])
+    dome = rig.dome()
+    await dome.call("OpenShutter")
+    await until_status(dome, OPEN, 5)
+    f = json.loads(await dome.call("Action", "Faults", ""))
+    assert f["fault"] is False and f["error"] is True and f["errors_noncritical"] is True
+    assert f["error_names"] == ["DUPS_TVS", "SmokeAlarmPower", "PanelFansUnderSpd"]
+    assert f["estop"] is False
+    # Open, and it stays open (not shutterError) across re-reads of the text.
+    for _ in range(10):
+        assert await dome.get("ShutterStatus") == OPEN
+        await asyncio.sleep(0.1)
+    assert rig.sim.commands().count("GET_ERRORS") >= 2  # re-read while it lasts
+    # A new error, not listed, appears while open: shutterError, as without the key.
+    rig.sim.set_errors(["DUPS_TVS", "SmokeAlarmPower", "MotorOverCurrent"])
+    await until_status(dome, ERROR, 2)
+    f = json.loads(await dome.call("Action", "Faults", ""))
+    assert f["errors_noncritical"] is False and "MotorOverCurrent" in f["error_names"]
+    await dome.call("CloseShutter")
+    await until_status(dome, CLOSED, 5)
+    with pytest.raises(InvalidOperationException, match="Error=True"):
+        await dome.call("OpenShutter")
+    # A Fault is never ignorable, whatever the errors.
+    rig.sim.set_errors(["SmokeAlarmPower"])
+    rig.sim.set_fault("Motor overload", blocks_motion=False)
+    await asyncio.sleep(0.3)
+    with pytest.raises(InvalidOperationException, match="Fault=True"):
+        await dome.call("OpenShutter")
+
+
+async def test_open_refused_with_an_unlisted_error(make_rig):
+    rig = make_rig({"heartbeat_timeout": None}, **NONCRITICAL)
+    rig.sim.set_errors(["SmokeAlarmPower", "EnclTempHigh"])
+    dome = rig.dome()
+    with pytest.raises(InvalidOperationException, match="Error=True"):
+        await dome.call("OpenShutter")
+    assert not any(c.startswith("OPEN") for c in rig.sim.commands())
+
+
+async def test_open_refused_when_the_error_text_is_unavailable(make_rig):
+    rig = make_rig({"heartbeat_timeout": None}, **NONCRITICAL)
+    pac = rig.server.aqawan.pac
+    command = pac.command
+
+    async def no_errors(name, **kw):
+        if name == "GET_ERRORS":
+            raise PACError("PAC GET_ERRORS: no complete reply")
+        return await command(name, **kw)
+
+    pac.command = no_errors
+    rig.sim.set_errors(["SmokeAlarmPower"])
+    dome = rig.dome()
+    with pytest.raises(InvalidOperationException, match="Error=True"):
+        await dome.call("OpenShutter")
+    f = json.loads(await dome.call("Action", "Faults", ""))
+    assert f["error"] is True and f["errors_noncritical"] is False and f["errors"] is None
+    # Unparseable text (not the real PAC's format): critical too.
+    pac.command = command
+    rig.sim.set_errors([])
+    rig.sim.set_error("Smoke alarm power lost!")
+    await asyncio.sleep(0.3)
+    with pytest.raises(InvalidOperationException, match="Error=True"):
+        await dome.call("OpenShutter")
+
+
+async def test_stale_error_text_is_critical(make_rig):
+    rig = make_rig({"heartbeat_timeout": None}, **NONCRITICAL)
+    rig.sim.set_errors(["SmokeAlarmPower"])
+    dome = rig.dome()
+    await dome.call("OpenShutter")
+    await until_status(dome, OPEN, 5)
+    pac = rig.server.aqawan.pac
+    command = pac.command
+
+    async def no_errors(name, **kw):
+        if name == "GET_ERRORS":
+            raise PACError("PAC GET_ERRORS: no complete reply")
+        return await command(name, **kw)
+
+    pac.command = no_errors  # the text is never re-read: it goes stale
+    assert await dome.get("ShutterStatus") == OPEN
+    await until_status(dome, ERROR, NONCRITICAL["errors_max_age"] + 2)
+    pac.command = command
+    await until_status(dome, OPEN, 2)  # read again: non-critical again
+
+
+async def test_without_the_key_every_error_is_critical(make_rig):
+    rig = make_rig({"heartbeat_timeout": None})
+    dome = rig.dome()
+    await dome.call("OpenShutter")
+    await until_status(dome, OPEN, 5)
+    rig.sim.set_errors(["SmokeAlarmPower"])
+    await until_status(dome, ERROR, 2)
+    f = json.loads(await dome.call("Action", "Faults", ""))
+    assert "errors_noncritical" not in f and "error_names" not in f
+    await dome.call("CloseShutter")
+    await until_status(dome, CLOSED, 5)
+    with pytest.raises(InvalidOperationException, match="Error=True"):
+        await dome.call("OpenShutter")
+
+
+async def test_clear_faults_with_noncritical_errors_left(make_rig):
+    """CLEAR_ERRORS is refused while the broken sensors' errors are present
+    (Aqawan 2, 2026-12-07); clearing a real fault must still work."""
+    rig = make_rig({"heartbeat_timeout": None}, **NONCRITICAL)
+    rig.sim.set_errors(["DUPS_TVS", "SmokeAlarmPower"])
+    rig.sim.set_fault("Motor overload")
+    dome = rig.dome()
+    await asyncio.sleep(0.3)
+    reply = await dome.call("Action", "ClearFaults", "jde: test")
+    assert "errors still present" in reply and "non-critical" in reply
+    assert rig.sim.fault is None and rig.sim.errors
+    # Without the key, the refused CLEAR_ERRORS fails the clear (as before).
+    rig2 = make_rig({"heartbeat_timeout": None})
+    rig2.sim.set_errors(["SmokeAlarmPower"])
+    with pytest.raises(DriverException, match="errors still present"):
+        await rig2.dome().call("Action", "ClearFaults", "jde: test")
+
+
+async def test_supervisor_operates_under_noncritical_errors(make_rig):
+    rig = make_rig({"heartbeat_timeout": 2.0}, **NONCRITICAL)
+    rig.sim.set_errors(["DUPS_TVS", "SmokeAlarmPower", "PanelFansUnderSpd"])
+    s = start_supervisor(rig)
+    try:
+        lease = await asyncio.wait_for(s.sup.request_open("tester"), 10)
+
+        async def renew() -> None:
+            while True:
+                lease.renew()
+                await asyncio.sleep(0.2)
+
+        renewer = asyncio.create_task(renew())
+        await asyncio.wait_for(lease.wait_open(), 15)
+        assert rig.sim.open() and s.sup.fault is None
+        status = s.sup.status()
+        assert "SmokeAlarmPower" in (status["enclosure_errors_noncritical"] or "")
+        assert s.timeline.events("enclosure_errors_noncritical")
+        await asyncio.sleep(1.5)  # it stays open
+        assert rig.sim.open() and not lease.revoked.is_set() and s.sup.fault is None
+        assert not any("Error" in a for a in s.sup.alarms)
+        # A new, unlisted error while open: a fault, and the supervisor closes.
+        rig.sim.set_errors(["SmokeAlarmPower", "MotorOverCurrent"])
+        await wait_until(rig.sim.closed, 8, what="closed on a critical error")
+        renewer.cancel()
+        assert lease.revoked.is_set()
+        assert "MotorOverCurrent" in (s.sup.fault or "")
+        assert s.sup.status()["enclosure_errors_noncritical"] is None
     finally:
         await s.stop()

@@ -44,7 +44,8 @@ idempotent, is never re-sent (and the server never sends it).
 ## Faults
 
 - `ShutterStatus` is the position: closed and faulted reads `shutterClosed`.
-  A Fault or Error with a shutter open or part-way open reads `shutterError`.
+  A Fault or (critical) Error with a shutter open or part-way open reads
+  `shutterError`.
   A shutter that is closing still reads `shutterClosing`; the supervisor
   re-commands a close that takes longer than its `shutter_timeout`.
 - `Action("Faults")` is the read-only fault channel: JSON with `fault`,
@@ -62,6 +63,52 @@ idempotent, is never re-sent (and the server never sends it).
   "reason": ...}` (the console's `clear_faults`).
 - The fault channel also says `estop: true` when the PAC's fault or error
   text names an emergency stop (`Estop active`, `E-STOP`, `emergency stop`).
+
+## Non-critical errors
+
+Some PAC errors come from sensors that have been broken for years and
+cannot be cleared. MINERVA's Aqawan 2 (2026-12-07) reports `Fault=FALSE`,
+`Error=TRUE`, with `GET_ERRORS`:
+
+```
+Success=TRUE 2026/12/05,15:43:22, DUPS_TVS 2026/11/25,21:21:3521:21:35, SmokeAlarmPower 2026/11/25,21:21:35, PanelFansUnderSpd 2026/11/25,21:21:55, ...
+```
+
+and refuses `CLEAR_ERRORS` ("errors still present ... DUPS_TVS ...
+SmokeAlarmPower"). JDE: robofast should operate under such errors. The
+server's `noncritical_errors` lists the error names (the tokens of
+`GET_ERRORS`) that do not stop operation:
+
+```json
+"noncritical_errors": ["SmokeAlarmPower", "PanelFansUnderSpd", "DUPS_TVS"]
+```
+
+While the PAC reports Error and every name in its `GET_ERRORS` text is
+listed:
+
+- `OpenShutter` is allowed, an open enclosure reads `shutterOpen` (not
+  `shutterError`), and an open sequence carries on;
+- `Action("Faults")` says `"errors_noncritical": true` and lists
+  `"error_names"`; the supervisor does not count the error as a fault (no
+  alarm, no lease revoked), logs it once per change and shows it as
+  `enclosure_errors_noncritical` in `GET /status`;
+- `ClearFaults` accepts a refused `CLEAR_ERRORS` when only listed errors
+  are left (so clearing a real fault still works).
+
+Everything else is critical, exactly as without the key:
+
+| Case | Why |
+|---|---|
+| any name not in the list | a new or unknown error |
+| no `GET_ERRORS` text (not read yet, or the read failed) | unknown |
+| text older than `errors_max_age` (60 s) | stale; while the Error lasts it is re-read every `errors_refresh` (10 s), and freshly before each open |
+| unparseable text (anything but `Success=TRUE`, dates, times and names) | unknown |
+| a Fault, an E-stop, an emergency close latch | never ignorable; a listed name that mentions an E-stop is refused in the config |
+
+So a new critical error appearing while open reads `shutterError` within
+about `errors_refresh` plus one poll, and the supervisor closes as before.
+The parsing is `parse_error_names` in `aqawan_server.py`; the simulator's
+`set_errors(names, clearable=False)` models such errors.
 
 ## Automatic fault clearing
 

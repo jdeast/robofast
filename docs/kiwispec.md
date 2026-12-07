@@ -582,7 +582,10 @@ atmosphere, and the gauges read correctly. `max_spec_pressure` (default
 0.006 mbar, legacy) is the threshold, and `pressure_alarm` says what a
 pressure above it is: `"alarm"` (default; `/status` `alarms`, so the
 sequencer marks the spectrograph down) or `"warning"` (`/status`
-`warnings` only). MINERVA's example config runs with `"warning"`. The pump
+`warnings` only). MINERVA's example config runs with `"warning"`. Either way,
+each frame taken above the threshold carries its own warning in its job
+result (`spectrograph pressure P mbar > T mbar`), apart from the iodine
+heater's. The pump
 pressure is read for telemetry; it raises nothing. robofast does not
 switch the pump or its valves.
 

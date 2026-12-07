@@ -1154,14 +1154,20 @@ class KiwiSpec:
         max_age = max(2 * self.config.status_interval, 30.0)
         r = self.readings.get("spec_pressure") or {}
         if r.get("ok_at") is not None and time.time() - r["ok_at"] <= max_age:
-            return r["value"]
-        try:
-            value = await self.spec.spec_pressure()
-        except (KiwiSpecError, TimeoutError) as exc:
-            self._record("spec_pressure", error=f"{type(exc).__name__}: {exc}")
-            warnings.append(f"spectrograph pressure unknown ({exc}); header says UNKNOWN")
-            return None
-        self._record("spec_pressure", value)
+            value = r["value"]
+        else:
+            try:
+                value = await self.spec.spec_pressure()
+            except (KiwiSpecError, TimeoutError) as exc:
+                self._record("spec_pressure", error=f"{type(exc).__name__}: {exc}")
+                warnings.append(f"spectrograph pressure unknown ({exc}); header says UNKNOWN")
+                return None
+            self._record("spec_pressure", value)
+        # Its own warning on the frame, apart from the heater's (the frame is
+        # taken either way; /status says whether it is an alarm).
+        limit = self.config.max_spec_pressure
+        if value is not None and value > limit:
+            warnings.append(f"spectrograph pressure {value} mbar > {limit} mbar")
         return value
 
     async def ensure_camera(self) -> None:

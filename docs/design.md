@@ -1103,6 +1103,7 @@ support is often worse. So:
 | `max_consecutive_errors` | 3 | then that telescope gives up for the night and alarms |
 | `plan_timeout` | 30 s | bound on asking the plan for a telescope's next observation |
 | `idle_release_after` | 15 min | every telescope idle this long: park, release the lease, close (section 3.4) |
+| `lease_wait_recheck` | 60 s | while a lease is refused, ask the plan again; no light work left: withdraw the request (a night held closed still ends) |
 | `filter_timeout`, `port_timeout` | 60 s, 60 s | bounds on a filter wheel move and an M3 port selection |
 | evening start | Sun below -6° | `robofast.when` in the sequencer unit (`deploy/`) |
 | `night_rollover_hour` | 12 | `site` key: earlier local times belong to the previous night (every night name; `robofast/clock.py`) |

@@ -98,11 +98,12 @@ in ``tests/core``, the simulator tier, the e2e night). To add one here:
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 import random
 import time
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -115,6 +116,7 @@ from robofast.recovery import RecoveryLadder
 from robofast.spectra import SpectrumRecorder
 from robofast.testing.checks import assert_generations_disjoint
 from robofast.testing.fakes import FakeDeviceError
+from tests.core.test_dispatch import MINERVA
 from tests.core.test_dispatch import NIGHT as MIDNIGHT
 from tests.core.test_dispatch import group, make, too
 from tests.core.test_rv_spectra import (
@@ -937,3 +939,68 @@ async def test_the_spectrograph_server_hangs_mid_night(make_rig, tmp_path):
     assert seqr.spectrograph_down is not None
     assert not [t for t in done if t > downs[1] + 60]
     assert rig.cams[0].exposures_started + rig.cams[1].exposures_started > images
+
+
+#: A site mode that never opens (MINERVA's ``hold``: the supervisor grants no
+#: lease, by design), the plan running as in ``robotic``.
+HOLD = {
+    "mode": "hold",
+    "modes": {
+        "hold": {"open": False, "observe": "plan", "requests": True, "attended_only": False},
+    },
+}
+
+
+async def test_a_night_held_closed_ends_at_the_nights_end(make_rig):
+    """A closed-roof rehearsal on real hardware (robofast 577d2da): both
+    enclosures' supervisors in a mode that never opens (so every lease is
+    refused, one also with a latched E-STOP fault). The night process went
+    into its closed phase at Sun -6 (``closed_idle`` once a minute, the
+    plan's twilight), and at Sun -12 the plan had light work, so it asked for
+    a lease and waited in ``request_open``, refused every 5 s, for 34 h: no
+    timeline event, no end at Sun -12 rising, no morning calibrations.
+
+    Here, at the shipped timings, the night from Sun -6 setting to past Sun
+    -12 rising on MINERVA's site and real sky, with a dispatch plan whose
+    target is up all night and a supervisor that refuses every lease: the
+    sequencer waits for a lease all night (logging it), withdraws the request
+    once the plan is over and returns at Sun -12 rising, cleanly (no operator
+    needed: the morning calibrations run), the enclosure never opened."""
+    from robofast import sky
+
+    start = datetime(2026, 12, 6, 0, 46, 17, tzinfo=UTC)  # Sun -6, setting
+    born = time.monotonic()
+    plan = make(
+        [
+            # Circumpolar at Mt. Hopkins (alt 27-37 deg): light work all night.
+            group("polar", dec=85.0, telescopes=["t1"], exptime=300.0, count=3,
+                  cadence={"min_interval": 0}, max_attempts=10**6),
+        ],
+        clock=lambda: start + timedelta(seconds=time.monotonic() - born),
+    )  # fmt: skip
+    rig = make_rig(safety=SHIPPED_SAFETY, seq=SHIPPED_SEQ, command_timeout=5.0, plan=plan,
+                   modes=HOLD)  # fmt: skip
+    rig.dome._travel = TRAVEL
+    rig.tel._slew_time, rig.tel._park_time = 30.0, 40.0
+    seqr, tl = rig.sequencer, rig.timeline
+    await rig.start()
+    night = rig.tasks[-1]
+    # Sun -12 rising is about 12.4 h after Sun -6 setting in December.
+    done, _ = await asyncio.wait({night}, timeout=14 * 3600.0)
+    end = plan.clock()
+    assert done, f"the night did not end by {end:%H:%M}Z (waiting for a lease?)"
+    night.result()
+    sun_end = sky.sky_now(MINERVA, end)
+    sun_before = sky.sky_now(MINERVA, end - timedelta(seconds=180))
+    assert sun_end.sun_rising and sun_end.sun_alt > -12.0 > sun_before.sun_alt, (
+        f"ended at {end:%H:%M}Z, Sun {sun_end.sun_alt:.1f} deg"
+    )
+    assert not seqr.needs_operator  # exit 0: the morning calibrations run
+    assert tl.events("plan_exhausted", "seq")
+    [withdrawn] = tl.events("lease_request_withdrawn", "seq")
+    assert withdrawn.t > born + 11 * 3600.0
+    # It waited for a lease all night, and said so (not 34 h of silence).
+    waiting = [e.t for e in tl.events("lease_waiting", "seq")]
+    assert len(waiting) > 10 * 60 and max(b - a for a, b in itertools.pairwise(waiting)) < 120
+    assert not tl.events("lease_granted") and rig.dome.opens == 0 and rig.dome_closed()
+    assert rig.supervisor.outstanding() is None

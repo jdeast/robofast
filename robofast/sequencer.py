@@ -130,6 +130,16 @@ observation -- and:
 * when no telescope has anything more tonight, :meth:`Sequencer.run`
   returns.
 
+A lease request waits as long as the supervisor refuses (unsafe weather, a
+latched fault, a mode that never opens). Meanwhile the plan is asked again
+every ``lease_wait_recheck`` (60 s; a ``lease_waiting`` event each time); as
+soon as no telescope has light work (the night is over, or only dark frames
+or idle waits are left), the request is withdrawn (``lease_request_withdrawn``)
+and the closed phase takes over: a night refused every lease still ends at
+the plan's end, cleanly (a closed-roof rehearsal on real hardware waited for
+a lease for 34 h, so the night never ended and its morning calibrations
+never ran).
+
 Dark frames that a plan hands out during an open generation are taken
 there (the enclosure is open for another telescope's light work anyway).
 
@@ -577,7 +587,11 @@ class _LeaderDropped(Exception):
 class LeaseSource(Protocol):
     """Where open leases come from (a supervisor, local or remote)."""
 
-    async def request_open(self, holder: str) -> OpenLease: ...
+    async def request_open(self, holder: str) -> OpenLease:
+        """Wait for a lease. Cancel-safe: a cancelled request leaves no lease
+        outstanding (the sequencer withdraws one when its plan has no light
+        work left)."""
+        ...
 
     async def lease_status(self) -> dict[str, Any] | None:
         """The outstanding lease's :meth:`OpenLease.state`, or None."""
@@ -832,6 +846,10 @@ class SequencerConfig:
     #: the generation (park, release the lease) and wait without a lease
     #: (module doc); None: never.
     idle_release_after: float | None = 900.0
+    #: While a lease is refused (bad weather, a fault, a mode that never
+    #: opens), ask the plan again this often; once no telescope has light
+    #: work, withdraw the request (module doc, "The closed phase").
+    lease_wait_recheck: float = 60.0
     #: Bounds on a filter wheel move and on an M3 port selection.
     filter_timeout: float = 60.0
     port_timeout: float = 60.0
@@ -1554,7 +1572,9 @@ class Sequencer:
                 if self.quarantined:
                     return
                 continue
-            lease = await self.supervisor.request_open(self.name)
+            lease = await self._request_lease()
+            if lease is None:
+                continue  # withdrawn: no light work left (the closed phase decides)
             self.generation += 1
             gen = None
             try:
@@ -1700,6 +1720,54 @@ class Sequencer:
             self._event("closed_idle", seconds=seconds, telescopes=sorted(answers))
             await _wait_any([self.units[n].wake for n in answers], seconds)
         return False
+
+    async def _request_lease(self) -> OpenLease | None:
+        """``request_open``, withdrawn (None) once no telescope has light work
+        (module doc, "The closed phase")."""
+        started = time.monotonic()
+        request = asyncio.ensure_future(self.supervisor.request_open(self.name))
+        try:
+            while True:
+                done, _ = await asyncio.wait({request}, timeout=self.config.lease_wait_recheck)
+                if done:
+                    return request.result()
+                wanted = await self._light_wanted()
+                waited = round(time.monotonic() - started)
+                if request.done():
+                    return request.result()  # granted while the plan was asked
+                if not wanted:
+                    self._event("lease_request_withdrawn", seconds=waited, why="no light work")
+                    break
+                self._event("lease_waiting", seconds=waited, telescopes=wanted)
+        except BaseException:
+            await self._withdraw(request)
+            raise
+        await self._withdraw(request)
+        return None
+
+    async def _withdraw(self, request: asyncio.Future[OpenLease]) -> None:
+        """Cancel a lease request; a lease it was granted anyway is released."""
+        request.cancel()
+        # LeaseSource.request_open is cancel-safe: it ends at once.
+        await asyncio.wait({request}, timeout=self.config.cancel_ack_timeout)
+        if not request.done() or request.cancelled():
+            return
+        if request.exception() is None:
+            lease = request.result()
+            lease.release()
+            self._event("lease_released", lease=lease.id, why="request withdrawn")
+
+    async def _light_wanted(self) -> list[str]:
+        """The telescopes whose plan has light work now (asked as in the
+        closed phase; a plan with no ``peek`` gets its answer back)."""
+        now = time.monotonic()
+        wanted = []
+        for u in self.units.values():
+            if u.active and u.retry_at <= now:
+                answer = await self._peek(u)
+                if isinstance(answer, Observation) and answer.light:
+                    wanted.append(u.name)
+        return wanted
 
     async def _peek(self, unit: TelescopeUnit) -> Observation | Idle | None:
         """What ``unit``'s plan would do now, with no generation running.

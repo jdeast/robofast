@@ -19,7 +19,9 @@ state (so "opened" and "revoked" arrive within a round trip), and a renewer
 that sends a renewal each time the sequencer calls :meth:`RemoteLease.renew`
 -- and only then, so a sequencer that stops renewing still lets the lease
 expire. ``request_open`` itself retries until it gets a lease: a sequencer
-with no supervisor to talk to simply waits, closed.
+with no supervisor to talk to simply waits, closed. It may be cancelled (the
+sequencer withdraws a request once its plan has no light work left): a
+lease the supervisor grants to the poll in flight is then released.
 
 For startup after a crash, :meth:`RemoteSupervisor.lease_status` and
 :meth:`RemoteSupervisor.recover` are the remote forms of the supervisor's own
@@ -81,14 +83,34 @@ class RemoteSupervisor:
         request = uuid.uuid4().hex
         body = {"holder": holder, "wait": self.poll, "request": request}
         while True:
+            call = asyncio.ensure_future(self._call("POST", "/leases", self.poll, json=body))
             try:
-                answer = await self._call("POST", "/leases", self.poll, json=body)
+                answer = await asyncio.shield(call)
+            except asyncio.CancelledError:
+                # Withdrawn (the sequencer's plan has no light work left). The
+                # supervisor may grant this poll after we stop listening, and an
+                # unheld lease would block every new one: see it through and
+                # release whatever it grants.
+                self._spawn(self._release_late_grant(call), f"lease-request-{request}-withdrawn")
+                raise
             except (httpx.HTTPError, SupervisorAPIError, ValueError) as exc:
                 log.warning("%s: no lease from %s: %r", holder, self.url, exc)
                 await asyncio.sleep(self.retry)
                 continue
             if answer.get("granted"):
                 return RemoteLease(self, answer["lease"])
+
+    async def _release_late_grant(self, call: asyncio.Future[Any]) -> None:
+        """The rest of a withdrawn ``request_open``'s poll: a lease it was
+        granted is released at once."""
+        try:
+            answer = await call
+        except (httpx.HTTPError, SupervisorAPIError, ValueError):
+            return
+        if answer.get("granted"):
+            lease = RemoteLease(self, answer["lease"])
+            log.info("lease %s: granted to a withdrawn request; releasing it", lease.token)
+            lease.release()
 
     async def status(self) -> dict[str, Any]:
         return await self._call("GET", "/status")

@@ -87,10 +87,16 @@ A quiet ``escalate_window`` resets it.
 Power cycling is guarded: only outlets the policy names (and the PDU
 server marks ``cycle``: never the enclosure controller, the weather
 station, the network or anything else the safety path needs), at most
-``max_powercycles`` a night and once per ``min_interval`` s (counted over
+``max_powercycles`` a night (null: no nightly cap), once per
+``min_interval`` s between ladder climbs, and no more once
+``max_failed_powercycles`` cycles in a row have not brought the device back
+(a cycle that does resets the count; JDE 2026-12-05) -- all counted over
 the whole night, every sequencer run of it: the evening calibrations, the
 night, its restarts and the morning calibrations; robofast/night_state.py;
-MINERVA dry run 2026-11-29), and only with
+MINERVA dry run 2026-11-29. One ``powercycle`` rung may cycle up to
+``powercycle_attempts`` times in a row (boot, verify each) while the device
+does not come back, every guard checked before each attempt. Cycling is
+only with
 the telescope parked (``requires_parked``; the telescope's own outlet also
 when PWI is connected and reports an axis disabled -- a drive fault, which
 the cycle clears -- and the mount, stopped, holds still: ``fault_still_time``,
@@ -182,8 +188,18 @@ class DevicePolicy:
     requires_parked: bool = True
     requires_camera_idle: bool = True
     camera_warm_above: float | None = None
+    #: Between power cycles of the device (s): between two ladder climbs,
+    #: not between the attempts of one ``powercycle`` rung.
     min_interval: float = 1800.0
-    max_powercycles: int = 1
+    #: Power cycles of the device a night (None: no nightly cap).
+    max_powercycles: int | None = 1
+    #: Power cycles in a row that did not bring the device back (the rung's
+    #: verify failed) after which the rung refuses for the rest of the night
+    #: (None: no such limit). A cycle that brings it back resets the count.
+    max_failed_powercycles: int | None = None
+    #: Power cycles one ``powercycle`` rung may try, one after another
+    #: (``boot_time`` and verify each), while the device does not come back.
+    powercycle_attempts: int = 1
     #: The ``home`` rung's bound (s): a CDK700 homes in 33-58 s, but azimuth
     #: may first travel ~100 deg to its NoWrap sensor (docs/pwi.md).
     home_timeout: float = 300.0
@@ -204,6 +220,13 @@ class DevicePolicy:
 
     def __post_init__(self) -> None:
         self.escalation = EscalationPolicy.from_dict(_escalate_entry(self.escalate))
+        for key in ("max_powercycles", "max_failed_powercycles", "powercycle_attempts"):
+            v = getattr(self, key)
+            if v is None and key != "powercycle_attempts":
+                continue
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                none = "" if key == "powercycle_attempts" else " or null"
+                raise ValueError(f"recovery.{key}: an integer >= 1{none}, not {v!r}")
         bad = [s for s in self.steps if s not in RUNGS]
         if bad:
             raise ValueError(f"recovery steps {bad}: expected some of {RUNGS}")
@@ -384,12 +407,21 @@ class RecoveryLadder:
         self.level: dict[str, int] = {}
         self.last_failure: dict[str, float] = {}
         self.cycles: dict[str, list[float]] = {}
+        #: Power cycles in a row per device that did not bring it back
+        #: (``max_failed_powercycles``).
+        self.failed_cycles: dict[str, int] = {}
+        #: Per device: did the current powercycle attempt's PDU cycle happen.
+        self._cycled: dict[str, bool] = {}
         self.history: list[RecoveryResult] = []
         #: Called with the device kind as each power cycle is counted (before
         #: the PDU is asked): the sequencer keeps the night's count in its
         #: night state file (robofast/night_state.py), so the next run of
         #: the night (the morning calibrations, a restart) honours it.
         self.on_cycle: Callable[[str], None] | None = None
+        #: Called with the device kind and its count of power cycles in a row
+        #: that did not bring it back, whenever that count changes (kept in
+        #: the night state file as the cycles are).
+        self.on_failed_cycles: Callable[[str, int], None] | None = None
 
     @classmethod
     def from_config(cls, telescope: str, d: dict[str, Any], **kw: Any) -> RecoveryLadder:
@@ -420,6 +452,22 @@ class RecoveryLadder:
         towards ``max_powercycles`` and ``min_interval`` as this run's own."""
         now = self.clock()
         self.cycles[kind] = sorted(now - max(0.0, float(a)) for a in ages)
+
+    def restore_failed_cycles(self, kind: str, n: int) -> None:
+        """Tonight's count of power cycles in a row of ``kind`` that did not
+        bring it back (an earlier run of the night): towards
+        ``max_failed_powercycles``."""
+        self.failed_cycles[kind] = max(0, int(n))
+
+    def _set_failed_cycles(self, kind: str, n: int) -> None:
+        if self.failed_cycles.get(kind, 0) == n:
+            return
+        self.failed_cycles[kind] = n
+        if self.on_failed_cycles is not None:
+            try:
+                self.on_failed_cycles(kind, n)
+            except Exception:  # keeping the count must not stop the rung
+                log.exception("%s %s: recording the failed power cycles", self.telescope, kind)
 
     async def verify(self, kind: str, *, reconnect, probe, call=None) -> None:
         """Check ``kind`` answers and (a PWI telescope) is usable, as after a
@@ -479,14 +527,24 @@ class RecoveryLadder:
                 # The cycle, its boot, and the home after it (module doc).
                 bound += pol.home_timeout
             try:
-                async with asyncio.timeout(bound + pol.verify_timeout + check_time):
-                    await self._rung(rung, kind, pol, reconnect, probe, others, call, mount)
-                    # A mount whose own power was cut counts only once homed.
-                    await self._verify(
-                        kind, pol, reconnect, probe, call, homed=rung == "powercycle"
+                if rung == "powercycle":
+                    await self._powercycles(
+                        kind,
+                        pol,
+                        bound + pol.verify_timeout + check_time,
+                        reconnect,
+                        probe,
+                        others,
+                        call,
+                        mount,
+                        check,
                     )
-                    if check is not None:
-                        await check()
+                else:
+                    async with asyncio.timeout(bound + pol.verify_timeout + check_time):
+                        await self._rung(rung, kind, pol, reconnect, probe, others, call, mount)
+                        await self._verify(kind, pol, reconnect, probe, call)
+                        if check is not None:
+                            await check()
             except Skipped as exc:
                 why = str(exc)
                 tried.append((rung, f"skipped: {why}"))
@@ -740,8 +798,93 @@ class RecoveryLadder:
             await call("Park")
             await self._until_still(probe)
 
+    async def _powercycles(
+        self, kind, pol: DevicePolicy, bound, reconnect, probe, others, call, mount, check
+    ) -> None:
+        """The ``powercycle`` rung: up to ``powercycle_attempts`` cycles, one
+        after another, each bounded by ``bound`` s and followed by the verify
+        (and ``check``), until the device is back. Every guard is checked
+        again before each attempt (``min_interval`` only before the first: it
+        is between climbs). A cycle that did not bring the device back counts
+        towards ``max_failed_powercycles``; one that did resets the count.
+        An attempt that failed before the PDU cycled the outlet ends the rung
+        (the next attempt would meet the same refusal)."""
+        attempts = pol.powercycle_attempts
+        for attempt in range(1, attempts + 1):
+            self._cycled[kind] = False
+            try:
+                async with asyncio.timeout(bound):
+                    await self._rung(
+                        "powercycle",
+                        kind,
+                        pol,
+                        reconnect,
+                        probe,
+                        others,
+                        call,
+                        mount,
+                        attempt=attempt,
+                        attempts=attempts,
+                    )
+                    # A mount whose own power was cut counts only once homed.
+                    await self._verify(kind, pol, reconnect, probe, call, homed=True)
+                    if check is not None:
+                        await check()
+            except Skipped:
+                raise
+            except Exception as exc:
+                if not self._cycled.get(kind):
+                    raise
+                why = str(exc) or type(exc).__name__
+                n = self.failed_cycles.get(kind, 0) + 1
+                self._set_failed_cycles(kind, n)
+                self.event(
+                    "recovery_powercycle_failed",
+                    device=kind,
+                    attempt=attempt,
+                    attempts=attempts,
+                    in_a_row=n,
+                    error=why[:200],
+                )
+                limit = pol.max_failed_powercycles
+                if limit is not None and n >= limit:
+                    msg = f"{n} power cycles in a row did not bring it back"
+                    self.event(
+                        "recovery_powercycle_limit",
+                        device=kind,
+                        in_a_row=n,
+                        max_failed_powercycles=limit,
+                        level="warning",
+                    )
+                    self.alarm(f"{self.telescope} {kind}: {msg}: no more power cycles tonight")
+                    raise RuntimeError(f"{msg} (last: {why[:120]})") from None
+                if attempt == attempts:
+                    raise
+                log.warning(
+                    "%s %s: power cycle %d/%d did not bring it back: %s",
+                    self.telescope,
+                    kind,
+                    attempt,
+                    attempts,
+                    why[:200],
+                )
+                continue
+            self._set_failed_cycles(kind, 0)
+            return
+
     async def _rung(
-        self, rung, kind, pol: DevicePolicy, reconnect, probe, others, call, mount=None
+        self,
+        rung,
+        kind,
+        pol: DevicePolicy,
+        reconnect,
+        probe,
+        others,
+        call,
+        mount=None,
+        *,
+        attempt: int = 1,
+        attempts: int = 1,
     ) -> None:
         if rung == "reconnect":
             await _reconnect(reconnect)
@@ -762,7 +905,7 @@ class RecoveryLadder:
                 await self._mount_up(kind, probe, call)
             return
         assert rung == "powercycle" and pol.powercycle is not None
-        await self._may_cycle(kind, pol, probe, others, call)
+        await self._may_cycle(kind, pol, probe, others, call, first=attempt == 1)
         pc = pol.powercycle
         pwi = bool(pc.get("requires_pwi_stop"))
         if pwi:
@@ -780,7 +923,14 @@ class RecoveryLadder:
             await self.pdu(str(pc["pdu"])).cycle(
                 int(pc["switch"]), action=str(pc.get("action", POWERCYCLE_ACTION))
             )
-            self.event("recovery_powercycle", device=kind, switch=int(pc["switch"]))
+            self._cycled[kind] = True
+            self.event(
+                "recovery_powercycle",
+                device=kind,
+                switch=int(pc["switch"]),
+                attempt=attempt,
+                attempts=attempts,
+            )
             await self.sleep(float(pc.get("boot_time", 60.0)))
         finally:
             if pwi and kind == "telescope":
@@ -839,11 +989,18 @@ class RecoveryLadder:
                 f"{self.telescope} {kind}: PWI restarted, mount not reinitialized: {why[:120]}"
             )
 
-    async def _may_cycle(self, kind: str, pol: DevicePolicy, probe, others, call=None) -> None:
+    async def _may_cycle(
+        self, kind: str, pol: DevicePolicy, probe, others, call=None, *, first: bool = True
+    ) -> None:
+        """Raise if ``kind`` may not be power-cycled now. ``first``: the
+        rung's first attempt (``min_interval`` applies between climbs)."""
         done = self.cycles.get(kind, [])
-        if len(done) >= pol.max_powercycles:
+        failed = self.failed_cycles.get(kind, 0)
+        if pol.max_failed_powercycles is not None and failed >= pol.max_failed_powercycles:
+            raise RuntimeError(f"{failed} power cycles in a row did not bring it back")
+        if pol.max_powercycles is not None and len(done) >= pol.max_powercycles:
             raise RuntimeError(f"already power-cycled {len(done)} time(s) tonight")
-        if done and self.clock() - done[-1] < pol.min_interval:
+        if first and done and self.clock() - done[-1] < pol.min_interval:
             raise RuntimeError(f"power-cycled {self.clock() - done[-1]:.0f} s ago")
 
         async def read(device: str, member: str) -> Any:

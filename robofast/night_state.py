@@ -13,7 +13,8 @@ calibrations, and its outlet power-cycled a second time):
 * a camera **disabled** for the night stays disabled (the plan is told);
 * the recovery ladder's **power cycles** (robofast/recovery.py:
   ``max_powercycles`` a night, ``min_interval`` between them) count across
-  the runs;
+  the runs, and so do the power cycles in a row that did not bring a device
+  back (``max_failed_powercycles``);
 * the **incidents** go on numbering (``t2-camera-2``, not ``-1`` again),
   and the escalation agent's runs per device (``max_per_night``) and the
   faults it has been given count across the runs;
@@ -63,6 +64,11 @@ class TelescopeNight:
             str(k): [datetime.fromisoformat(t) for t in v]
             for k, v in (d.get("powercycles") or {}).items()
         }
+        #: Power cycles in a row that did not bring the device back, by
+        #: device kind (``max_failed_powercycles``).
+        self.failed_powercycles: dict[str, int] = {
+            str(k): int(v) for k, v in (d.get("failed_powercycles") or {}).items()
+        }
         #: Incidents opened tonight.
         self.incidents = int(d.get("incidents", 0))
         #: Escalation agent runs by device kind tonight.
@@ -79,6 +85,7 @@ class TelescopeNight:
             "gave_up": self.gave_up,
             "camera_disabled": self.camera_disabled,
             "powercycles": {k: [t.isoformat() for t in v] for k, v in self.powercycles.items()},
+            "failed_powercycles": dict(self.failed_powercycles),
             "incidents": self.incidents,
             "agent_runs": dict(self.agent_runs),
             "faults_escalated": dict(self.faults_escalated),

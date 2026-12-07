@@ -116,9 +116,8 @@ from robofast.recovery import RecoveryLadder
 from robofast.spectra import SpectrumRecorder
 from robofast.testing.checks import assert_generations_disjoint
 from robofast.testing.fakes import FakeDeviceError
-from tests.core.test_dispatch import MINERVA
+from tests.core.test_dispatch import MINERVA, group, make, too
 from tests.core.test_dispatch import NIGHT as MIDNIGHT
-from tests.core.test_dispatch import group, make, too
 from tests.core.test_rv_spectra import (
     KIWISPEC,
     MTHOPKINS,

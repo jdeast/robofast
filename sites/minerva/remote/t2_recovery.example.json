@@ -2,9 +2,11 @@
   "_note": [
     "MINERVA T2's recovery ladder (docs/recovery.md): the sequencer's telescopes.t2.recovery entry, or a rehearsal's --recovery t2=FILE (robofast.testing.rehearsal).",
     "powercycle SWITCHES A REAL OUTLET (JDE 2026-11-10: panel and inst) through the PDU server of t2_pdu.json on 127.0.0.1:11132, which the operator starts with --hardware (docs/recovery.md, 'Running the PDU servers'). Switch ids are that config's outlets in order: 1 = panel (the mount controller), 2 = inst (the Apogee camera).",
-    "telescope: reconnect, restart (PWI), home, then powercycle(panel). Cycling panel cuts the mount controller (encoders lost): PWI is stopped first and started after (legacy's constraint; requires_pwi_stop), then robofast reconnects PWI to the mount (MountConnect, MotorsEnable) and homes it; the rung counts only once the mount is homed (the PWI server needs allow_find_home).",
+    "telescope: reconnect, reenable (MotorsDisable, MountDisconnect, MountConnect, MotorsEnable with retries: a drive fault cleared without cutting power, JDE's hand recovery of T2 2026-12-07), restart (PWI), home, then powercycle(panel). Cycling panel cuts the mount controller (encoders lost): PWI is stopped first and started after (legacy's constraint; requires_pwi_stop), then robofast reconnects PWI to the mount (MountConnect, MotorsEnable) and homes it; the rung counts only once the mount is homed (the PWI server needs allow_find_home).",
+    "The mount's waits are fixed sleeps, slept in full (PWI2 gives no feedback while the controller boots or a drive commutates), with legacy cdk700.py's values: panel off 60 s (off_time), 60 s boot (boot_time; legacy 30), 10 s after PWI starts (settle), 10 s after MountConnect (connect_settle), 5.25 s after MotorsEnable (enable_settle), 5 s before an enable is retried (enable_retry_delay, up to enable_attempts): docs/recovery.md, 'The mount's waits'.",
+    "telescope powercycle_attempts 2 (max_powercycles 2 so the second is allowed): a panel cycle that did not bring the mount back is tried once more at once. The PDU server's own min_cycle_interval (600 s in t2_pdu.json) still applies and refuses a second cycle within 10 min of the first; lower it there to let the second attempt run.",
     "camera: reconnect, then powercycle(inst): the camera alone (the Apogee camera). Its cooler is set again on the reconnect (the site config's cooling entry). A camera that still answers colder than camera_warm_above is not cut off; one that does not answer is.",
-    "Guards on every cycle: the telescope parked (requires_parked), the camera idle, at most one cycle a night per device (max_powercycles) and min_interval s apart, plus the PDU server's own cycle outlets and min_cycle_interval. max_powercycles may be null (no nightly cap); max_failed_powercycles (cycles in a row that did not bring the device back, then no more tonight) and powercycle_attempts (cycles one rung may try in a row) are left at their defaults (off, 1): docs/recovery.md.",
+    "Guards on every cycle: the telescope parked (requires_parked), the camera idle, at most max_powercycles cycles a night per device (telescope 2, camera 1) and min_interval s apart, plus the PDU server's own cycle outlets and min_cycle_interval. max_powercycles may be null (no nightly cap); max_failed_powercycles (cycles in a row that did not bring the device back, then no more tonight) is left at its default (off): docs/recovery.md. Every cycle (the camera's inst too) is PowerOff, off_time s (default 60, as legacy), PowerOn; off_time null uses the PDU's own reboot.",
     "The hooks (/usr/local/bin/minerva-pwi T VERB: restart, stop or start PWI on the telescope's PC through the site gateway; exit 0 only once PWI answers, for restart and start) are the site deployment's, outside this repository (docs/recovery.md, 'The restart hook').",
     "T2's panel also powers the Apogee filter wheel: after a panel cycle the wheel re-initializes, and its next command reconnects it (give the filterwheel its own reconnect policy in production).",
     "restart and pwi_start start PWI2 through T2's scheduled 'Start PWI' task: until that task is enabled, a restart cannot bring PWI back (drop restart from the steps, and cycle panel only with someone ready to start PWI2 by hand)."
@@ -12,6 +14,7 @@
   "telescope": {
     "steps": [
       "reconnect",
+      "reenable",
       "restart",
       "home",
       "powercycle"
@@ -27,7 +30,8 @@
     "powercycle": {
       "pdu": "127.0.0.1:11132",
       "switch": 1,
-      "boot_time": 30,
+      "off_time": 60,
+      "boot_time": 60,
       "requires_pwi_stop": true,
       "pwi_stop": {
         "command": [
@@ -48,9 +52,14 @@
     "step_timeout": 240,
     "verify_timeout": 60,
     "home_timeout": 300,
+    "connect_settle": 10,
+    "enable_settle": 5.25,
+    "enable_retry_delay": 5,
+    "enable_attempts": 3,
+    "powercycle_attempts": 2,
     "requires_parked": true,
     "requires_camera_idle": true,
-    "max_powercycles": 1,
+    "max_powercycles": 2,
     "min_interval": 1800
   },
   "camera": {

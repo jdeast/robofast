@@ -12,16 +12,25 @@ rungs to climb, in order:
    (a command, e.g. a service restart on the telescope's Windows PC over
    ssh, or an HTTP request; it must exit 0 once the software answers
    again), then reconnect;
-3. ``home`` (telescope only) -- if robofast's PWI server
+3. ``reenable`` (telescope only, opt-in) -- with PWI connected and an axis
+   disabled or reporting a drive error: ``AbortSlew``, the mount held
+   still, ``MotorsDisable``, ``MountDisconnect``, ``MountConnect``,
+   ``MotorsEnable`` with retries, each followed by its fixed wait: a drive
+   that lost its commutation commutates again without a power cycle
+   (MINERVA T2 and T3, 2026-12-07);
+4. ``home`` (telescope only) -- if robofast's PWI server
    (:mod:`robofast.devices.pwi_server`) reports the mount not homed: its
    Alpaca ``FindHome`` (unparking first and parking again after if it was
    parked), wait until it stops, bounded by ``home_timeout``. A server
    that does not allow homing (``allow_find_home`` false: NotImplemented),
    or a telescope that is not a PWI server, **skips** the rung (logged as
-   unavailable, never counted as a recovery);
-4. ``powercycle`` -- power-cycle the device's PDU outlet through the PDU's
-   Alpaca Switch server (:mod:`robofast.devices.pdu_server`,
-   ``Action("PowerCycle")``), wait for it to boot, reconnect. A camera that
+   unavailable, never counted as a recovery). An axis lost during the
+   home is enabled again, once, and the home sent again;
+5. ``powercycle`` -- power-cycle the device's PDU outlet through the PDU's
+   Alpaca Switch server (:mod:`robofast.devices.pdu_server`:
+   ``Action("PowerOff")``, ``off_time`` s, ``Action("PowerOn")``; or with
+   ``off_time`` null its own reboot, ``Action("PowerCycle")``), wait for it
+   to boot, reconnect. A camera that
    shares its power and USB with the mount (MINERVA's "black box": legacy
    ``imager.recover()`` shut the telescope down and killed PWI before
    power-cycling a camera, and started PWI and initialized the mount
@@ -62,15 +71,18 @@ exhausted ladder disables the camera for the night rather than giving up
 on the telescope (robofast/sequencer.py, docs/cooling.md).
 
 On a telescope served by robofast's PWI server (it answers
-``Action("Status")``), ``reconnect`` and ``restart`` also reconnect PWI to
-the mount: ``Action("MountConnect")`` if PWI says it is not connected, then
-``Action("MotorsEnable")`` if both axes are disabled (a freshly started
-PWI's state, not a drive fault: an axis PWI disabled while connected is left
-alone). PWI answers both at once and acts later, so each is followed by
-polling ``Status`` until PWI reports the mount connected (both axes
-enabled), at most ``mount_connect_timeout`` s each: a controller still
-booting after its power cycle connects only later (MINERVA T3/T4
-2026-11-26).
+``Action("Status")``), ``reconnect`` and ``restart`` also bring the mount
+up, as legacy ``cdk700.initialize()``: ``Action("MountConnect")`` if PWI
+says it is not connected, ``connect_settle`` s, then if either axis is
+disabled ``Action("MotorsEnable")`` (after the PWI server's ``setmodel``
+is done), ``enable_settle`` s, and while an axis is still disabled or
+reports a drive error ``MotorsDisable``, ``enable_retry_delay`` s and
+``MotorsEnable`` again, at most ``enable_attempts`` times. These waits are
+fixed and slept in full (PWI2 gives no feedback on a controller still
+booting or a drive still commutating; JDE 2026-12-07); ``Status`` is read
+after each only to confirm (after ``MountConnect``, polled for at most
+``mount_connect_timeout`` s more). Their defaults are legacy's
+(docs/recovery.md, "The mount's waits").
 
 After each rung the device must answer (``verify``: a read of a member,
 within ``verify_timeout``) or the next rung is tried. A PWI telescope must
@@ -145,13 +157,25 @@ __all__ = [
     "is_guider_error",
 ]
 
-RUNGS = ("reconnect", "restart", "home", "powercycle")
+RUNGS = ("reconnect", "restart", "reenable", "home", "powercycle")
 #: Rungs only a telescope has.
-TELESCOPE_RUNGS = ("home",)
+TELESCOPE_RUNGS = ("reenable", "home")
 #: ASCOM NotImplemented and ActionNotImplemented: the device cannot do it.
 NOT_IMPLEMENTED = (0x400, 0x40C)
 #: robofast's PDU server's power-cycle action (``powercycle.action``).
 POWERCYCLE_ACTION = "PowerCycle"
+#: robofast's PDU server's two-step cycle (``powercycle.off_time``).
+POWER_OFF_ACTION, POWER_ON_ACTION = "PowerOff", "PowerOn"
+#: Legacy MINERVA's waits (minerva-control, minerva_library/cdk700.py at
+#: 08b3811), the defaults of the ladder's own: the panel off 60 s (line
+#: 2106); PWI started, then 10 s (startPWI, 2166); after ``mount connect``
+#: 10 s (initialize, 227); after ``mount enable`` 5.25 s (initialize, 234);
+#: an enable that did not take sent again after 5 s (mountEnableMotors, 841).
+LEGACY_OFF_TIME = 60.0
+LEGACY_PWI_START_SETTLE = 10.0
+#: At most this long (s) after the connect settle, wait for the PWI server's
+#: ``setmodel`` (``model_busy`` in its Status) before ``MotorsEnable``.
+MODEL_WAIT = 60.0
 DEVICES = ("telescope", "camera", "focuser", "rotator", "filterwheel", "guider")
 #: The member read to check a device answers.
 VERIFY = {
@@ -215,18 +239,49 @@ class DevicePolicy:
     #: either axis in ``fault_still_time`` s.
     fault_still_time: float = 5.0
     fault_still_deg: float = 0.05
+    #: The mount's fixed waits (s), slept in full whatever PWI reports (PWI2
+    #: gives no feedback on a controller that is still booting or
+    #: commutating; JDE 2026-12-07). Status is read only after each, to
+    #: confirm. Defaults are legacy's (``LEGACY_*`` above; cdk700.py lines):
+    #: after ``MountConnect`` (227).
+    connect_settle: float = 10.0
+    #: After ``MotorsEnable`` (234).
+    enable_settle: float = 5.25
+    #: Between an enable that did not take (an axis still disabled, or
+    #: reporting a drive error) and the next: ``MotorsDisable``, this wait,
+    #: ``MotorsEnable`` again (841).
+    enable_retry_delay: float = 5.0
+    #: ``MotorsEnable`` sent at most this many times in a row (legacy: 2 per
+    #: initialize, and initialize again on every rung).
+    enable_attempts: int = 3
+    #: The ``reenable`` rung: after ``MotorsDisable`` and after
+    #: ``MountDisconnect`` (JDE's hand recovery of T2, 2026-12-07; legacy's
+    #: shutdown() sent both without a wait, 2096-2098).
+    disable_settle: float = 5.0
+    disconnect_settle: float = 5.0
     #: The last step: the agent hook and its limits (robofast/escalation.py).
     escalate: dict[str, Any] | bool | None = None
 
     def __post_init__(self) -> None:
         self.escalation = EscalationPolicy.from_dict(_escalate_entry(self.escalate))
-        for key in ("max_powercycles", "max_failed_powercycles", "powercycle_attempts"):
+        always = ("powercycle_attempts", "enable_attempts")
+        for key in ("max_powercycles", "max_failed_powercycles", *always):
             v = getattr(self, key)
-            if v is None and key != "powercycle_attempts":
+            if v is None and key not in always:
                 continue
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
-                none = "" if key == "powercycle_attempts" else " or null"
+                none = "" if key in always else " or null"
                 raise ValueError(f"recovery.{key}: an integer >= 1{none}, not {v!r}")
+        for key in (
+            "connect_settle",
+            "enable_settle",
+            "enable_retry_delay",
+            "disable_settle",
+            "disconnect_settle",
+        ):
+            v = getattr(self, key)
+            if isinstance(v, bool) or not isinstance(v, int | float) or v < 0:
+                raise ValueError(f"recovery.{key}: seconds >= 0, not {v!r}")
         bad = [s for s in self.steps if s not in RUNGS]
         if bad:
             raise ValueError(f"recovery steps {bad}: expected some of {RUNGS}")
@@ -242,6 +297,13 @@ class DevicePolicy:
             action = self.powercycle.get("action", POWERCYCLE_ACTION)
             if not isinstance(action, str) or not action:
                 raise ValueError("recovery.powercycle.action: an Alpaca action name")
+            off = self.powercycle.get("off_time", LEGACY_OFF_TIME)
+            if off is not None and (
+                isinstance(off, bool) or not isinstance(off, int | float) or off <= 0
+            ):
+                raise ValueError(
+                    "recovery.powercycle.off_time: seconds > 0, or null (the PDU's own reboot)"
+                )
             if self.powercycle.get("requires_pwi_stop"):
                 for key in ("pwi_stop", "pwi_start"):
                     hook = self.powercycle.get(key)
@@ -314,6 +376,21 @@ def _not_implemented(exc: BaseException) -> bool:
     return getattr(exc, "number", None) in NOT_IMPLEMENTED
 
 
+def _axes_off(pwi: dict[str, Any]) -> list[str]:
+    """The axes a PWI server's Status ``pwi`` entry reports disabled."""
+    return [a for a in ("az", "alt") if pwi.get(f"{a}_enabled") is False]
+
+
+def _axis_errors(pwi: dict[str, Any]) -> list[str]:
+    """The drive errors it reports (PWI2's motor error codes, non-zero)."""
+    out = []
+    for axis in ("az", "alt"):
+        err = pwi.get(f"{axis}_motor_error")
+        if isinstance(err, list | tuple) and len(err) == 2 and err[0]:
+            out.append(f"{axis} drive error {err[0]}: {err[1]}")
+    return out
+
+
 @dataclass
 class RecoveryResult:
     device: str
@@ -332,6 +409,19 @@ class PDUSwitch:
         self.timeout = timeout
 
     async def cycle(self, switch: int, action: str = POWERCYCLE_ACTION) -> None:
+        """The PDU's own reboot of the outlet (off, its delay, on)."""
+        await self._action(action, switch)
+
+    async def off(self, switch: int) -> None:
+        """Switch a cycle outlet off (the first half of a cycle: the PDU
+        server's guards apply, and it switches it on itself if no
+        :meth:`on` follows in its ``max_off_time``)."""
+        await self._action(POWER_OFF_ACTION, switch)
+
+    async def on(self, switch: int) -> None:
+        await self._action(POWER_ON_ACTION, switch)
+
+    async def _action(self, action: str, switch: int) -> None:
         from robofast.alpaca_client import AlpacaDevice
 
         dev = AlpacaDevice(self.address, "switch", 0)
@@ -522,10 +612,7 @@ class RecoveryLadder:
         for i in range(start, len(pol.steps)):
             rung = pol.steps[i]
             self.level[kind] = i + 1
-            bound = pol.home_timeout if rung == "home" else pol.step_timeout
-            if rung == "powercycle" and kind == "telescope":
-                # The cycle, its boot, and the home after it (module doc).
-                bound += pol.home_timeout
+            bound = self._bound(rung, kind, pol)
             try:
                 if rung == "powercycle":
                     await self._powercycles(
@@ -568,6 +655,41 @@ class RecoveryLadder:
         self.history.append(res)
         self.alarm(f"{who}: recovery ladder exhausted ({', '.join(pol.steps)}): escalating")
         return res
+
+    @staticmethod
+    def _enable_budget(pol: DevicePolicy) -> float:
+        """The longest bringing the mount up may take (:meth:`_mount_up`):
+        MountConnect, its settle, the model wait and every enable attempt,
+        with 10 s per command or read."""
+        n = pol.enable_attempts
+        return (
+            pol.mount_connect_timeout
+            + pol.connect_settle
+            + MODEL_WAIT
+            + n * (pol.enable_settle + 10.0)
+            + (n - 1) * (pol.enable_retry_delay + 10.0)
+        )
+
+    def _bound(self, rung: str, kind: str, pol: DevicePolicy) -> float:
+        """A rung's bound (s), its verify and check aside."""
+        bound = pol.step_timeout
+        if kind == "telescope":
+            up = self._enable_budget(pol)
+            if rung in ("reconnect", "restart"):
+                bound += up
+            elif rung == "reenable":
+                bound += up + pol.disable_settle + pol.disconnect_settle + pol.fault_still_time
+            elif rung == "home":
+                # Bring the mount up, home; an axis lost during it: again.
+                bound = 2 * (pol.home_timeout + up)
+            elif rung == "powercycle":
+                # The cycle, its boot, the mount up and homed (module doc).
+                bound += 2 * (pol.home_timeout + up)
+        if rung == "powercycle":
+            pc = pol.powercycle or {}
+            bound += float(pc.get("off_time", LEGACY_OFF_TIME) or 0.0)
+            bound += float(pc.get("boot_time", 60.0))
+        return bound
 
     async def _verify(
         self, kind: str, pol: DevicePolicy, reconnect, probe, call=None, *, homed: bool = False
@@ -636,40 +758,133 @@ class RecoveryLadder:
         if need_homed and st.get("homed") is not True:
             raise NotUsable("the mount is not homed")
 
+    def _mount_policy(self, kind: str) -> DevicePolicy:
+        """The policy whose mount waits apply: ``kind``'s, or the
+        telescope's (another device's rung that restarted PWI), or the
+        defaults."""
+        pol = self.policies.get(kind)
+        if pol is None or kind != "telescope":
+            pol = self.policies.get("telescope") or pol
+        return pol if pol is not None else DevicePolicy()
+
     async def _mount_up(self, kind: str, probe, call) -> None:
-        """A PWI telescope: MountConnect if PWI is not connected, then
-        MotorsEnable if both axes are disabled (module doc)."""
+        """A PWI telescope: MountConnect if PWI is not connected, then (with
+        the PWI server's setmodel done) MotorsEnable if either axis is
+        disabled, with retries (:meth:`_enable`; module doc)."""
         st = await self._status(probe, call)
         if st is None:
             return
         assert call is not None
+        pol = self._mount_policy(kind)
         pwi = st.get("pwi") or {}
-        if pwi.get("connected") is not False:
-            return
+        if pwi.get("connected") is False:
+            pwi = await self._connect(kind, pol, probe, call)
+        if _axes_off(pwi):
+            await self._enable(kind, pol, probe, call)
+
+    async def _connect(self, kind: str, pol: DevicePolicy, probe, call) -> dict[str, Any]:
+        """``MountConnect``, sleep ``connect_settle`` in full (legacy
+        cdk700.py:227), then confirm PWI reports the mount connected
+        (polled, at most ``mount_connect_timeout`` more: a controller still
+        booting connects late, MINERVA T3/T4 2026-11-26)."""
         await call("Action", "MountConnect", "")
         self.event("recovery_mount_connect", device=kind)
-        wait = self._connect_wait(kind)
-        pwi = await self._until(
+        await self.sleep(pol.connect_settle)
+        wait = pol.mount_connect_timeout
+        return await self._until(
             probe,
             call,
             lambda p: p.get("connected") is not False,
             wait,
-            f"PWI did not connect to the mount within {wait:.0f} s of MountConnect",
+            f"PWI did not connect to the mount within {wait:.0f} s"
+            f" (after MountConnect and its {pol.connect_settle:g} s settle)",
         )
-        if pwi.get("az_enabled") is False and pwi.get("alt_enabled") is False:
+
+    async def _model_quiet(self, kind: str, probe, call) -> None:
+        """Until the PWI server's ``setmodel`` (sent when PWI connects to the
+        mount) is done: its Status's ``model_busy`` not true, at most
+        :data:`MODEL_WAIT` s (then on, with an event). Legacy sent its
+        commands one at a time; MINERVA T2 2026-12-04 03:15 had MotorsEnable
+        7 s after MountConnect with a setmodel in flight, and an alt drive
+        fault (29606)."""
+        deadline = self.clock() + MODEL_WAIT
+        while True:
+            st = await self._status(probe, call) or {}
+            if st.get("model_busy") is not True:
+                return
+            if self.clock() >= deadline:
+                self.event("recovery_model_busy", device=kind, waited=MODEL_WAIT)
+                log.warning(
+                    "%s: setmodel still busy after %.0f s: enabling", self.telescope, MODEL_WAIT
+                )
+                return
+            await self.sleep(1.0)
+
+    async def _enable(self, kind: str, pol: DevicePolicy, probe, call) -> None:
+        """``MotorsEnable`` until both axes are enabled with no drive error
+        (read once after each full ``enable_settle``), at most
+        ``enable_attempts`` times; between two, ``MotorsDisable`` and
+        ``enable_retry_delay`` (legacy cdk700.py:837-847 sent it twice per
+        initialize, 5 s apart). Waits for the PWI server's setmodel first."""
+        n = pol.enable_attempts
+        why = ""
+        for attempt in range(1, n + 1):
+            await self._model_quiet(kind, probe, call)
             await call("Action", "MotorsEnable", "")
-            self.event("recovery_motors_enable", device=kind)
-            await self._until(
-                probe,
-                call,
-                lambda p: p.get("az_enabled") is not False and p.get("alt_enabled") is not False,
-                wait,
-                f"the axes were not enabled within {wait:.0f} s of MotorsEnable",
+            self.event("recovery_motors_enable", device=kind, attempt=attempt, attempts=n)
+            await self.sleep(pol.enable_settle)
+            pwi = (await self._status(probe, call) or {}).get("pwi") or {}
+            off, errs = _axes_off(pwi), _axis_errors(pwi)
+            if not off and not errs:
+                return
+            why = "; ".join(([f"the {' and '.join(off)} axis disabled"] if off else []) + errs)
+            self.event(
+                "recovery_enable_failed", device=kind, attempt=attempt, attempts=n, error=why
             )
+            log.warning("%s: MotorsEnable %d/%d did not take: %s", self.telescope, attempt, n, why)
+            if attempt < n:
+                await call("Action", "MotorsDisable", "")
+                self.event("recovery_motors_disable", device=kind, attempt=attempt)
+                await self.sleep(pol.enable_retry_delay)
+        raise RuntimeError(f"the axes were not enabled after {n} MotorsEnable: {why}")
+
+    async def _reenable(self, kind: str, pol: DevicePolicy, probe, call) -> None:
+        """The ``reenable`` rung (module doc): with PWI connected and an
+        axis disabled or reporting a drive error, AbortSlew, hold still,
+        MotorsDisable, MountDisconnect, MountConnect, MotorsEnable (with
+        retries), each followed by its fixed wait. A drive that lost
+        commutation (MINERVA T2 alt 29606, T3 az "Timeout during phase 3",
+        2026-12-07) commutates again on the enable, without cutting power."""
+        st = await self._status(probe, call)
+        if st is None:
+            raise Skipped("no Status action (not robofast's PWI server, or it does not answer)")
+        assert call is not None
+        pwi = st.get("pwi") or {}
+        if pwi.get("connected") is not True:
+            raise Skipped("PWI is not connected to the mount")
+        off, errs = _axes_off(pwi), _axis_errors(pwi)
+        if not off and not errs:
+            raise Skipped("both axes are enabled, with no drive error")
+        with contextlib.suppress(Exception):
+            await call("AbortSlew")
+        if not await self._held_still(pol, probe, call, pwi):
+            raise RuntimeError("the mount did not hold still after AbortSlew: not re-enabling")
+        self.event(
+            "recovery_reenable",
+            device=kind,
+            reason="; ".join(([f"{' and '.join(off)} disabled"] if off else []) + errs),
+        )
+        await call("Action", "MotorsDisable", "")
+        self.event("recovery_motors_disable", device=kind)
+        await self.sleep(pol.disable_settle)
+        await call("Action", "MountDisconnect", "")
+        self.event("recovery_mount_disconnect", device=kind)
+        await self.sleep(pol.disconnect_settle)
+        await self._connect(kind, pol, probe, call)
+        await self._enable(kind, pol, probe, call)
 
     def _connect_wait(self, kind: str) -> float:
-        pol = self.policies.get(kind) or self.policies.get("telescope")
-        return pol.mount_connect_timeout if pol is not None else DevicePolicy.mount_connect_timeout
+        return self._mount_policy(kind).mount_connect_timeout
 
     async def _until(self, probe, call, ok, timeout: float, why: str) -> dict[str, Any]:
         """Poll the PWI server's ``Status`` until ``ok(pwi)``, at most
@@ -707,19 +922,8 @@ class RecoveryLadder:
         assert call is not None
         with contextlib.suppress(Exception):
             await call("AbortSlew")
-        await self.sleep(pol.fault_still_time)
-        now = ((await self._status(probe, call)) or {}).get("pwi") or {}
-        if now.get("connected") is not True or now.get("tracking"):
+        if not await self._held_still(pol, probe, call, pwi):
             return None
-        for key, wrap in (("alt_deg", None), ("az_deg", 360.0)):
-            a, b = pwi.get(key), now.get(key)
-            if not isinstance(a, int | float) or not isinstance(b, int | float):
-                return None
-            d = abs(b - a)
-            if wrap is not None:
-                d = min(d, wrap - d)
-            if d > pol.fault_still_deg:
-                return None
         errs = [
             f"{axis}: {err[1] or err[0]}"
             for axis, err in (
@@ -731,6 +935,25 @@ class RecoveryLadder:
         return f"not parked, but stopped with the {' and '.join(off)} axis disabled" + (
             f" ({'; '.join(errs)})" if errs else ""
         )
+
+    async def _held_still(self, pol: DevicePolicy, probe, call, before: dict[str, Any]) -> bool:
+        """After an AbortSlew: is the mount, connected and not tracking,
+        within ``fault_still_deg`` on both axes of ``before`` (a Status
+        ``pwi`` entry) ``fault_still_time`` s later."""
+        await self.sleep(pol.fault_still_time)
+        now = ((await self._status(probe, call)) or {}).get("pwi") or {}
+        if now.get("connected") is not True or now.get("tracking"):
+            return False
+        for key, wrap in (("alt_deg", None), ("az_deg", 360.0)):
+            a, b = before.get(key), now.get(key)
+            if not isinstance(a, int | float) or not isinstance(b, int | float):
+                return False
+            d = abs(b - a)
+            if wrap is not None:
+                d = min(d, wrap - d)
+            if d > pol.fault_still_deg:
+                return False
+        return True
 
     async def _controller_lost(self, probe, call) -> str | None:
         """Why the telescope's own outlet may be cycled although the mount is
@@ -784,6 +1007,26 @@ class RecoveryLadder:
         parked = bool(await probe("AtPark"))
         if parked:
             await call("Unpark")
+        pol = self._mount_policy(kind)
+        await self._find_home(kind, pol, probe, call, parked)
+        # Legacy home() re-initialized a mount whose motors dropped during
+        # the home ("Commutation problem?", cdk700.py:2141-2146): an axis
+        # lost during it is enabled again, once, and the home sent again.
+        pwi = (await self._status(probe, call) or {}).get("pwi") or {}
+        off = _axes_off(pwi)
+        if off or pwi.get("connected") is False:
+            what = f"the {' and '.join(off)} axis" if off else "the mount connection"
+            self.event("recovery_home_dropped", device=kind, lost=what, errors=_axis_errors(pwi))
+            self.alarm(f"{self.telescope} {kind}: {what} dropped during the home: enabling again")
+            await self._mount_up(kind, probe, call)
+            await self._find_home(kind, pol, probe, call, parked)
+        if parked:
+            await call("Park")
+            await self._until_still(probe)
+
+    async def _find_home(self, kind: str, pol: DevicePolicy, probe, call, parked: bool) -> None:
+        """``FindHome``, and wait (at most ``home_timeout``) for the mount
+        to stop."""
         try:
             await call("FindHome")
         except Exception as exc:
@@ -793,10 +1036,11 @@ class RecoveryLadder:
                 raise Skipped(f"FindHome not allowed by the server ({exc})") from None
             raise
         self.event("recovery_home", device=kind)
-        await self._until_still(probe)
-        if parked:
-            await call("Park")
-            await self._until_still(probe)
+        try:
+            async with asyncio.timeout(pol.home_timeout):
+                await self._until_still(probe)
+        except TimeoutError:
+            raise RuntimeError(f"the home did not end within {pol.home_timeout:.0f} s") from None
 
     async def _powercycles(
         self, kind, pol: DevicePolicy, bound, reconnect, probe, others, call, mount, check
@@ -894,12 +1138,18 @@ class RecoveryLadder:
         if rung == "home":
             await self._home(kind, probe, call)
             return
+        if rung == "reenable":
+            await self._reenable(kind, pol, probe, call)
+            return
         if rung == "restart":
             assert pol.restart is not None
             out = await self.hook(pol.restart, pol.step_timeout)
             self.event("recovery_restart", device=kind, output=out[-200:])
-            if pol.restart.get("settle"):
-                await self.sleep(float(pol.restart["settle"]))
+            settle = pol.restart.get(
+                "settle", LEGACY_PWI_START_SETTLE if kind == "telescope" else 0
+            )
+            if settle:
+                await self.sleep(float(settle))
             await _reconnect(reconnect)
             if kind == "telescope":
                 await self._mount_up(kind, probe, call)
@@ -920,16 +1170,30 @@ class RecoveryLadder:
                     self.on_cycle(kind)
                 except Exception:  # keeping the count must not stop the rung
                     log.exception("%s %s: recording the power cycle", self.telescope, kind)
-            await self.pdu(str(pc["pdu"])).cycle(
-                int(pc["switch"]), action=str(pc.get("action", POWERCYCLE_ACTION))
-            )
+            switch = int(pc["switch"])
+            off_time = pc.get("off_time", LEGACY_OFF_TIME)
+            pdu = self.pdu(str(pc["pdu"]))
+            if off_time is None:
+                await pdu.cycle(switch, action=str(pc.get("action", POWERCYCLE_ACTION)))
+            else:
+                # Off, off_time s, on (legacy cdk700.py:2105-2107; the PDU's
+                # own reboot kept the panel off ~25 s, and the drive manual
+                # asks 1-2 min between power cycles). On whatever happens.
+                await pdu.off(switch)
+                self._cycled[kind] = True
+                self.event("recovery_power_off", device=kind, switch=switch, off_time=off_time)
+                try:
+                    await self.sleep(float(off_time))
+                finally:
+                    await asyncio.shield(pdu.on(switch))
             self._cycled[kind] = True
             self.event(
                 "recovery_powercycle",
                 device=kind,
-                switch=int(pc["switch"]),
+                switch=switch,
                 attempt=attempt,
                 attempts=attempts,
+                off_time=off_time,
             )
             await self.sleep(float(pc.get("boot_time", 60.0)))
         finally:
@@ -960,8 +1224,10 @@ class RecoveryLadder:
     async def _pwi_start(self, kind: str, pc: dict[str, Any], pol: DevicePolicy) -> None:
         out = await self.hook(pc["pwi_start"], pol.step_timeout)
         self.event("recovery_pwi_start", device=kind, output=out[-200:])
-        if pc["pwi_start"].get("settle"):
-            await self.sleep(float(pc["pwi_start"]["settle"]))
+        # Legacy startPWI slept 10 s after starting PWI (cdk700.py:2166).
+        settle = pc["pwi_start"].get("settle", LEGACY_PWI_START_SETTLE)
+        if settle:
+            await self.sleep(float(settle))
 
     async def _pwi_back(
         self, kind: str, pc: dict[str, Any], pol: DevicePolicy, mount: MountAccess | None

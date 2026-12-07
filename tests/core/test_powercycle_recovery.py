@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from robofast.devices.apc_pdu import REBOOT, APCPDUSim, Credentials
+from robofast.devices.apc_pdu import OFF, ON, REBOOT, APCPDUSim, Credentials
 from robofast.devices.pdu_server import PDUConfig, PDUServer
 from robofast.devices.pwi_server import PWIServer
 from robofast.devices.pwi_sim import PWISim, pwi2_status
@@ -54,7 +54,11 @@ async def rig():
 
     def on_set(outlet: int, value: int) -> None:
         switched.append((outlet, value))
-        if outlet == PANEL and value == REBOOT:
+        # The PDU's reboot, or (off_time) its off and then its on.
+        if outlet == PANEL and value == OFF:
+            with sim.model.lock:
+                sim.model.drop_controller()
+        if outlet == PANEL and value in (REBOOT, ON):
             with sim.model.lock:
                 sim.model.power_cycle()
 
@@ -145,7 +149,7 @@ async def test_a_dropped_controller_comes_back_by_the_panel_cycle_and_a_home(rig
     # The home rung waited for PWI to connect to the dropped controller, in vain.
     assert "did not connect to the mount" in res.tried[2][1]
     # Only the panel was switched, once.
-    assert switched == [(PANEL, REBOOT)]
+    assert switched == [(PANEL, OFF), (PANEL, ON)]
     assert m.connected and all(m.enabled) and m.homed and not m.controller_down
     whats = [w for w, _ in events]
     i = whats.index("recovery_powercycle")
@@ -208,7 +212,7 @@ async def test_regression_20261126_an_unparked_mount_whose_controller_dropped_is
     )
     assert res.recovered, res.tried
     assert [r for r, _ in res.tried] == ["reconnect", "restart", "home", "powercycle"]
-    assert switched == [(PANEL, REBOOT)]
+    assert switched == [(PANEL, OFF), (PANEL, ON)]
     assert m.connected and all(m.enabled) and m.homed and not m.controller_down
     (why,) = [kw["reason"] for w, kw in events if w == "recovery_cycle_unparked"]
     assert "cannot connect to the mount's controller" in why
@@ -249,7 +253,7 @@ async def test_regression_20261130_a_dead_camera_does_not_block_the_panel_cycle(
     assert res.recovered, res.tried
     assert [r for r, _ in res.tried] == ["reconnect", "restart", "home", "powercycle"]
     assert res.tried[-1][1].startswith("ok")
-    assert switched == [(PANEL, REBOOT)]
+    assert switched == [(PANEL, OFF), (PANEL, ON)]
     assert m.connected and all(m.enabled) and m.homed and not m.controller_down
     (silent,) = [kw for w, kw in events if w == "recovery_cycle_camera_silent"]
     assert silent["device"] == "telescope"
@@ -317,7 +321,7 @@ async def test_a_panel_cycle_without_home_permission_does_not_count(rig):
         call=lambda mem, *a: grant.call(mem, *a),
     )
     assert not res.recovered and "cannot be homed" in res.tried[0][1], res.tried
-    assert switched == [(PANEL, REBOOT)]
+    assert switched == [(PANEL, OFF), (PANEL, ON)]
 
 
 async def test_a_wedged_camera_comes_back_by_its_inst_cycle_alone(rig):
@@ -327,7 +331,7 @@ async def test_a_wedged_camera_comes_back_by_its_inst_cycle_alone(rig):
     reconnects = []
 
     async def probe(member: str):
-        if (INST, REBOOT) not in switched:
+        if (INST, ON) not in switched:
             raise FakeDeviceError("Camera Init error")
         return {"CameraState": 0, "CCDTemperature": 15.0}[member]
 
@@ -345,7 +349,7 @@ async def test_a_wedged_camera_comes_back_by_its_inst_cycle_alone(rig):
         "camera", reconnect=lambda: reconnects.append(1), probe=probe, others=others
     )
     assert res.recovered and [r for r, _ in res.tried] == ["reconnect", "powercycle"]
-    assert switched == [(INST, REBOOT)]
+    assert switched == [(INST, OFF), (INST, ON)]
     assert sim.model.commands[n:] == [] and sim.model.connected and sim.model.homed
 
 
@@ -354,9 +358,10 @@ async def test_a_wedged_camera_comes_back_by_its_inst_cycle_alone(rig):
 
 @pytest.mark.parametrize("t", ["t1", "t2"])
 def test_minerva_recovery_examples(t):
-    """telescope: reconnect, restart, home, powercycle(panel, PWI stopped
-    for it); camera: reconnect, powercycle(inst); both on that telescope's
-    PDU server; only panel and inst are cyclable there."""
+    """telescope: reconnect, reenable, restart, home, powercycle(panel, PWI
+    stopped for it, off 60 s, the mount's waits legacy's); camera:
+    reconnect, powercycle(inst); both on that telescope's PDU server; only
+    panel and inst are cyclable there."""
     from robofast.testing.mount_guard import Endpoint
     from robofast.testing.rehearsal import RealTelescope, RehearsalSettings
 
@@ -364,14 +369,18 @@ def test_minerva_recovery_examples(t):
     policy = _json(f"{t}_recovery.example.json")
     lad = RecoveryLadder.from_config(t, policy)
     tel, cam = lad.policies["telescope"], lad.policies["camera"]
-    assert tel.steps == ["reconnect", "restart", "home", "powercycle"]
+    assert tel.steps == ["reconnect", "reenable", "restart", "home", "powercycle"]
     assert cam.steps == ["reconnect", "powercycle"]
     for pol, name in ((tel, "panel"), (cam, "inst")):
         assert pol.powercycle["pdu"] == pdu["listen"]
         outlet = pdu["outlets"][pol.powercycle["switch"]]
         assert outlet["name"] == name and outlet["cycle"] is True
-        assert pol.requires_parked and pol.max_powercycles == 1
+        assert pol.requires_parked
     assert tel.powercycle["requires_pwi_stop"]
+    assert (tel.max_powercycles, tel.powercycle_attempts, cam.max_powercycles) == (2, 2, 1)
+    assert tel.powercycle["off_time"] == 60 and tel.powercycle["boot_time"] == 60
+    assert (tel.connect_settle, tel.enable_settle, tel.enable_retry_delay) == (10, 5.25, 5)
+    assert tel.home_timeout == 300
     assert not cam.powercycle.get("requires_pwi_stop")
     assert cam.camera_warm_above is not None
     # The rehearsal takes it as a --recovery policy.
@@ -433,7 +442,7 @@ async def test_regression_20261126_the_ladder_waits_for_pwi_to_connect_after_the
     assert res.recovered, res.tried
     assert [r for r, _ in res.tried][-1] == "powercycle"
     assert res.tried[-1][1] == "ok"
-    assert switched == [(PANEL, REBOOT)]
+    assert switched == [(PANEL, OFF), (PANEL, ON)]
     assert m.connected and all(m.enabled) and m.homed and not m.controller_down
     whats = [w for w, _ in events]
     i = whats.index("recovery_powercycle")
@@ -496,7 +505,7 @@ async def test_regression_20261126_a_mount_stopped_on_a_drive_fault_gets_its_pan
         call=lambda mem, *a: grant.call(mem, *a),
     )
     assert res.recovered, res.tried
-    assert switched == [(PANEL, REBOOT)]
+    assert switched == [(PANEL, OFF), (PANEL, ON)]
     assert m.connected and all(m.enabled) and m.homed and not m.motor_errors
     (why,) = [kw["reason"] for w, kw in events if w == "recovery_cycle_unparked"]
     assert "az axis disabled" in why and "phase 3" in why

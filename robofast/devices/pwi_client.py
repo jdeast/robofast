@@ -359,6 +359,9 @@ PWI4_PATHS: dict[str, bool] = {
 PWI2_COMMANDS: dict[tuple[str, str], bool] = {
     ("", "getsystem"): False,
     ("mount", "connect"): False,
+    # Legacy cdk700.mountDisconnect (shutdown, before a PWI restart); the
+    # PWI server refuses it while the mount tracks or homes.
+    ("mount", "disconnect"): False,
     ("mount", "enable"): False,
     ("mount", "disable"): True,
     ("mount", "findhome"): True,
@@ -450,6 +453,9 @@ class PWIClient:
 
     async def mount_connect(self) -> PWIStatus:
         raise NotImplementedError
+
+    async def mount_disconnect(self) -> PWIStatus:
+        raise PWIError(f"{self.backend}: robofast does not disconnect the mount through it")
 
     async def enable_motors(self) -> PWIStatus:
         raise NotImplementedError
@@ -600,6 +606,9 @@ class PWI2Client(PWIClient):
 
     async def mount_connect(self) -> PWIStatus:
         return await self._cmd("mount", "connect")
+
+    async def mount_disconnect(self) -> PWIStatus:
+        return await self._cmd("mount", "disconnect")
 
     async def enable_motors(self) -> PWIStatus:
         return await self._cmd("mount", "enable")

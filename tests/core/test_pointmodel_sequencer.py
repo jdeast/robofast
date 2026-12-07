@@ -38,8 +38,15 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
+#: These tests plate-solve in process, which can hold the event loop for
+#: seconds on a loaded machine: FAST_SAFETY's 0.6 s weather staleness then
+#: revokes the lease mid-run (CI 2026-12-06, HP 2026-12-07). Weather and
+#: leases are not what these tests are about.
+SKY_SAFETY = {"stale_after": 5.0, "lease_ttl": 5.0}
+
+
 def sky_rig(make_rig, plan, tmp_path, truth=EQ, **pointing):
-    rig = make_rig(plan=plan)
+    rig = make_rig(plan=plan, safety=SKY_SAFETY)
     unit = rig.sequencer.units["t1"]
     mount = SkyMount(now, LAT, LON, slew_time=0.05)
     sky = sky_scene(truth)

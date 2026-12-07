@@ -606,6 +606,8 @@ class Aqawan:
                 # The PAC refuses while an error is still present (MINERVA's
                 # broken smoke-alarm supply, 2026-12-07): fine if what is left
                 # is non-critical.
+                if not self.config.noncritical_errors:
+                    raise
                 self._invalidate()
                 after = await self.status(max_age=0)
                 left = await self._errors_ok(after, fresh=True)

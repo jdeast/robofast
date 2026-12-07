@@ -148,6 +148,220 @@ async def test_power_cycle_then_exhausted_then_reset():
     assert "already power-cycled 1 time(s) tonight" in r.tried[-1][1] and r.exhausted
 
 
+# -- power cycles in a row (JDE 2026-12-05) ---------------------------------------------
+
+
+class Ticking:
+    """A clock that advances ``step`` s at every read (verify deadlines expire)."""
+
+    def __init__(self, step: float = 0.01) -> None:
+        self.t = 0.0
+        self.step = step
+
+    def __call__(self) -> float:
+        self.t += self.step
+        return self.t
+
+
+class CycledDevice(Device):
+    """Comes back after its ``good``-th power cycles (1-based), else stays dead."""
+
+    def __init__(self, good: set[int] = frozenset()) -> None:
+        super().__init__(fixed_by=None)
+        self.good = set(good)
+        self.cycles = 0
+
+    def event(self, what: str) -> None:
+        if what == "powercycle":
+            self.cycles += 1
+            self.broken = self.cycles not in self.good
+
+
+async def _parked(device, member):
+    return {"AtPark": True, "CameraState": 0, "CCDTemperature": 10.0}[member]
+
+
+def cycle_ladder(dev, clock, **policy):
+    events: list[tuple[str, dict]] = []
+    alarms: list[str] = []
+    pdu = FakePDU(dev)
+    pol = {**FULL, "steps": ["powercycle"], "min_interval": 1800, **policy}
+    lad = RecoveryLadder(
+        "t1",
+        {"camera": DevicePolicy.from_dict(pol)},
+        pdu=pdu,
+        sleep=no_sleep,
+        clock=clock,
+        alarm=alarms.append,
+        event=lambda what, **kw: events.append((what, kw)),
+    )
+    return lad, pdu, events, alarms
+
+
+async def _climb(lad, dev):
+    return await asyncio.wait_for(
+        lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=_parked), 5
+    )
+
+
+async def test_no_nightly_cap_with_max_powercycles_null():
+    dev = CycledDevice(good=set(range(1, 10)))
+    clock = Ticking()
+    lad, pdu, _, _ = cycle_ladder(dev, clock, max_powercycles=None)
+    for _ in range(5):
+        clock.t += 4000  # past escalate_window and min_interval
+        assert (await _climb(lad, dev)).recovered
+        dev.broken = True
+    assert pdu.cycled == [0] * 5
+    # The default (1) still caps the night.
+    dev2 = CycledDevice(good={1, 2})
+    clock2 = Ticking()
+    lad2, pdu2, _, _ = cycle_ladder(dev2, clock2)
+    assert (await _climb(lad2, dev2)).recovered
+    dev2.broken = True
+    clock2.t += 4000
+    r = await _climb(lad2, dev2)
+    assert not r.recovered and "already power-cycled 1 time(s)" in r.tried[-1][1]
+    assert pdu2.cycled == [0]
+
+
+async def test_three_failed_cycles_in_one_climb_then_refused():
+    dev = CycledDevice()  # never comes back
+    clock = Ticking()
+    lad, pdu, events, alarms = cycle_ladder(
+        dev, clock, max_powercycles=None, max_failed_powercycles=3, powercycle_attempts=5
+    )
+    saved: list[int] = []
+    lad.on_failed_cycles = lambda kind, n: saved.append(n)
+    r = await _climb(lad, dev)
+    # Stopped at the limit (3), not at powercycle_attempts (5).
+    assert pdu.cycled == [0, 0, 0] and r.exhausted and not r.recovered
+    assert "3 power cycles in a row did not bring it back" in r.tried[-1][1]
+    attempts = [kw["attempt"] for what, kw in events if what == "recovery_powercycle"]
+    assert attempts == [1, 2, 3]
+    assert [kw["in_a_row"] for w, kw in events if w == "recovery_powercycle_failed"] == [1, 2, 3]
+    assert [w for w, _ in events].count("recovery_powercycle_limit") == 1
+    assert any("no more power cycles tonight" in a for a in alarms)
+    assert saved == [1, 2, 3] and lad.failed_cycles["camera"] == 3
+    # Later in the night the rung refuses without switching anything.
+    clock.t += 10_000
+    r = await _climb(lad, dev)
+    assert "3 power cycles in a row did not bring it back" in r.tried[-1][1]
+    assert pdu.cycled == [0, 0, 0]
+
+
+async def test_a_cycle_that_brings_the_device_back_resets_the_count():
+    dev = CycledDevice(good={3, 6})
+    clock = Ticking()
+    lad, pdu, _, _ = cycle_ladder(
+        dev, clock, max_powercycles=None, max_failed_powercycles=3, powercycle_attempts=1
+    )
+    saved: list[int] = []
+    lad.on_failed_cycles = lambda kind, n: saved.append(n)
+    for _ in range(2):
+        clock.t += 4000
+        assert not (await _climb(lad, dev)).recovered
+    clock.t += 4000
+    assert (await _climb(lad, dev)).recovered  # the third cycle helps
+    assert saved == [1, 2, 0] and lad.failed_cycles["camera"] == 0
+    dev.broken = True
+    for _ in range(2):  # two more failures: 2 in a row, not 4
+        clock.t += 4000
+        assert not (await _climb(lad, dev)).recovered
+    assert lad.failed_cycles["camera"] == 2 and len(pdu.cycled) == 5
+    clock.t += 4000
+    assert (await _climb(lad, dev)).recovered  # cycle 6: not refused, and it helps
+    assert len(pdu.cycled) == 6 and saved[-1] == 0
+
+
+async def test_the_failed_count_survives_a_new_ladder_through_the_night_state(tmp_path):
+    from datetime import UTC, datetime
+
+    from robofast.night_state import NightState
+
+    when = datetime(2026, 12, 6, 3, 0, tzinfo=UTC)
+    ns = NightState(tmp_path / "ns.json", lambda t: "n20261205", lambda: when).load()
+    dev = CycledDevice()
+    clock = Ticking()
+    policy = {"max_powercycles": None, "max_failed_powercycles": 3, "powercycle_attempts": 2}
+    lad, pdu, _, _ = cycle_ladder(dev, clock, **policy)
+
+    def keep(kind, n):  # as the sequencer's _night_failed_cycles
+        ns.telescope("t1").failed_powercycles[kind] = n
+        ns.save()
+
+    lad.on_failed_cycles = keep
+    assert not (await _climb(lad, dev)).recovered
+    assert pdu.cycled == [0, 0]
+    # A new run of the night (a restart): a fresh ladder from the file.
+    again = NightState(tmp_path / "ns.json", lambda t: "n20261205", lambda: when).load()
+    assert again.telescopes["t1"].failed_powercycles == {"camera": 2}
+    lad2, pdu2, _, _ = cycle_ladder(dev, Ticking(), **policy)
+    for kind, n in again.telescopes["t1"].failed_powercycles.items():
+        lad2.restore_failed_cycles(kind, n)
+    r = await _climb(lad2, dev)
+    # One more failed cycle reaches 3: the second attempt is not made.
+    assert pdu2.cycled == [0] and "3 power cycles in a row" in r.tried[-1][1]
+
+
+async def test_min_interval_is_between_climbs_not_between_attempts():
+    dev = CycledDevice(good={2, 4})
+    clock = Ticking()
+    lad, pdu, _, _ = cycle_ladder(
+        dev, clock, max_powercycles=None, powercycle_attempts=2, escalate_window=1
+    )
+    r = await _climb(lad, dev)
+    assert r.recovered and pdu.cycled == [0, 0]  # the second attempt at once
+    dev.broken = True
+    clock.t += 100  # a new climb 100 s later: min_interval (1800 s) holds
+    r = await _climb(lad, dev)
+    assert not r.recovered and "power-cycled 100 s ago" in r.tried[-1][1]
+    assert pdu.cycled == [0, 0]
+
+
+async def test_a_refused_attempt_ends_the_rung():
+    """A guard refusing a later attempt (the camera started exposing) ends
+    the rung: nothing more is switched and the refusal is not a failed cycle."""
+    dev = CycledDevice()
+    clock = Ticking()
+    lad, pdu, _, _ = cycle_ladder(
+        dev, clock, max_powercycles=None, max_failed_powercycles=5, powercycle_attempts=3
+    )
+    state = {"AtPark": True, "CameraState": 0, "CCDTemperature": 10.0}
+
+    async def others(device, member):
+        return state[member]
+
+    orig = dev.event
+
+    def event(what):
+        orig(what)
+        if what == "powercycle":
+            state["AtPark"] = False  # someone unparked it after the first cycle
+
+    dev.event = event
+    r = await asyncio.wait_for(
+        lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=others), 5
+    )
+    assert pdu.cycled == [0] and "not parked" in r.tried[-1][1]
+    assert lad.failed_cycles["camera"] == 1
+
+
+def test_powercycle_count_validation():
+    for key, bad in [
+        ("max_powercycles", 0),
+        ("max_failed_powercycles", 0),
+        ("powercycle_attempts", 0),
+        ("powercycle_attempts", None),
+        ("max_failed_powercycles", 1.5),
+        ("max_powercycles", True),
+    ]:
+        with pytest.raises(ValueError, match=key):
+            DevicePolicy.from_dict({key: bad})
+    pol = DevicePolicy.from_dict({"max_powercycles": None, "max_failed_powercycles": 3})
+    assert pol.max_powercycles is None and pol.powercycle_attempts == 1
+
+
 @pytest.mark.parametrize(
     "others,why",
     [

@@ -331,7 +331,8 @@ calibrations), each a new :class:`Sequencer`. With a ``night_state``
 file), what one run decided for the night holds in the next: a telescope
 that gave up stays given up, a disabled camera stays disabled (the plan is
 told at the start; its cooler is not touched), the recovery ladders' power
-cycles count towards ``max_powercycles`` and ``min_interval`` (and the
+cycles count towards ``max_powercycles``, ``min_interval`` and
+``max_failed_powercycles`` (and the
 incidents and escalation agent runs towards theirs, the spectrograph's
 restarts towards ``max_restarts``) across the runs. A run
 reads it at its start (``night_state_restored`` per telescope it applies to)
@@ -1545,6 +1546,9 @@ class Sequencer:
                 u.recovery.alarm = lambda text, u=u: self.alarm(u.name, text)
                 u.recovery.event = lambda what, u=u, **kw: self._event(what, telescope=u.name, **kw)
                 u.recovery.on_cycle = lambda kind, u=u: self._night_cycle(u, kind)
+                u.recovery.on_failed_cycles = lambda kind, n, u=u: self._night_failed_cycles(
+                    u, kind, n
+                )
             if u.guider is not None and hasattr(u.guider, "on_alarm"):
                 # The guider's forwarded alarms (offset_high: docs/guider.md).
                 u.guider.on_alarm = lambda text, u=u: self.alarm(u.name, text)
@@ -2673,6 +2677,8 @@ class Sequencer:
             if unit.recovery is not None:
                 for kind, times in t.powercycles.items():
                     unit.recovery.restore_cycles(kind, [(now - w).total_seconds() for w in times])
+                for kind, n in t.failed_powercycles.items():
+                    unit.recovery.restore_failed_cycles(kind, n)
             if t.camera_disabled is not None:
                 unit.camera_disabled = unit.restored["camera_disabled"] = t.camera_disabled
                 self._tell_plan_camera(unit, False, t.camera_disabled)
@@ -2722,6 +2728,19 @@ class Sequencer:
         if ns is None:
             return
         ns.telescope(unit.name).powercycles.setdefault(kind, []).append(self.clock())
+        ns.save()
+
+    def _night_failed_cycles(self, unit: TelescopeUnit, kind: str, n: int) -> None:
+        """The recovery ladder's count of ``unit``'s ``kind`` power cycles in
+        a row that did not bring it back changed."""
+        ns = self.night_state
+        if ns is None:
+            return
+        failed = ns.telescope(unit.name).failed_powercycles
+        if n:
+            failed[kind] = n
+        else:
+            failed.pop(kind, None)
         ns.save()
 
     def _night_spectrograph(self) -> None:

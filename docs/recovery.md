@@ -99,7 +99,8 @@ night** (`giving_up`, reason "recovery ladder exhausted (...); escalation:
 the consecutive-error count.
 
 Power cycling is guarded: at most `max_powercycles` (1) a night per device
-and one per `min_interval` (1800 s); only with the telescope parked
+(`null`: no nightly cap) and one per `min_interval` (1800 s) between ladder
+climbs; only with the telescope parked
 (`requires_parked`), the camera idle (`requires_camera_idle`) and, with
 `camera_warm_above`, the CCD warmer than that -- the checks on the device
 being cycled itself are skipped when it cannot answer. A camera that cannot
@@ -113,6 +114,36 @@ it set, an unknown camera temperature still refuses another device's
 cycle, so a cooled CCD on a shared outlet is never cut off cold. The PDU
 server adds its own guards (below).
 
+Power cycles that do not help are limited by how many failed **in a row**
+rather than (or as well as) by a nightly cap (JDE 2026-12-05):
+
+* `max_failed_powercycles` (default `null`: off): once this many power
+  cycles of the device in a row did not bring it back (the rung's verify,
+  and the cooling check for a camera, failed after the cycle), the
+  `powercycle` rung refuses for the rest of the night ("N power cycles in a
+  row did not bring it back") and the ladder goes on to its next step and
+  escalation as for any refused rung. A cycle that does bring the device
+  back resets the count to 0. The ladder records
+  `recovery_powercycle_limit` and alarms ("no more power cycles tonight")
+  when the limit is reached.
+* `powercycle_attempts` (default 1): within one ladder climb, the
+  `powercycle` rung cycles again right away (another `boot_time`, another
+  verify) while the device does not come back, up to this many times.
+  `min_interval` applies between climbs, not between these attempts; every
+  other guard (parked, camera idle, `camera_warm_above`,
+  `requires_pwi_stop`, `max_powercycles`, `max_failed_powercycles`, the PDU
+  server's own) is checked again before each one, and each attempt counts
+  towards `max_powercycles` and `max_failed_powercycles`. An attempt that
+  fails before the PDU switched the outlet (a guard refused) ends the rung.
+  Each attempt is a `recovery_powercycle` event with `attempt` and
+  `attempts`; each that did not help is a `recovery_powercycle_failed`
+  event with the count `in_a_row`.
+
+For example, `"max_powercycles": null, "max_failed_powercycles": 3,
+"powercycle_attempts": 3` cycles as often as the night needs while cycles
+keep helping, and gives the device up (for power cycling) after three in a
+row that did not.
+
 **"A night" is the whole observing night, not one sequencer run.** The
 night is several sequencer processes (`deploy/robofast-sequencer@.service`:
 the evening calibrations, the night, its restarts after a crash, the
@@ -124,7 +155,8 @@ with a fresh ladder. The sequencer keeps the night's decisions in its
 of every run of the same night:
 
 * the power cycles per device (`max_powercycles` and `min_interval` count
-  them all, whichever run made them);
+  them all, whichever run made them), and the count of those in a row that
+  did not bring the device back (`max_failed_powercycles`);
 * a telescope that **gave up** for the night stays out (it is still parked
   by the startup cleanup, and its state stays `gave_up` in the status
   snapshot);

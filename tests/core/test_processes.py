@@ -220,8 +220,15 @@ async def test_supervisor_restart(site):
     hold = SAFETY["reopen_hold"]
     opened = await wait_until(lambda: site.dome.state() == 0, hold + 5, what="reopen")
     starts = seq.timeline.events("observe_start")
-    assert [e.detail["gen"] for e in starts] == [1, 2]
-    assert starts[1].t - t_ready >= hold
+    # Exactly one generation starts on the restarted supervisor, after the
+    # hold. Before the kill the sequencer may have started more than one: a
+    # lease poll timing out on a loaded machine (FAST_REMOTE's 0.5 s) cancels
+    # a generation and the next lease starts another (fast tier, 2026-12-05).
+    gens = [e.detail["gen"] for e in starts]
+    assert gens == sorted(gens) and gens[0] == 1
+    after = [e for e in starts if e.t >= t_ready]
+    assert len(after) == 1 and len(starts) >= 2
+    assert after[0].t - t_ready >= hold
     assert opened >= hold
     print(
         f"supervisor restart: up in {second.startup:.2f} s; reopened {opened:.2f} s"

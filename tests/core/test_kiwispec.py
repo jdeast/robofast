@@ -1294,3 +1294,20 @@ async def test_a_refresh_that_runs_out_of_time_alarms_until_one_completes():
     spec.delay = 0.0
     await k.refresh()
     assert k.alarms() == [] and k.server_unreachable is None
+
+
+async def test_spectrograph_pressure_high_is_its_own_frame_warning(http, sim, service):
+    """A frame taken with the spectrograph above max_spec_pressure carries a
+    pressure warning of its own (JDE 2026-12-07: separate from the heater's);
+    at or below the limit, none."""
+    k = service.kiwispec
+    limit = k.config.max_spec_pressure
+    k.readings["spec_pressure"] = {"value": 0.52, "at": time.time(), "ok_at": time.time()}
+    job = await run_job(http, "/calibrate", {"frames": [{"kind": "bias", "n": 1}]})
+    warns = job["results"][0]["warnings"]
+    hit = [w for w in warns if w.startswith("spectrograph pressure 0.52 mbar")]
+    assert hit == [f"spectrograph pressure 0.52 mbar > {limit} mbar"], warns
+    assert not [w for w in hit if "iodine" in w or "heater" in w]
+    k.readings["spec_pressure"] = {"value": limit, "at": time.time(), "ok_at": time.time()}
+    job = await run_job(http, "/calibrate", {"frames": [{"kind": "bias", "n": 1}]})
+    assert not [w for w in job["results"][0]["warnings"] if "spectrograph pressure" in w]

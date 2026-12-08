@@ -1043,3 +1043,97 @@ async def test_the_spectrograph_server_hangs_mid_night(make_rig, tmp_path):
     assert seqr.spectrograph_down is not None
     assert not [t for t in done if t > downs[1] + 60]
     assert rig.cams[0].exposures_started + rig.cams[1].exposures_started > images
+
+
+async def test_a_night_under_noncritical_enclosure_errors(make_rig):
+    """MINERVA Aqawan 2, 2026-12-07: the PAC reports ``Error=TRUE`` all the
+    time (its smoke-detector supply and panel fan-speed sensors have been
+    broken for years) and refuses ``CLEAR_ERRORS``. JDE: operate under such
+    errors. The Aqawan server marks them ``errors_noncritical`` on its fault
+    channel (``noncritical_errors``); before that, every pass read
+    "enclosure reports Error", so the enclosure never opened all night.
+
+    Here, at the shipped timings with MINERVA's fault channel: the listed
+    errors are present all night. The enclosure opens, nothing alarms about
+    the enclosure, and both telescopes observe; 6 h in, an error that is not
+    listed appears: a fault as before, and the enclosure closes within a
+    poll, a read, the dome timeout and the travel, and stays closed."""
+    forever = {"min_interval": 0}
+    plan = make(
+        [
+            group(
+                "a", telescopes=["t1"], exptime=300.0, count=3, cadence=forever, max_attempts=10**6
+            ),
+            group(
+                "b", telescopes=["t2"], exptime=300.0, count=3, cadence=forever, max_attempts=10**6
+            ),
+        ]
+    )  # fmt: skip
+    rig = make_rig(
+        safety={**SHIPPED_SAFETY, **FAULT_CHANNEL},
+        seq=SHIPPED_SEQ,
+        command_timeout=5.0,
+        telescopes=2,
+        plan=plan,
+    )
+    rig.dome._travel = TRAVEL
+    for tel in rig.tels:
+        tel._slew_time, tel._park_time = 30.0, 40.0
+    listed = ["DUPS_TVS", "SmokeAlarmPower", "PanelFansUnderSpd"]
+    chan: dict[str, Any] = {"names": listed}
+    dome_action = rig.dome.Action
+
+    def faults_action(name: str, parameters: str = "") -> str:
+        if name != "Faults":
+            return dome_action(name, parameters)
+        names = chan["names"]
+        return json.dumps(
+            {
+                "fault": False,
+                "error": True,
+                "faults": None,
+                "errors": "Success=TRUE, " + ", ".join(f"{n} 2026/11/25,21:21:35" for n in names),
+                "estop": False,
+                "errors_noncritical": set(names) <= set(listed),
+                "error_names": names,
+            }
+        )
+
+    rig.dome.Action = faults_action
+    sup, tl = rig.supervisor, rig.timeline
+    serve = asyncio.create_task(plan.serve())
+    await rig.start()
+    open_samples: list[float] = []
+    closed_after: list[float] = []
+    try:
+        for _ in range(6 * 3600):
+            await asyncio.sleep(1.0)
+            open_samples.append(1.0 if rig.dome_open() else 0.0)
+        assert sup.fault is None and "SmokeAlarmPower" in (
+            sup.status()["enclosure_errors_noncritical"] or ""
+        )
+        images = rig.cams[0].exposures_started, rig.cams[1].exposures_started
+        alarms = list(sup.alarms)
+        chan["names"] = [*listed, "MotorOverCurrent"]
+        t_crit = time.monotonic()
+        while not rig.dome_closed() and time.monotonic() - t_crit < 600:
+            await asyncio.sleep(1.0)
+        closed_after.append(time.monotonic() - t_crit)
+        for _ in range(3600):
+            await asyncio.sleep(1.0)
+            assert rig.dome_closed(), f"reopened {time.monotonic() - t_crit:.0f} s after"
+    finally:
+        serve.cancel()
+    # Opened after the start's reopen hold, and never closed again until the
+    # critical error.
+    first = open_samples.index(1.0)
+    assert first < SHIPPED_SAFETY["reopen_hold"] + 300, f"first open at {first} s"
+    closed = [t for t, x in enumerate(open_samples) if t > first and not x]
+    assert not closed, f"closed at {closed[0]} s under non-critical errors"
+    assert all(n > 20 for n in images), images
+    assert not [a for a in alarms if "enclosure" in a.lower()], alarms[:5]
+    assert tl.events("enclosure_errors_noncritical")
+    sp = SHIPPED_SAFETY
+    bound = sp["poll_interval"] + sp["read_timeout"] + sp["dome_timeout"] + TRAVEL + 5
+    assert closed_after[0] <= bound, f"closed {closed_after[0]:.0f} s after a critical error"
+    assert "MotorOverCurrent" in (sup.fault or "")

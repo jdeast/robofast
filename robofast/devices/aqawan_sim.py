@@ -29,7 +29,10 @@ when it runs as a process): :meth:`set_fault` (an E-stop-like fault: motion
 stops and is refused; ``clearable=False`` survives ``CLEAR_FAULTS``;
 ``blocks_motion=False`` is a fault that only refuses opening, so a close
 still works),
-:meth:`set_error`, :meth:`set_door`, :meth:`set_op_mode` (``MANUAL`` refuses
+:meth:`set_error`, :meth:`set_errors` (named errors in the real PAC's
+``GET_ERRORS`` format; ``clearable=False``, the default, makes
+``CLEAR_ERRORS`` answer ``errors still present``, as MINERVA's Aqawan 2
+does for its broken smoke-alarm supply), :meth:`set_door`, :meth:`set_op_mode` (``MANUAL`` refuses
 motion), :meth:`set_mode`: ``ok``, ``hang`` (read, never answer), ``silent``
 (close every connection at once), ``garble`` (truncate ``STATUS``), ``slow``
 (answer after ``slow_delay``).
@@ -136,6 +139,9 @@ class AqawanSim:
         self.fault_clearable = True
         self.fault_blocks_motion = True
         self.error: str | None = None
+        #: Named errors (set_errors): (name, PAC timestamp) in order.
+        self.errors: list[tuple[str, str]] = []
+        self.errors_clearable = False
         self.doors = {"EntryDoor1": "CLOSED", "EntryDoor2": "CLOSED", "PanelDoor": "CLOSED"}
         self.op_mode = "AUTO"
         self.lights_on = True
@@ -234,6 +240,14 @@ class AqawanSim:
         with self._lock:
             self.error = text
 
+    def set_errors(self, names: list[str] | tuple[str, ...], *, clearable: bool = False) -> None:
+        """Named PAC errors, as the real PAC lists them in ``GET_ERRORS``
+        (``Success=TRUE <stamp>, NAME <stamp>, ...``); empty: none."""
+        stamp = time.strftime("%Y/%m/%d,%H:%M:%S")
+        with self._lock:
+            self.errors = [(n, stamp) for n in names]
+            self.errors_clearable = clearable
+
     def set_door(self, door: str, state: str) -> None:
         with self._lock:
             if door not in self.doors:
@@ -276,7 +290,7 @@ class AqawanSim:
             ("Heartbeat", f"{int(hb)}"),
             ("SystemUpTime", f"{int(now - self._booted)}"),
             ("Fault", "TRUE" if self.fault else "FALSE"),
-            ("Error", "TRUE" if self.error else "FALSE"),
+            ("Error", "TRUE" if self.error or self.errors else "FALSE"),
             ("PanelExhaustTemp", "21.5"),
             ("EnclTemp", "12.0"),
             ("EnclExhaustTemp", "12.5"),
@@ -312,6 +326,9 @@ class AqawanSim:
             if command == "GET_FAULTS":
                 return f"Faults={self.fault or 'None'}"
             if command == "GET_ERRORS":
+                if self.errors and not self.error:
+                    listed = ", ".join(f"{n} {ts}" for n, ts in self.errors)
+                    return f"Success=TRUE, {listed}"
                 return f"Errors={self.error or 'None'}"
             if command == "CLEAR_FAULTS":
                 if self.fault and not self.fault_clearable:
@@ -320,6 +337,10 @@ class AqawanSim:
                 return "Success=TRUE"
             if command == "CLEAR_ERRORS":
                 self.error = None
+                if self.errors and not self.errors_clearable:
+                    listed = ", ".join(n for n, _ in self.errors)
+                    return f"Success=FALSE, errors still present {listed}"
+                self.errors = []
                 return "Success=TRUE"
             if command in ("LIGHTS_ON", "LIGHTS_OFF"):
                 self.lights_on = command == "LIGHTS_ON"
@@ -366,6 +387,8 @@ class AqawanSim:
             self.set_fault(rest or "Motor overload", blocks_motion=False)
         elif what == "ERROR":
             self.set_error(rest or None)
+        elif what == "ERRORS":
+            self.set_errors(args[1:])
         elif what == "DOOR" and len(args) == 3:
             self.set_door(args[1], args[2])
         elif what == "OPMODE" and len(args) == 2:

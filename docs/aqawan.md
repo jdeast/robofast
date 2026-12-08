@@ -29,7 +29,9 @@ has confirmed (JDE, 2026-10-31) and the policy built on it.
 
 Every command the server sends names an absolute target (`OPEN_SHUTTER_n`,
 `CLOSE_SEQUENTIAL`, `CLOSE_SHUTTERS`, `STOP`, `LIGHTS_OFF`), is a query
-(`STATUS`, `GET_FAULTS`, `GET_ERRORS`), or restarts a timer (`HEARTBEAT`).
+(`STATUS`, `GET_FAULTS`, `GET_ERRORS`), restarts a timer (`HEARTBEAT`), or
+clears latched faults or errors (`CLEAR_FAULTS`, `CLEAR_ERRORS`: a second
+clear finds nothing left to clear).
 A duplicate asks for what is already happening. That the PAC ignores such a
 duplicate is assumed (not yet seen on hardware); the simulator does, and a
 test checks that a duplicated open does not restart the shutter's travel.
@@ -110,6 +112,66 @@ about `errors_refresh` plus one poll, and the supervisor closes as before.
 The parsing is `parse_error_names` in `aqawan_server.py`; the simulator's
 `set_errors(names, clearable=False)` models such errors.
 
+## Routine fault clearing (legacy `CLEAR_FAULTS`)
+
+Legacy MINERVA's dome daemon (`minerva_library/domeControl.py` in
+MinervaCollaboration/minerva-control) sent `CLEAR_FAULTS` to each Aqawan's
+PAC on every pass of its loop, which ran every 14 s (`sleeptime =
+max(14.0 - elapsed, 0)`, "ensure 4 heartbeats before timeout"). If the
+reply contained `Estop` it mailed once, "Aqawan ... Estop has been
+pressed!", and when a later reply no longer did, "Estop has been
+cleared." (A separate legacy script, `estop.py`, did the same every second
+to drive the PAC's alert sounder.) It never sent `CLEAR_ERRORS` routinely.
+
+Why robofast does it too: on 2026-12-05 an E-stop latched in MINERVA Aqawan
+1's PAC. The E-stop itself was reset at the enclosure on 12-07, but the PAC
+kept reporting the latched `Estop` fault until a `CLEAR_FAULTS` was sent by
+hand on 12-08; it cleared at once and did not re-latch. Under legacy the
+latch would have gone within one 14 s pass; robofast's supervisor treated
+it as a fault (enclosure unsafe) for days, since automatic fault clearing
+is off in an operator mode and never clears an E-stop anyway. JDE
+(2026-12-08): make robofast match legacy.
+
+The Aqawan server does it in its own loop (`clear_faults_interval`, default
+14 s, legacy's period; `null` turns it off), like the legacy daemon, so it
+runs whatever the supervisor does: any mode (robotic, attended,
+engineering, shadow, an operator hold), with or without
+`fault_auto_clear`, and even with no supervisor running. `CLEAR_FAULTS`
+moves nothing, so it goes out whatever the shutters' state. Never
+`CLEAR_ERRORS` (that stays `ClearFaults`' and `noncritical_errors`'
+business), never `RESET_PAC`, never the emergency close latch, and never
+anything that moves the roof. A read-only (shadow) server never sends it.
+
+After each clear the server reads `STATUS` again and judges:
+
+| After the clear | Then |
+|---|---|
+| the PAC had a Fault and it is gone | the latch was stale: logged once (`routine CLEAR_FAULTS cleared the PAC's latched fault (...)`), counted in the fault channel's `routine_clear` (`cleared`, `last_cleared`, `last_cleared_at`); the supervisor logs it and adds an `enclosure_routine_clear` timeline event. The enclosure operates again without an operator |
+| the PAC refused (`Success=FALSE`), its reply names an E-stop (legacy's test), or `STATUS` still reports Fault | the fault *persists* (an E-stop still pressed): logged once per change, `routine_clear.persisting` names it, and the fault channel reports the fault (`estop: true` for an E-stop) until a later routine clear leaves none, even if `STATUS` drops the flag in between. `OpenShutter` is refused meanwhile |
+| no Fault before or after | nothing logged |
+
+A persisting E-stop stays critical: the supervisor raises one critical
+alarm (`E-STOP reported by the enclosure ...: the enclosure's routine
+CLEAR_FAULTS could not clear it, so it is still engaged`), the enclosure
+stays closed, and nothing else clears it (the supervisor's automatic clear
+never touches an E-stop, and the server refuses an automatic `ClearFaults`
+while one is named). Once someone releases it at the enclosure, the next
+routine clear clears the latch, and the supervisor logs `estop_cleared`.
+
+The fault channel's `routine_clear` (only while the routine clear runs):
+
+```json
+"routine_clear": {"interval": 14.0, "cleared": 1, "last_cleared": "Faults=Estop",
+                  "last_cleared_at": "2026-12-08T03:12:44+00:00", "persisting": null}
+```
+
+The simulator models both cases: `set_fault(text)` is a latched fault whose
+cause is gone (`CLEAR_FAULTS` clears it; `SIM STALEESTOP`), and
+`set_fault(text, clearable=False)` one whose cause persists (`SIM ESTOP`):
+`CLEAR_FAULTS` answers `Success=FALSE, <text>`, or with
+`clear_reply="accept"` `Success=TRUE` while the fault stays (what the real
+PAC answers for a pressed E-stop is not known; the server handles both).
+
 ## Automatic fault clearing
 
 JDE, 2026-10-31: "let's start there". The supervisor owns the policy, since
@@ -119,7 +181,7 @@ JDE, 2026-10-31: "let's start there". The supervisor owns the policy, since
 | Rule | How |
 |---|---|
 | Only with both shutters confirmed closed | the fault channel's `shutters` are both `CLOSED` *and* `ShutterStatus` reads closed; the server refuses otherwise too. A fault with the enclosure open closes it first (above), and the clear comes after |
-| Never an E-stop | `estop`, or fault text naming one: a **critical** alarm, no clear; an operator resets the E-stop and clears faults. The server also refuses an automatic clear (note `auto: ...`) of an E-stop |
+| Never an E-stop | `estop`, or fault text naming one: a **critical** alarm, no clear; an operator releases the E-stop (the routine `CLEAR_FAULTS` above then clears the latch). The server also refuses an automatic clear (note `auto: ...`) of an E-stop |
 | Never an emergency close latch | an operator's own close (`docs/console.md`); only an operator releases it |
 | Not before the fault text has arrived | so an E-stop can be recognised |
 | At most once per hour | `fault_auto_clear_interval`, 3600 s; every automatic clear raises an alarm (`automatic fault clear #n ...`) and a `fault_auto_clear` timeline event |

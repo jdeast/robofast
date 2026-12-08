@@ -109,6 +109,8 @@ import pytest
 
 from robofast import SequencerConfig
 from robofast.cooling import CameraCooling, CoolingConfig
+from robofast.devices.aqawan_server import Aqawan, AqawanConfig
+from robofast.devices.aqawan_sim import AqawanSim, InProcessPAC
 from robofast.doorbell import ring
 from robofast.plan import CalibrationPlan, StaticPlan
 from robofast.recovery import RecoveryLadder
@@ -1137,3 +1139,106 @@ async def test_a_night_under_noncritical_enclosure_errors(make_rig):
     bound = sp["poll_interval"] + sp["read_timeout"] + sp["dome_timeout"] + TRAVEL + 5
     assert closed_after[0] <= bound, f"closed {closed_after[0]:.0f} s after a critical error"
     assert "MotorOverCurrent" in (sup.fault or "")
+
+
+@pytest.mark.parametrize("estop", ["released", "pressed"])
+async def test_a_night_with_a_latched_estop(make_rig, estop):
+    """MINERVA Aqawan 1, 2026-12-05 to 12-08: an E-stop latched in the PAC.
+    The E-stop itself was reset at the enclosure on 12-07, but the PAC kept
+    the latched ``Estop`` fault until a ``CLEAR_FAULTS`` was sent by hand on
+    12-08 (it cleared at once, for good); the supervisor treated the stale
+    latch as a fault all along, and in an operator mode automatic clearing
+    is off. Legacy MINERVA sent ``CLEAR_FAULTS`` on every pass of its 14 s
+    dome loop (``domeControl.py``), so the latch would have gone within a
+    pass. JDE 2026-12-08: match legacy.
+
+    Two enclosures, each a supervisor and its own telescope, with the Aqawan
+    server's enclosure logic (its routine clear at the shipped 14 s) over
+    the PAC simulator as the fault channel, at the shipped timings. The night
+    starts with an ``Estop`` latched in enclosure A. ``released``: the
+    routine clear clears it, nobody steps in, and both enclosures observe.
+    ``pressed`` (its cause persists): A stays closed all night with one
+    critical alarm, and B observes."""
+    night = 4 * 3600
+    rigs, sims, aqs = [], [], []
+    for name in ("aqawan1", "aqawan2"):
+        rig = make_rig(
+            safety={**SHIPPED_SAFETY, **FAULT_CHANNEL},
+            seq=SHIPPED_SEQ,
+            command_timeout=5.0,
+            exptime=300.0,
+        )
+        rig.dome._travel = TRAVEL
+        rig.tel._slew_time, rig.tel._park_time = 30.0, 40.0
+        sim = AqawanSim(heartbeat_timeout=None)
+        aq = Aqawan(InProcessPAC(sim), AqawanConfig.from_dict({"name": name, "open_order": [1, 2]}))  # type: ignore[arg-type]
+        rigs.append(rig)
+        sims.append(sim)
+        aqs.append(aq)
+    sims[0].set_fault("Estop", clearable=estop == "released")
+    chans: list[str] = ["", ""]
+
+    def channel(i: int):
+        dome_action = rigs[i].dome.Action
+
+        def faults_action(name: str, parameters: str = "") -> str:
+            if name != "Faults":
+                return dome_action(name, parameters)
+            return chans[i]
+
+        return faults_action
+
+    async def serve_channel(i: int) -> None:
+        while True:
+            chans[i] = json.dumps(await aqs[i].faults())
+            await asyncio.sleep(1.0)
+
+    tasks = [asyncio.create_task(aq.routine_clear_loop()) for aq in aqs]
+    tasks += [asyncio.create_task(serve_channel(i)) for i in range(2)]
+    for i, rig in enumerate(rigs):
+        rig.dome.Action = channel(i)
+    await asyncio.sleep(2.0)  # the Aqawan servers start before the supervisors
+    for rig in rigs:
+        await rig.start()
+    opened = [0, 0]
+    try:
+        for _ in range(night):
+            await asyncio.sleep(1.0)
+            for i, rig in enumerate(rigs):
+                opened[i] += rig.dome_open()
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for aq in aqs:
+            await aq.shutdown()
+
+    def estop_alarms(rig) -> list[str]:
+        return [
+            e.detail["msg"]
+            for e in rig.timeline.events("alarm")
+            if e.detail["msg"].startswith("E-STOP")
+        ]
+
+    b = rigs[1]
+    assert opened[1] > night - SHIPPED_SAFETY["reopen_hold"] - 600, opened
+    assert b.cam.exposures_started > 20 and not estop_alarms(b)
+    a = rigs[0]
+    if estop == "released":
+        assert sims[0].fault is None
+        assert opened[0] > night - SHIPPED_SAFETY["reopen_hold"] - 600, opened
+        assert a.cam.exposures_started > 20
+        assert not estop_alarms(a) and a.supervisor.fault is None
+        [ev] = a.timeline.events("enclosure_routine_clear")
+        assert ev.detail["cleared"] == "Faults=Estop"
+    else:
+        assert sims[0].fault == "Estop" and opened[0] == 0
+        assert a.cam.exposures_started == 0
+        [alarm] = estop_alarms(a)  # one, all night
+        assert "could not clear it" in alarm
+        assert not a.timeline.events("enclosure_routine_clear")
+    for sim in sims:
+        cmds = sim.commands()
+        # Legacy's cadence, and nothing but CLEAR_FAULTS beyond the queries.
+        assert cmds.count("CLEAR_FAULTS") >= night / 14.0 - 5
+        assert set(cmds) <= {"STATUS", "GET_FAULTS", "CLEAR_FAULTS"}, set(cmds)

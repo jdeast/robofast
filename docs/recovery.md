@@ -26,39 +26,104 @@ Per device (`telescope`, `camera`, `focuser`, `rotator`, `filterwheel`,
 2. `restart` -- restart the vendor software with a hook: `{"command": [...]}`
    (must exit 0 within `step_timeout`; e.g. a service restart on the
    telescope's Windows PC over ssh) or `{"url": ..., "method": "POST"}`;
-   then `settle` s and reconnect (see "The restart hook").
-3. `home` (telescope only) -- if robofast's PWI server (docs/pwi.md) reports
+   then `settle` s (a telescope's default: 10 s, legacy `startPWI`) and
+   reconnect (see "The restart hook").
+3. `reenable` (telescope only; opt in by listing it) -- re-commutate a
+   drive without cutting its power: see "Re-enabling the mount" below.
+4. `home` (telescope only) -- if robofast's PWI server (docs/pwi.md) reports
    the mount not homed (`Action("Status")`: `homed`), its Alpaca `FindHome`
    (unparking first and parking again after, if it was parked), then wait
    until `Slewing` reads false; bounded by `home_timeout` (300 s) instead
-   of `step_timeout`. The server homes only with `allow_find_home: true`
+   of `step_timeout`. If an axis drops during the home (or PWI loses the
+   mount), the mount is brought up again once (`MountConnect` if needed,
+   `MotorsEnable` with its retries) and `FindHome` sent again, with its own
+   `home_timeout` (legacy `home()` did the same: "Motors no longer
+   enabled; reinitializing. Commutation problem?"). The server homes only with `allow_find_home: true`
    in its config: otherwise (`CanFindHome` false, or `FindHome` answering
    NotImplemented) the rung is **skipped** -- logged and alarmed as
    unavailable, never counted as a recovery -- and so is it on a telescope
    that is not a PWI server or that reports itself homed.
-4. `powercycle` -- `Action("PowerCycle", "<switch>")` on the PDU's Alpaca
-   Switch server (below), `boot_time` s, reconnect. A PDU server whose
-   action is named differently: `powercycle.action`. A device that
+5. `powercycle` -- `Action("PowerOff", "<switch>")` on the PDU's Alpaca
+   Switch server (below), `off_time` s (default 60), `Action("PowerOn")`
+   (sent whatever happens in between), `boot_time` s (default 60),
+   reconnect. `"off_time": null` uses the PDU's own reboot instead
+   (`Action("PowerCycle")`: an APC keeps the outlet off ~5-25 s); a PDU
+   server whose reboot action is named differently: `powercycle.action`. A device that
    shares its power and USB with the mount says so (`requires_pwi_stop`,
    below). On the **telescope**, the outlet is the mount's own (MINERVA's
    `panel`): see "Power-cycling the mount" below -- the rung reconnects
    PWI to the mount and homes it, and counts only once it is homed.
 
 On a telescope served by robofast's PWI server, `reconnect` and `restart`
-also reconnect PWI to the mount: `Action("MountConnect")` if `Status` says
-PWI is not connected, then `Action("MotorsEnable")` if both axes are
-disabled -- the state of a PWI that was just started. An axis PWI disabled
-while connected (a drive fault, e.g. PWI4's I2t) is left disabled: the
-telescope is not usable and the ladder climbs on.
+(and the power cycle and home rungs) also bring the mount up, as legacy
+`cdk700.initialize()` did: `Action("MountConnect")` if `Status` says PWI
+is not connected, then `connect_settle` s; then, if **either** axis is
+disabled, `Action("MotorsEnable")` and `enable_settle` s, and if an axis is
+still disabled or reports a drive error, `Action("MotorsDisable")`,
+`enable_retry_delay` s and `MotorsEnable` again, up to `enable_attempts`
+times. Before each `MotorsEnable` the ladder waits for the PWI server's
+`setmodel` to finish (`model_busy` in its Status, at most 60 s): commands
+go one at a time, as legacy sent them.
 
-PWI answers `MountConnect` and `MotorsEnable` at once and acts later, so
-each is followed by polling `Status` until PWI reports the mount connected
-(both axes enabled), for at most `mount_connect_timeout` (default 120 s)
-each; the rung fails with "PWI did not connect to the mount within N s"
-otherwise. A controller still booting after its panel power cycle connects
-only after some seconds (MINERVA T3/T4 2026-11-26: not connected 5 s after
-`MountConnect`, connected minutes later; the ladder used to send
-`MotorsEnable` at once and give up).
+### The mount's waits
+
+PWI2 gives no feedback on a mount controller that is still booting or a
+drive that is still commutating: it answers `connect` and `enable` at once
+and acts later, or not at all. So the waits between the steps are **fixed
+sleeps, slept in full** (JDE 2026-12-07); `Status` is read only after each,
+to confirm what it did, and never shortens one. Each is a key of the
+telescope's policy; the defaults are legacy MINERVA's
+(`minerva_library/cdk700.py`, minerva-control 08b3811):
+
+| key | default | when | legacy |
+|---|---|---|---|
+| `powercycle.off_time` | 60 s | the outlet off | `powercycle()`, line 2106 |
+| `powercycle.boot_time` | 60 s | after power on | 30 s, line 2108 |
+| `pwi_start.settle`, `restart.settle` | 10 s | after PWI is started | `startPWI()`, line 2166 |
+| `connect_settle` | 10 s | after `MountConnect` | `initialize()`, line 227 |
+| `enable_settle` | 5.25 s | after `MotorsEnable` | `initialize()`, line 234 |
+| `enable_retry_delay` | 5 s | an enable that did not take, then again | `mountEnableMotors()`, line 841 |
+| `enable_attempts` | 3 | `MotorsEnable` in a row | 2 per `initialize()`, 837-847 |
+| `disable_settle` | 5 s | after `MotorsDisable` (`reenable`) | none (JDE's hand recovery) |
+| `disconnect_settle` | 5 s | after `MountDisconnect` (`reenable`) | none (`shutdown()`, 2096-2098) |
+
+After `connect_settle`, `Status` is polled until PWI reports the mount
+connected, for at most `mount_connect_timeout` (120 s) more: a controller
+still booting after its panel power cycle connects only after some
+seconds (MINERVA T3/T4 2026-11-26).
+
+Why: legacy took about 170 s from the panel's power on to `MotorsEnable`
+(T2's logs, 2026-06-21..23: 30 s boot, 10 s after starting PWI, 10 s more
+in `recover()` (line 1045), 10 s after connecting, each grown by
+`extra_sleep` = 10 s per failure so far); robofast took about 30 s, and
+sent `MotorsEnable` 7 s after `MountConnect` while the PWI server's
+`setmodel` was still in flight (T2, 2026-12-04 03:15: an altitude drive
+fault 29606, and the ladder gave up). The PDU's own reboot kept the panel
+off ~25 s where legacy kept it off 60 s, and the Parker drive manual asks
+for 1-2 min between power cycles. Legacy's growing `extra_sleep` is not
+reproduced: the waits are fixed, and a site that needs longer sets them.
+
+### Re-enabling the mount
+
+On 2026-12-07 JDE recovered T2 (altitude drive fault 29606) by hand with
+motors disable, mount disconnect, connect, motors enable, home; T3 (a flaky
+azimuth commutation, "Timeout during phase 3") needed the same after a
+panel power cycle. The `reenable` rung (list it before `home`) does that
+without the power cycle. With PWI connected and an axis disabled or
+reporting a drive error (otherwise it is **skipped**):
+
+1. `AbortSlew`, and the mount must hold still (`fault_still_time`,
+   `fault_still_deg`, as for the unparked panel cycle below), else the rung
+   fails;
+2. `Action("MotorsDisable")`, `disable_settle` s;
+3. `Action("MountDisconnect")` (PWI2's `mount disconnect`, legacy
+   `mountDisconnect`; the PWI server refuses it while the mount tracks or
+   homes), `disconnect_settle` s;
+4. `Action("MountConnect")`, `connect_settle` s, until connected;
+5. `MotorsEnable` with its retries, as above.
+
+It counts once the mount is usable (connected, both axes enabled, homed if
+`steps` lists `home`; else `home` comes next).
 
 A rehearsal's preflight (robofast/testing/rehearsal.py) admits a telescope
 whose start-up check failed only if its ladder **recovered** it, not merely
@@ -275,9 +340,10 @@ the rate limits):
 
 1. with `requires_pwi_stop` (legacy stopped PWI before cycling the panel
    and started it after: MINERVA T1 and T2), runs `pwi_stop`;
-2. power-cycles the outlet and waits `boot_time`;
-3. runs `pwi_start` (also when the cycle failed);
-4. reconnects, `Action("MountConnect")`, `Action("MotorsEnable")`;
+2. power-cycles the outlet (off, `off_time`, on) and waits `boot_time`;
+3. runs `pwi_start` (also when the cycle failed) and waits its `settle`;
+4. reconnects, `Action("MountConnect")`, `connect_settle`,
+   `Action("MotorsEnable")` with its retries (above);
 5. **homes** the mount (as the `home` rung: `FindHome`, until it stops);
 6. counts as recovered only when `Status` shows the mount connected,
    enabled **and homed** -- whether or not `steps` lists `home`. A PWI
@@ -288,8 +354,9 @@ So the order is always powercycle, then home, even in the usual ladder
 `["reconnect", "restart", "home", "powercycle"]` (whose `home` rung, before
 the cycle, fails at once on a mount PWI cannot drive -- "cannot home: PWI is
 not connected to the mount" -- without unparking it, so the cycle's
-`requires_parked` still holds). Its bound is `step_timeout` (the hooks and
-`boot_time`) plus `home_timeout` plus `verify_timeout`.
+`requires_parked` still holds). Its bound is `step_timeout` (the hooks)
+plus `off_time`, `boot_time`, twice `home_timeout` and twice the time the
+mount's waits may take, plus `verify_timeout`.
 
 The PWI server must not let its altitude limit watch stop the home of an
 unhomed mount (its encoders read 0 deg, "below the horizon"): that is the
@@ -299,9 +366,10 @@ A camera's rung on its own outlet (MINERVA's `inst`) is the camera alone:
 no `requires_pwi_stop`, the mount is not touched.
 
 **MINERVA.** `sites/minerva/remote/t1_recovery.example.json` and
-`t2_recovery.example.json`: telescope `reconnect`, `restart`, `home`,
-`powercycle` (panel, switch 1 of `t1_pdu.json`/`t2_pdu.json`, with
-`requires_pwi_stop`); camera `reconnect`, `powercycle` (inst, switch 2,
+`t2_recovery.example.json`: telescope `reconnect`, `reenable`, `restart`,
+`home`, `powercycle` (panel, switch 1 of `t1_pdu.json`/`t2_pdu.json`, with
+`requires_pwi_stop`, `off_time` 60, `boot_time` 60, `powercycle_attempts`
+2; `connect_settle` 10); camera `reconnect`, `powercycle` (inst, switch 2,
 `camera_warm_above` -5 C). Their hooks are the site deployment's.
 `tests/core/test_powercycle_recovery.py` replays T2's 2026-11-09 failure
 (the mount controller dropped off the network) on simulators.
@@ -560,6 +628,12 @@ dependency; `apc_pdu.py`: PowerNet-MIB `sPDUOutletCtl`, as legacy
   refused.
 - `Action("PowerCycle", id)` only for `cycle: true` outlets, at most once
   per `min_cycle_interval` s each; `Action("Status")` lists every outlet.
+- `Action("PowerOff", id)` and `Action("PowerOn", id)`: the same cycle in
+  two steps, so the caller chooses how long the outlet stays off (the
+  ladder's `off_time`). Only for `cycle: true` outlets; `PowerOff` counts
+  as the cycle for `min_cycle_interval`; an outlet switched off so is
+  switched on by the server itself `max_off_time` s (default 300) later if
+  no `PowerOn` came.
 - SNMP communities come only from `credentials`, a JSON file
   `{"read": ..., "write": ...}` readable by its owner alone (mode 600);
   never in the config, never logged.
@@ -606,6 +680,12 @@ exhaustion, the power-cycle guards, step bounds, a cycle through the real
 server and simulator, `requires_pwi_stop`, the guider's ladder on a
 simulated guider service, and the sequencer recovering one telescope or
 giving up on it while the other observes on);
+`tests/core/test_mount_reenable.py` (the mount's waits and the `reenable`
+rung: a drive fault 29606 on the first enable recovered without a power
+cycle; T2's 2026-12-04 enable too soon after the connect, replayed on a
+virtual clock with the gaps asserted; one axis disabled; an axis lost
+mid-home; `off_time` through the PDU server; and a seeded night,
+`-m fault_nights`, with T2's drive faulting mid-night);
 `tests/core/test_powercycle_recovery.py` (a PWI2 simulator whose mount
 controller drops, as T2's did on 2026-11-09: reconnect, restart and home
 fail, the `panel` cycle through the PDU server on its simulator with

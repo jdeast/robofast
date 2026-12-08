@@ -42,10 +42,11 @@ Actions on the telescope:
 | `SelectPort` | `"1"`, `"2"` or a `ports` name (`"imager"`, `"fau"`) | M3 to that port; waits until PWI reports it (`m3_timeout` in all; then `m3 stop` and an error). A goto PWI ignored (the reported port unchanged after `m3_resend_after` s) is sent again, at most `m3_retries` times. The sequencer's `port_action`. |
 | `Offset` | `{"east": E, "north": N}` arcsec on the sky | RA/Dec offset (RA `E / cos Dec`); tracking; at most `max_offset` |
 | `MountConnect` | | PWI connects to the mount controller (moves nothing) |
+| `MountDisconnect` | | PWI2: PWI disconnects from it (legacy `mountDisconnect`; the recovery ladder's `reenable` rung); refused while the mount tracks or homes |
 | `MotorsEnable` / `MotorsDisable` | | both axis motors |
 | `FindHome` | `"both"`, `"0"` (azimuth) or `"1"` (altitude) | home; only with `allow_find_home`; one axis needs PWI4 4.1.7+ |
 | `Stop` | | mount stop; works without `Connected` |
-| `Status` | | JSON: PWI's typed status and the server's state |
+| `Status` | | JSON: PWI's typed status and the server's state (`model_busy`: a `setmodel` is due, sent or being verified; the recovery ladder waits for it before `MotorsEnable`) |
 
 ## Command mapping
 

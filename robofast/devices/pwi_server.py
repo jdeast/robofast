@@ -48,6 +48,9 @@ Actions (telescope)
 * ``Offset``: ``{"east": E, "north": N}`` arcsec on the sky; RA offset
   ``E / cos(Dec)``. Needs tracking; refused beyond ``max_offset``.
 * ``MountConnect``: PWI connects to the mount controller (moves nothing).
+* ``MountDisconnect`` (PWI2 only): PWI disconnects from it (legacy
+  ``cdk700.mountDisconnect``; the recovery ladder's ``reenable`` rung, after
+  ``MotorsDisable``). Refused while the mount tracks or homes.
 * ``MotorsEnable`` / ``MotorsDisable``: enable / disable both axes.
   **Enabling is never implicit**: nothing here enables motors, homes or
   moves on its own, and connecting (Alpaca or PWI) never does.
@@ -201,6 +204,7 @@ TELESCOPE_ACTIONS = (
     PORT_ACTION,
     "Offset",
     "MountConnect",
+    "MountDisconnect",
     "MotorsEnable",
     "MotorsDisable",
     "FindHome",
@@ -1588,6 +1592,36 @@ class PWIMount:
         with contextlib.suppress(PWIError):
             await self.check_model()
 
+    async def mount_disconnect(self) -> None:
+        st = await self.status(0)
+        if st.tracking or st.finding_home:
+            raise AlpacaException(
+                INVALID_OPERATION,
+                "MountDisconnect: the mount is "
+                + ("homing" if st.finding_home else "tracking")
+                + " (AbortSlew and MotorsDisable first)",
+            )
+        try:
+            await self._send(self.pwi.mount_disconnect, "mount disconnect")
+        except PWIError as exc:
+            if st.backend != "pwi2":
+                raise AlpacaException(NOT_IMPLEMENTED, f"MountDisconnect: {exc}") from None
+            raise
+
+    def model_busy(self, st: PWIStatus) -> bool:
+        """A ``setmodel`` is being sent or verified, or is due and will be
+        sent at the next check (the mount connected, on a port, not homing):
+        the recovery ladder waits for it before ``MotorsEnable``."""
+        if not self.models:
+            return False
+        if self._model_lock.locked():
+            return True
+        if self._model_verify is not None and not self._model_verify.done():
+            return True
+        return bool(
+            self._model_due and st.connected and st.m3_port in (1, 2) and not st.finding_home
+        )
+
     async def motors(self, on: bool) -> None:
         if on:
             st = await self.status(0)
@@ -1736,6 +1770,7 @@ class PWIMount:
             "pointing_model": st.pointing_model,
             "pointing_model_wanted": self.models.get(st.m3_port),
             "model_loads": [list(x) for x in self.model_loads],
+            "model_busy": self.model_busy(st),
         }
 
     # -- the limit watch -----------------------------------------------------------------
@@ -2531,6 +2566,9 @@ class PWIServer(ThreadingHTTPServer):
             return self._call(lambda: t.offset(parameters), "Offset")
         if key == "mountconnect":
             self._call(t.mount_connect, "MountConnect")
+            return ""
+        if key == "mountdisconnect":
+            self._call(t.mount_disconnect, "MountDisconnect")
             return ""
         if key in ("motorsenable", "motorsdisable"):
             on = key == "motorsenable"

@@ -19,7 +19,8 @@ previous nights' (``--history``: earlier reports) and, with
 ``--throughput``, the throughput monitor's trend per telescope and port
 (docs/throughput.md), pointing (plate-solve
 offsets, pointing-model alarms), acquisition methods, the spectrograph's
-frames (science and calibrations by kind), alarms and anomalies (errors,
+frames (science and calibrations by kind), the thermal enclosure (the
+KiwiSpec service's ``thermal_enclosure.jsonl``), alarms and anomalies (errors,
 gave up, preemptions, dropped telescopes, lost frames). A QA verdict lists
 what needs a look.
 
@@ -32,6 +33,7 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import itertools
 import json
 import logging
 import math
@@ -124,6 +126,8 @@ class _Inputs:
     history: list[dict[str, Any]] = field(default_factory=list)
     #: The throughput monitor's section (:func:`robofast.throughput.report_section`).
     throughput: dict[str, Any] | None = None
+    #: The thermal enclosure's samples (``<night>/thermal_enclosure.jsonl``).
+    enclosure: list[dict[str, Any]] = field(default_factory=list)
 
 
 def gather(
@@ -144,6 +148,9 @@ def gather(
             inp.sidecars.append(json.loads(p.read_text()))
         except (OSError, ValueError):
             continue
+    for p in sorted(root.rglob(f"{night}/thermal_enclosure.jsonl")):
+        inp.enclosure += _read_jsonl(p)
+    inp.enclosure.sort(key=lambda r: str(r.get("time")))
     for p in plan_records:
         inp.plan += _read_jsonl(Path(p))
     for p in logs:
@@ -321,6 +328,8 @@ def build_report(inp: _Inputs, qa: QAConfig | None = None) -> dict[str, Any]:
     kinds = Counter(sc.get("kind") for sc in inp.sidecars)
     rep["spectrograph"] = {"frames": dict(kinds), "science": len(science)}
 
+    rep["thermal_enclosure"] = enclosure_section(inp.enclosure)
+
     # -- alarms and anomalies --
     def pick(*names: str) -> list[dict[str, Any]]:
         return [
@@ -357,8 +366,64 @@ def build_report(inp: _Inputs, qa: QAConfig | None = None) -> dict[str, Any]:
         look.append("a telescope gave up for the night")
     if rep["requests"]["failed"]:
         look.append(f"{len(rep['requests']['failed'])} observations failed")
+    te = rep["thermal_enclosure"]
+    if te and te["off_setpoint_samples"]:
+        look.append(
+            f"thermal enclosure off its set point in {te['off_setpoint_samples']} of"
+            f" {te['samples']} samples (worst inside - set point"
+            f" {te['worst_inside_minus_setpoint']} C)"
+        )
     rep["qa"] = {"ok": not look, "look_at": look}
     return rep
+
+
+def enclosure_section(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The thermal enclosure over the night, from the KiwiSpec service's
+    samples (docs/kiwispec.md, "The thermal enclosure"); None without any."""
+    if not rows:
+        return None
+
+    def col(key: str) -> list[float]:
+        return [
+            float(r[key])
+            for r in rows
+            if isinstance(r.get(key), int | float) and math.isfinite(r[key])
+        ]
+
+    def span(key: str) -> dict[str, float | None]:
+        xs = col(key)
+        return {
+            "min": round(min(xs), 3) if xs else None,
+            "median": _median(xs),
+            "max": round(max(xs), 3) if xs else None,
+        }
+
+    diffs = col("inside_minus_setpoint")
+    times = []
+    for r in rows:
+        try:
+            times.append(datetime.fromisoformat(str(r["time"])))
+        except (KeyError, ValueError):
+            continue
+    gaps = [(b - a).total_seconds() for a, b in itertools.pairwise(times)]
+    return {
+        "samples": len(rows),
+        "first": rows[0].get("time"),
+        "last": rows[-1].get("time"),
+        "setpoint": span("setpoint"),
+        "inside_avg": span("inside_avg"),
+        "air_avg": span("air_avg"),
+        "outside_avg": span("outside_avg"),
+        "controller": span("controller"),
+        "worst_inside_minus_setpoint": max(diffs, key=abs) if diffs else None,
+        "off_setpoint_samples": sum(
+            # checks()' "inside average ... off by" warning (not the NaN one)
+            1
+            for r in rows
+            if any("off by" in str(w) for w in r.get("warnings") or [])
+        ),
+        "longest_gap_minutes": round(max(gaps) / 60, 1) if gaps else None,
+    }
 
 
 def _hm(seconds: float) -> str:
@@ -438,9 +503,23 @@ def render_markdown(rep: dict[str, Any]) -> str:
         "",
         f"Frames by kind: {rep['spectrograph']['frames']}.",
         "",
-        "## Alarms",
-        "",
     ]
+    te = rep.get("thermal_enclosure")
+    if te:
+        L += [
+            "## Thermal enclosure",
+            "",
+            f"{te['samples']} samples, {te['first']} .. {te['last']} (longest gap"
+            f" {te['longest_gap_minutes']} min); {te['off_setpoint_samples']} off the set point.",
+            "",
+            "| C | min | median | max |",
+            "|---|---|---|---|",
+        ]
+        for k in ("setpoint", "inside_avg", "air_avg", "outside_avg", "controller"):
+            v = te[k]
+            L.append(f"| {k} | {v['min']} | {v['median']} | {v['max']} |")
+        L += ["", f"Worst inside - set point: {te['worst_inside_minus_setpoint']} C.", ""]
+    L += ["## Alarms", ""]
     L += [f"- {a['time']} {a['source']} {a['what']}: {_say(a)}"
           for a in rep["alarms"]] or ["None."]  # fmt: skip
     L += ["", "## Anomalies", ""]

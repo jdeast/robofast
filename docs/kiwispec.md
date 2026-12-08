@@ -12,6 +12,7 @@ HTTP API, a simulator"):
 | `robofast/devices/kiwispec_service.py` | the single owner: HTTP/JSON API, one job at a time, count termination and the flux-weighted midpoint, the raw-file rewrite, SI Image restarts, the hardware-safety gate, and `KiwiSpecRemote` (the abort hook for the sequencer's cleanup) |
 | `robofast/devices/kiwispec_flux.py` | the flux record from the FAU guide frames: the per-telescope log and the summed flux-weighted midpoint |
 | `robofast/devices/kiwispec_fits.py` | the verified in-place rewrite of SI Image's raw file into legal FITS |
+| `robofast/devices/thermal_enclosure.py` | the thermal enclosure's temperatures, from its daily CSV log (telemetry, warnings only; "The thermal enclosure") |
 | `robofast/devices/kiwispec_aux.py` | the chiller (telemetry), and `AuxRouted`: the heater, iodine stage, backlight and pressures through robofast's own Alpaca server instead of the legacy one (`"aux"`; docs/kiwispec_aux.md) |
 | `robofast/devices/kiwispec_aux_server.py` | that Alpaca server: the auxiliary devices driven directly over their serial ports, by URL (docs/kiwispec_aux.md) |
 | `robofast/guider/flux_report.py` | each guider's report of its fiber flux to the service (`POST /flux`) |
@@ -589,6 +590,76 @@ heater's. The pump
 pressure is read for telemetry; it raises nothing. robofast does not
 switch the pump or its valves.
 
+### The thermal enclosure
+
+KiwiSpec sits in a temperature-controlled enclosure run by its own Windows
+PC (a LabVIEW application, "KiwiStar Optics: Thermal Enclosure Control").
+About every 5 s that application appends a row to a daily log, `Thermal
+Enclosure Log YYYY-MM-DD UTC.csv` (a new file at 00:00 UTC), on a share
+the site gateway mounts (legacy MINERVA read the newest row into every
+frame's header). robofast reads the same file
+(`robofast/devices/thermal_enclosure.py`), telemetry only: nothing is sent
+to the enclosure's PC, and nothing it reads can stop anything.
+
+* **The file.** Date and time are quoted (`'2026-12-07','21:48:28',UTC,...`),
+  lines end in CRLF, a missing or disabled sensor reads `NaN` (None).
+  Columns are mapped **by name** from the file's own header (a column
+  added, removed or moved changes only its own reading). A partial last
+  line (being written) and any line that does not parse are skipped; the
+  newest complete row wins. Just after 00:00 UTC, while today's file is
+  missing or has no row yet, yesterday's is read.
+* **Where.** `dir` is the log directory: on this host (the share mounted:
+  the header line and the last `tail_bytes` are read, in an executor thread
+  bounded by `timeout`; while a read is stuck, no second one starts), or,
+  with `"ssh": "<host alias>"`, on that host, read with `head -n 1` and
+  `tail -n tail_lines` over `ssh -o BatchMode=yes` (keys only, as
+  docs/diskwatch.md), killed at `timeout`. The host and the directory
+  belong in the site's config, not here.
+* **Readings.** Every `interval` (60 s) the service reads the newest row
+  into `/status` readings `thermal_enclosure`: `time` (the row's own, UTC),
+  `setpoint`, `inside_avg`, `air_avg` (inside air), `outside_avg`,
+  `controller` (the controller's sensor), `inside_minus_setpoint`, `file`,
+  and `sensors`, every other `... Temperature` column keyed from its name
+  (`ENC 1-1 Air top South corner` -> `enc1_1`, `ENC3-2 ...` -> `enc3_2`,
+  `Spare 1` -> `spare_1`) with the full names in `labels`.
+* **Warnings, never alarms** (`/status` `warnings`, so the console shows
+  them): the newest row older than `stale_after` (600 s); the inside
+  average off the set point by more than `tolerance` (1 C); the inside
+  average or the set point unknown (NaN); a read that fails.
+* **Frames.** Each frame's result carries the reading (`thermal_enclosure`,
+  with its `age_s`; null when older than `stale_after`), so the spectrum's
+  sidecar has it, and its header gets `ENCSETP` (legacy's keyword), `ENCTIN`,
+  `ENCTAIR` and `ENCTOUT` (set point, inside, inside air and outside
+  averages, C), `UNKNOWN` when stale or unread. Without the section the
+  header is unchanged.
+* **The night's log.** With `log_dir`, each read that found a new row is
+  appended to `<log_dir>/<night>/thermal_enclosure.jsonl` (the reading and
+  its warnings; the night by the service's `site` rule). With `log_dir`
+  under the morning report's `--data-root`, the report has a "Thermal
+  enclosure" section, and samples off the set point make it ask for a look
+  (docs/morning_report.md).
+* **Try it:** `python -m robofast.devices.thermal_enclosure --config
+  kiwispec.json` reads once and prints the reading and its warnings (exit 1
+  with any).
+
+| Key (`thermal_enclosure`) | Default | |
+|---|---|---|
+| `dir` | required | the log directory (here, or on `ssh`'s host) |
+| `ssh` | null | host alias to read through; null: `dir` is local |
+| `ssh_command` | `["ssh"]` | the ssh command (`$VARS` expanded: an `-i $CREDENTIALS_DIRECTORY/key`) |
+| `connect_timeout`, `timeout` | 10, 30 s | ssh's connect timeout; the bound on one read |
+| `file_pattern` | `Thermal Enclosure Log {date} UTC.csv` | `{date}`: YYYY-MM-DD, UTC |
+| `tail_bytes`, `tail_lines` | 16384, 20 | how much of the file's end is read (local, ssh) |
+| `interval` | 60 s | between reads |
+| `stale_after` | 600 s | newest row older: a warning |
+| `tolerance` | 1.0 C | \|inside average - set point\| above: a warning |
+| `log_dir` | null | the night's samples (above) |
+
+**Its TCP server (not used).** The enclosure's application also listens on
+TCP port 2056. Its protocol is undocumented and request/response (it sends
+nothing unprompted). Once it is known it could replace the CSV (no share,
+no polling of a file); until then robofast sends nothing to it.
+
 ### Other hardware
 
 * **The backlight** (a fiber back-illuminator). A Dynamixel servo flips an
@@ -648,7 +719,9 @@ switch the pump or its valves.
   ICRS degrees, as legacy), `TARGEPOn` (its epoch, Julian years; default
   2000.0), `PMRAn`, `PMDECn` (mas/yr, `PMRAn` = mu_alpha cos dec),
   `PARLAXn` (mas), `RVn` (systemic, km/s), from the sequencer's request
-  (`targets`), `UNKNOWN` when not known. `n` is the trailing number of the
+  (`targets`), `UNKNOWN` when not known. With `thermal_enclosure`
+  configured: `ENCSETP`, `ENCTIN`, `ENCTAIR`, `ENCTOUT` ("The thermal
+  enclosure"). `n` is the trailing number of the
   service's telescope name (`T1` -> 1). Legacy wrote the same `TARGRAn`
   etc. (no epoch keyword; unsuffixed when only one telescope was listed);
   robofast always suffixes. **Written by the spectrograph PC, not

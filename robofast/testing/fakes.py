@@ -16,6 +16,15 @@ with ``time.monotonic()``. Each has fault injection:
 
 Tests read ground truth by touching the members directly, bypassing the gate.
 
+A ``FakeTelescope`` given a :class:`FakePWI` (``tel.pwi = FakePWI()``) is
+also robofast's PWI server as the recovery ladder sees it: its
+``Action("Status")``, ``MountConnect``, ``MountDisconnect``,
+``MotorsEnable``/``MotorsDisable`` and ``FindHome`` over the PWI
+simulator's mount model (:class:`~robofast.devices.pwi_sim.CDK700Model`:
+drive faults, commutation that needs time after a power on or a connect),
+on ``time.monotonic`` (so on a test's virtual clock), and a slew is refused
+while an axis is disabled.
+
 ``FakeWeather`` backs both ``FakeSafetyMonitor`` and
 ``FakeObservingConditions``; a test sets it safe/unsafe, or "freezes" it so
 ``TimeSinceLastUpdate`` grows (a feed that stopped updating).
@@ -24,6 +33,7 @@ Tests read ground truth by touching the members directly, bypassing the gate.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from datetime import UTC, datetime
@@ -186,6 +196,96 @@ class FakeDome(FakeDevice):
         self._move(1)
 
 
+class FakePWI:
+    """robofast's PWI server's mount actions over a simulated CDK700 (module
+    doc). ``model_time``: after each ``MountConnect`` the server's
+    ``setmodel`` reads as in flight (Status ``model_busy``) this long (s).
+    ``actions`` records every action and method, with its time."""
+
+    ACTIONS = ("status", "mountconnect", "mountdisconnect", "motorsenable", "motorsdisable")
+
+    def __init__(self, model: Any = None, *, model_time: float = 0.0) -> None:
+        from robofast.devices.pwi_sim import CDK700Model
+
+        self.model = model or CDK700Model(ready=True, homed=True, home_time=40.0)
+        self.model_time = model_time
+        self._model_until = -1e9
+        self.actions: list[tuple[float, str]] = []
+
+    def status(self) -> dict[str, Any]:
+        m = self.model
+        with m.lock:
+            m.tick()
+
+            def err(axis: str) -> list[Any]:
+                return list(m.motor_errors.get(axis, (0, "No error")))
+
+            return {
+                "pwi": {
+                    "connected": m.connected,
+                    "az_enabled": m.enabled[0],
+                    "alt_enabled": m.enabled[1],
+                    "tracking": m.tracking,
+                    "alt_deg": m.alt,
+                    "az_deg": m.az,
+                    "finding_home": m.homing,
+                    "homed": m.homed,
+                    "alt_motor_error": err("alt"),
+                    "az_motor_error": err("azm"),
+                },
+                "homed": m.homed,
+                "model_busy": m.connected and time.monotonic() < self._model_until,
+            }
+
+    def ready(self) -> str | None:
+        """Why the mount cannot move, or None."""
+        st = self.status()["pwi"]
+        if not st["connected"]:
+            return "PWI is not connected to the mount"
+        off = [a for a in ("az", "alt") if not st[f"{a}_enabled"]]
+        if off:
+            return f"the {' and '.join(off)} axis motor is disabled"
+        return None
+
+    def moving(self) -> bool:
+        m = self.model
+        with m.lock:
+            m.tick()
+            return m.homing or m.slewing
+
+    def action(self, name: str, parameters: str = "") -> str:
+        key = name.lower()
+        if key != "status":
+            self.actions.append((time.monotonic(), name))
+        m = self.model
+        with m.lock:
+            m.tick()
+            if key == "status":
+                return json.dumps(self.status())
+            if key == "mountconnect":
+                m.connect()
+                self._model_until = time.monotonic() + self.model_time
+            elif key == "mountdisconnect":
+                if m.tracking or m.homing:
+                    raise FakeDeviceError("MountDisconnect: the mount is tracking or homing")
+                m.disconnect()
+            elif key == "motorsenable":
+                if not m.connected:
+                    raise FakeDeviceError("MotorsEnable: PWI is not connected")
+                m.enable()
+            else:
+                m.disable()
+        return ""
+
+    def find_home(self) -> None:
+        why = self.ready()
+        if why:
+            raise FakeDeviceError(f"FindHome: {why}")
+        self.actions.append((time.monotonic(), "FindHome"))
+        with self.model.lock:
+            self.model.find_home()
+
+
 class FakeTelescope(FakeDevice):
     def __init__(self, slew_time: float = 0.3, park_time: float = 0.3) -> None:
         super().__init__()
@@ -249,6 +349,8 @@ class FakeTelescope(FakeDevice):
 
     @property
     def Slewing(self) -> bool:
+        if self.pwi is not None and self.pwi.moving():
+            return True
         return self._now() < max(self._slew_until, self._park_until)
 
     @property
@@ -276,10 +378,16 @@ class FakeTelescope(FakeDevice):
 
     def AbortSlew(self) -> None:
         self._slew_until = 0.0
+        if self.pwi is not None:
+            with self.pwi.model.lock:
+                self.pwi.model.stop()
 
     def SlewToCoordinatesAsync(self, ra: float, dec: float) -> None:
         if self._parked:
             raise FakeDeviceError("parked")
+        why = self.pwi.ready() if self.pwi is not None else None
+        if why:
+            raise FakeDeviceError(f"SlewToCoordinatesAsync: {why}")
         self.ra, self.dec = ra, dec
         self._slew_until = self._now() + self._slew_time
         self.slews.append((ra, dec))
@@ -289,8 +397,29 @@ class FakeTelescope(FakeDevice):
     port_action: str | None = None
     ports: tuple[str, ...] = ("1", "2")
     port: str | None = None
+    #: robofast's PWI server's mount (module doc); None: not a PWI server.
+    pwi: FakePWI | None = None
+
+    @property
+    def SupportedActions(self) -> list[str]:
+        return (
+            ["Status", "MountConnect", "MountDisconnect", "MotorsEnable", "MotorsDisable"]
+            if (self.pwi is not None)
+            else []
+        )
+
+    @property
+    def CanFindHome(self) -> bool:
+        return self.pwi is not None
+
+    def FindHome(self) -> None:
+        if self.pwi is None:
+            raise FakeDeviceError("NotImplemented: FindHome")
+        self.pwi.find_home()
 
     def Action(self, action: str, parameters: str = "") -> str:
+        if self.pwi is not None and action.lower() in FakePWI.ACTIONS:
+            return self.pwi.action(action, parameters)
         if self.port_action is None or action != self.port_action:
             raise FakeDeviceError(f"ActionNotImplemented: {action}")
         if parameters not in self.ports:

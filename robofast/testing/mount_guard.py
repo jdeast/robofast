@@ -17,7 +17,8 @@ and Rotator, read for the FITS headers) only through this guard, which:
   ``Action("Status")`` (a read of robofast's PWI server) and, for a
   telescope with a recovery policy (``recovery``), what its recovery
   ladder sends (robofast/recovery.py): ``Action("MountConnect")``,
-  ``Action("MotorsEnable")`` and ``FindHome`` (each recorded in
+  ``Action("MotorsEnable")``, ``Action("MotorsDisable")``,
+  ``Action("MountDisconnect")`` and ``FindHome`` (each recorded in
   :attr:`MountGuard.recovery_commands`);
 * turns ``Park`` into "stop where you are": ``AbortSlew`` and
   ``Tracking=False`` on the real mount, and ``AtPark`` reads True (from the
@@ -75,7 +76,7 @@ FORWARDED = {
 READ_ACTIONS = {"status"}
 #: What a recovery ladder sends a telescope (``recovery`` telescopes only):
 #: actions, and Alpaca methods.
-RECOVERY_ACTIONS = {"mountconnect", "motorsenable"}
+RECOVERY_ACTIONS = {"mountconnect", "motorsenable", "motorsdisable", "mountdisconnect"}
 RECOVERY_METHODS = {"findhome"}
 
 

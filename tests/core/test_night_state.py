@@ -189,6 +189,12 @@ class FixingPDU:
     def __call__(self, address: str) -> FixingPDU:
         return self
 
+    async def off(self, switch: int) -> None:  # off_time: the cycle, as one
+        await self.cycle(switch)
+
+    async def on(self, switch: int) -> None:
+        pass
+
     async def cycle(self, switch: int, action: str = "PowerCycle") -> None:
         self.cycles.append(switch)
         if self.fixes:

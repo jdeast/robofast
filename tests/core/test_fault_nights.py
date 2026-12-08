@@ -114,7 +114,7 @@ from robofast.plan import CalibrationPlan, StaticPlan
 from robofast.recovery import RecoveryLadder
 from robofast.spectra import SpectrumRecorder
 from robofast.testing.checks import assert_generations_disjoint
-from robofast.testing.fakes import FakeDeviceError
+from robofast.testing.fakes import FakeDeviceError, FakePWI
 from tests.core.test_dispatch import NIGHT as MIDNIGHT
 from tests.core.test_dispatch import group, make, too
 from tests.core.test_rv_spectra import (
@@ -745,6 +745,112 @@ async def test_a_device_server_restarts_mid_night(make_rig, t2_gave_up):
     if not t2_gave_up:
         assert not t2.gave_up
         assert t2cam.exposures_started > n2, f"T2: no exposure {after}"
+
+
+#: What test_a_mount_drive_fault_mid_night's PDU was asked to do.
+_CYCLES: list[str] = []
+
+
+class _NoCycle:
+    """The PDU: a mount drive fault must be cleared without a power cycle."""
+
+    def __init__(self, address: str) -> None:
+        pass
+
+    async def cycle(self, switch: int, action: str = "PowerCycle") -> None:
+        _CYCLES.append("cycle")
+
+    async def off(self, switch: int) -> None:
+        _CYCLES.append("off")
+
+    async def on(self, switch: int) -> None:
+        _CYCLES.append("on")
+
+
+async def test_a_mount_drive_fault_mid_night(make_rig):
+    """MINERVA 2026-12-07 (T2: an altitude drive fault, 29606; T3: a flaky
+    azimuth commutation) and T2 2026-12-04 03:15 (the ladder enabled 7 s
+    after MountConnect, with a setmodel in flight, and gave up): the drive
+    commutates again only after PWI disconnects from the controller, and
+    only if enabled at least 8 s after the connect, with the PWI server's
+    setmodel (12 s) done. At the shipped timings, T2's drive faults 2 h into
+    the night: its next slew fails, its ladder (MINERVA's: reconnect,
+    reenable, restart, home, powercycle, with the shipped waits) brings it
+    back by ``reenable`` -- no power cycle, no PWI restart -- and T2
+    observes on. Before the reenable rung and the waits, nothing but a
+    panel cycle (or a person) could clear it."""
+    plan = make(
+        [
+            group(
+                "a", telescopes=["t1"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+            group(
+                "b", telescopes=["t2"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+        ]
+    )  # fmt: skip
+    rig = make_rig(
+        safety={**SHIPPED_SAFETY, "park_before_close": True},
+        seq=SHIPPED_SEQ,
+        command_timeout=5.0,
+        telescopes=2,
+        plan=plan,
+    )
+    rig.dome._travel = TRAVEL
+    for tel in rig.tels:
+        tel._slew_time, tel._park_time = 30.0, 40.0
+    t2tel, t2cam = rig.tels[1], rig.cams[1]
+    t2tel.pwi = FakePWI(model_time=12.0)
+    m = t2tel.pwi.model
+    m.latch_faults, m.commutation_settle = True, 8.0
+    restarts: list[float] = []
+
+    async def hook(h: dict, timeout: float) -> str:
+        restarts.append(time.monotonic())
+        return "ok"
+
+    _CYCLES.clear()
+    t2 = rig.sequencer.units["t2"]
+    t2.recovery = RecoveryLadder.from_config(
+        "t2",
+        {
+            "telescope": {
+                "steps": ["reconnect", "reenable", "restart", "home", "powercycle"],
+                "restart": {"command": ["pwi", "restart"]},
+                "powercycle": {"pdu": "127.0.0.1:1", "switch": 1},
+            }
+        },
+        pdu=_NoCycle,
+        hook=hook,
+    )
+    serve = asyncio.create_task(plan.serve())
+    await rig.start()
+    t0 = time.monotonic()
+    try:
+        await asyncio.sleep(2 * 3600.0)
+        assert rig.dome_open() and t2cam.exposures_started > 0
+        m.drive_fault()
+        t_fault, n2 = time.monotonic(), t2cam.exposures_started
+        await asyncio.sleep(t0 + 6 * 3600.0 - time.monotonic())
+    finally:
+        serve.cancel()
+    steps = [e.detail for e in rig.timeline.events("recovery_step", "seq")]
+    assert {"device": "telescope", "step": "reenable", "ok": True} in [
+        {k: d.get(k) for k in ("device", "step", "ok")} for d in steps
+    ], steps
+    assert _CYCLES == [] and restarts == []
+    assert not t2.gave_up
+    assert all(m.enabled) and not m.motor_errors
+    assert t2cam.exposures_started > n2, (
+        f"T2: no exposure after its drive fault at {t_fault - t0:.0f} s"
+    )
+    # The enable that took came after the connect's settle (10 s) and the setmodel (12 s).
+    enables = [t for t, a in t2tel.pwi.actions if a == "MotorsEnable"]
+    conn = [t for t, a in t2tel.pwi.actions if a == "MountConnect"]
+    assert conn and enables[-1] - conn[-1] >= 12.0
+    assert m.enables[-1][1] is False
 
 
 #: MINERVA's calibration plan (sites/calibration.example.json's shape):

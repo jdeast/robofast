@@ -51,6 +51,12 @@ class FakePDU:
     def __call__(self, address: str) -> FakePDU:
         return self
 
+    async def off(self, switch: int) -> None:  # off_time: the cycle, as one
+        await self.cycle(switch)
+
+    async def on(self, switch: int) -> None:
+        pass
+
     async def cycle(self, switch: int, action: str = "PowerCycle") -> None:
         self.cycled.append(switch)
         self.actions.append(action)
@@ -470,7 +476,12 @@ async def test_power_cycle_through_the_pdu_server():
     try:
         dev = Device()
         lad = ladder(
-            {**FULL, "steps": ["powercycle"], "powercycle": {"pdu": server.address, "switch": 0}},
+            {
+                **FULL,
+                "steps": ["powercycle"],
+                # The PDU's own reboot (off_time null).
+                "powercycle": {"pdu": server.address, "switch": 0, "off_time": None},
+            },
             pdu=lambda address: PDUSwitch(address, timeout=5),
         )
 
@@ -566,7 +577,8 @@ async def test_the_power_cycle_action_is_configurable():
     dev = Device(fixed_by="powercycle")
     pdu = FakePDU(dev)
     policy = {**FULL, "steps": ["powercycle"]}
-    policy["powercycle"] = {**FULL["powercycle"], "action": "CycleOutlet"}
+    # The PDU's own reboot (off_time null), under another action name.
+    policy["powercycle"] = {**FULL["powercycle"], "action": "CycleOutlet", "off_time": None}
 
     async def read(device, member):
         return {"AtPark": True, "CameraState": 0}[member]
@@ -627,6 +639,12 @@ async def test_a_camera_sharing_power_with_the_mount_stops_and_starts_pwi():
     dev = Device(fixed_by="powercycle")
 
     class PDU(FakePDU):
+        async def off(self, switch: int) -> None:  # off_time: the cycle, as one
+            await self.cycle(switch)
+
+        async def on(self, switch: int) -> None:
+            pass
+
         async def cycle(self, switch, action="PowerCycle"):
             order.append("cycle")
             await super().cycle(switch, action)
@@ -672,6 +690,12 @@ async def test_pwi_is_started_again_when_the_cycle_fails():
     order: list[str] = []
 
     class BrokenPDU(FakePDU):
+        async def off(self, switch: int) -> None:  # off_time: the cycle, as one
+            await self.cycle(switch)
+
+        async def on(self, switch: int) -> None:
+            pass
+
         async def cycle(self, switch, action="PowerCycle"):
             raise RuntimeError("PDU does not answer")
 

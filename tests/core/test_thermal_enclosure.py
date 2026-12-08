@@ -141,7 +141,7 @@ def test_day_rollover_reads_yesterday_until_today_has_a_row(tmp_path):
 
 
 def test_neither_file_is_an_error(tmp_path):
-    with pytest.raises(EnclosureLogError, match="missing.*missing"):
+    with pytest.raises(EnclosureLogError, match=r"missing.*missing"):
         reader(tmp_path, at(7, 12, 0)).read_sync()
 
 

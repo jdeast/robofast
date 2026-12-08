@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import itertools
 import json
 import logging
 import math
@@ -404,7 +405,7 @@ def enclosure_section(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
             times.append(datetime.fromisoformat(str(r["time"])))
         except (KeyError, ValueError):
             continue
-    gaps = [(b - a).total_seconds() for a, b in zip(times, times[1:], strict=False)]
+    gaps = [(b - a).total_seconds() for a, b in itertools.pairwise(times)]
     return {
         "samples": len(rows),
         "first": rows[0].get("time"),

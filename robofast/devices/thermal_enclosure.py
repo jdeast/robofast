@@ -223,9 +223,7 @@ def snapshot(row: EnclosureRow, file: str | None = None) -> dict[str, Any]:
     inside, sp = v.get("inside_avg"), v.get("setpoint")
     out: dict[str, Any] = {"time": row.time.isoformat()}
     out |= {k: v.get(k) for k in AGGREGATES.values()}
-    out["inside_minus_setpoint"] = (
-        None if inside is None or sp is None else round(inside - sp, 4)
-    )
+    out["inside_minus_setpoint"] = None if inside is None or sp is None else round(inside - sp, 4)
     out["sensors"] = {k: x for k, x in v.items() if k not in AGGREGATES.values()}
     out["labels"] = {k: row.labels[k] for k in out["sensors"] if k in row.labels}
     if file is not None:

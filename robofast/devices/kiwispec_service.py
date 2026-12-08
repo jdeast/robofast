@@ -1788,11 +1788,7 @@ class KiwiSpec:
             "heater_setpoint": heater_setpoint,
             "ccd_temp": ccd,
             "spec_pressure": spec_pressure,
-            **(
-                {}
-                if self.enclosure is None
-                else {"thermal_enclosure": self._enclosure_frame()}
-            ),
+            **({} if self.enclosure is None else {"thermal_enclosure": self._enclosure_frame()}),
             "simulated": simulated,
             "gain": c.gain,
             "read_noise": c.read_noise,

@@ -13,7 +13,15 @@ can never be switched from here: ``SetSwitch`` raises
 then on after the PDU's reboot delay), only for outlets with ``"cycle":
 true``, and at most once per ``min_cycle_interval`` s per outlet (else
 ``InvalidOperation``); every switch and cycle is logged with the Alpaca
-client id. ``Action("Status", "")`` returns every configured outlet's name
+client id. ``Action("PowerOff", "<id>")`` and ``Action("PowerOn", "<id>")``
+are the same cycle in two steps, for a caller that chooses how long the
+outlet stays off (the recovery ladder's ``powercycle.off_time``; legacy
+MINERVA kept a mount's panel off 60 s): both only for ``"cycle": true``
+outlets, ``PowerOff`` counts as the outlet's cycle for
+``min_cycle_interval``, and an outlet switched off so is switched on again
+by the server itself ``max_off_time`` s later (default 300) if no
+``PowerOn`` came (a caller that died mid-cycle never leaves a mount
+unpowered). ``Action("Status", "")`` returns every configured outlet's name
 and state as JSON. This is what the sequencer's recovery ladder
 (``robofast/recovery.py``) calls.
 
@@ -89,7 +97,7 @@ log = logging.getLogger(__name__)
 
 DRIVER_VERSION = "0.1.0"
 PDU_TIMEOUT = 0x502
-ACTIONS = ("PowerCycle", "Status")
+ACTIONS = ("PowerCycle", "PowerOff", "PowerOn", "Status")
 
 
 class HardwareNotAllowed(hwgate.HardwareNotAllowed, RuntimeError):
@@ -133,6 +141,9 @@ class PDUConfig:
     allow_hardware: bool = False
     outlets: list[OutletConfig] = field(default_factory=list)
     min_cycle_interval: float = 600.0
+    #: An outlet switched off by ``Action("PowerOff")`` is switched on again
+    #: this long (s) after, if no ``PowerOn`` came first.
+    max_off_time: float = 300.0
     request_timeout: float = 10.0
     #: Alpaca discovery port (None: no discovery).
     discovery_port: int | None = None
@@ -265,6 +276,8 @@ class PDUServer(ThreadingHTTPServer):
         self._lock = threading.Lock()
         self._clients: set[int] = set()
         self._last_cycle: dict[int, float] = {}
+        #: Outlets off by PowerOff: their automatic PowerOn (max_off_time).
+        self._auto_on: dict[int, asyncio.TimerHandle] = {}
         self._loop = asyncio.new_event_loop()
         self._loop_thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._loop_thread.start()
@@ -410,6 +423,58 @@ class PDUServer(ThreadingHTTPServer):
             raise AlpacaException(NOT_IMPLEMENTED, "names come from the config")
         raise _BadRequest(f"unknown member {verb} {member}")
 
+    def _cycle_outlet(self, action: str, parameters: str) -> tuple[int, OutletConfig]:
+        try:
+            i = int(parameters)
+        except ValueError:
+            raise AlpacaException(INVALID_VALUE, f"{action}: id {parameters!r}") from None
+        if not 0 <= i < len(self.config.outlets):
+            raise AlpacaException(INVALID_VALUE, f"no switch {i}")
+        oc = self.config.outlets[i]
+        if not oc.cycle:
+            raise AlpacaException(
+                INVALID_OPERATION, f"switch {i} ({oc.name}) may not be power-cycled"
+            )
+        return i, oc
+
+    def _arm_auto_on(self, i: int, oc: OutletConfig) -> None:
+        """Switch outlet ``i`` on again after ``max_off_time`` s unless a
+        PowerOn comes first (module doc)."""
+
+        async def on() -> None:
+            with self._lock:
+                self._auto_on.pop(i, None)
+            log.error(
+                "switch %d (%s): no PowerOn %.0f s after PowerOff: switching it on",
+                i,
+                oc.name,
+                self.config.max_off_time,
+            )
+            try:
+                await self.pdu.set(oc.outlet, True)
+            except Exception:
+                log.exception("switch %d (%s): automatic power on failed", i, oc.name)
+
+        def arm() -> None:
+            with self._lock:
+                old = self._auto_on.pop(i, None)
+                if old is not None:
+                    old.cancel()
+                self._auto_on[i] = self._loop.call_later(
+                    self.config.max_off_time, lambda: self._loop.create_task(on())
+                )
+
+        self._loop.call_soon_threadsafe(arm)
+
+    def _cancel_auto_on(self, i: int) -> None:
+        def cancel() -> None:
+            with self._lock:
+                h = self._auto_on.pop(i, None)
+            if h is not None:
+                h.cancel()
+
+        self._loop.call_soon_threadsafe(cancel)
+
     def _action(self, action: str, parameters: str, client: int) -> str:
         if action == "Status":
             out = []
@@ -417,18 +482,13 @@ class PDUServer(ThreadingHTTPServer):
                 on = self._call(lambda oc=oc: self.pdu.state(oc.outlet), "Status")
                 out.append({"id": i, "outlet": oc.outlet, "name": oc.name, "on": on})
             return json.dumps(out)
-        if action == "PowerCycle":
-            try:
-                i = int(parameters)
-            except ValueError:
-                raise AlpacaException(INVALID_VALUE, f"PowerCycle: id {parameters!r}") from None
-            if not 0 <= i < len(self.config.outlets):
-                raise AlpacaException(INVALID_VALUE, f"no switch {i}")
-            oc = self.config.outlets[i]
-            if not oc.cycle:
-                raise AlpacaException(
-                    INVALID_OPERATION, f"switch {i} ({oc.name}) may not be power-cycled"
-                )
+        if action in ("PowerCycle", "PowerOff", "PowerOn"):
+            i, oc = self._cycle_outlet(action, parameters)
+            if action == "PowerOn":
+                self._cancel_auto_on(i)
+                log.warning("switch %d (%s) POWER ON (cycle) by client %d", i, oc.name, client)
+                self._call(lambda: self.pdu.set(oc.outlet, True), action)
+                return json.dumps({"id": i, "outlet": oc.outlet, "name": oc.name, "on": True})
             now = time.monotonic()
             with self._lock:
                 last = self._last_cycle.get(i)
@@ -439,6 +499,11 @@ class PDUServer(ThreadingHTTPServer):
                         f" (at most once per {self.config.min_cycle_interval:.0f} s)",
                     )
                 self._last_cycle[i] = now
+            if action == "PowerOff":
+                log.warning("switch %d (%s) POWER OFF (cycle) by client %d", i, oc.name, client)
+                self._call(lambda: self.pdu.set(oc.outlet, False), action)
+                self._arm_auto_on(i, oc)
+                return json.dumps({"id": i, "outlet": oc.outlet, "name": oc.name, "on": False})
             log.warning("switch %d (%s) POWER-CYCLED by client %d", i, oc.name, client)
             self._call(lambda: self.pdu.reboot(oc.outlet), "PowerCycle")
             return json.dumps({"id": i, "outlet": oc.outlet, "name": oc.name, "cycled": True})

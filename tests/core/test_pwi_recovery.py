@@ -407,15 +407,22 @@ def test_the_guard_forwards_a_ladder_only_for_a_telescope_with_one(pwi2):
             assert _put(rec, "telescope/0/action", Action=action, Parameters="")["ErrorNumber"] == 0
         assert _put(plain, "telescope/0/findhome")["ErrorNumber"] == 0x40B
         assert _put(rec, "telescope/0/findhome")["ErrorNumber"] == 0
+        # The reenable rung's.
+        for action in ("MotorsDisable", "MountDisconnect"):
+            r = _put(plain, "telescope/0/action", Action=action, Parameters="")
+            assert r["ErrorNumber"] == 0x40B
+            assert _put(rec, "telescope/0/action", Action=action, Parameters="")["ErrorNumber"] == 0
         # Never anything else, recovery or not.
-        r = _put(rec, "telescope/0/action", Action="MotorsDisable", Parameters="")
+        r = _put(rec, "telescope/0/action", Action="Offset", Parameters='{"east": 1}')
         assert r["ErrorNumber"] == 0x40B
         assert [x["what"] for x in rec.recovery_commands] == [
             "Action MountConnect",
             "Action MotorsEnable",
             "findhome",
+            "Action MotorsDisable",
+            "Action MountDisconnect",
         ]
-        assert len(plain.refused) == 3 and len(rec.refused) == 1
+        assert len(plain.refused) == 5 and len(rec.refused) == 1
         # A dead mount does not read as parked (or anything else).
         sim.set_mode("http500")
         r = httpx.get(f"http://{rec.address}/api/v1/telescope/0/atpark").json()

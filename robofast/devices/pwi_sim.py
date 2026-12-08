@@ -212,6 +212,31 @@ class CDK700Model:
         self._flicker_i = 0
         #: PWI2 motor (drive) error per axis ("alt", "azm"): (code, message).
         self.motor_errors: dict[str, tuple[int, str]] = {}
+        #: Drive faults on enable (MINERVA 2026-12-07: T2 alt 29606, T3 az
+        #: "Timeout during phase 3"): the next ``enable_faults`` enables
+        #: leave ``fault_axis`` disabled with ``fault`` reported; so does an
+        #: enable sooner than ``commutation_settle`` s after the controller
+        #: powered on (:meth:`power_cycle`) or PWI connected to it (T2
+        #: 2026-12-04: enabled 7 s after the connect, alt 29606). A
+        #: successful enable clears the axes' errors.
+        self.enable_faults = 0
+        self.commutation_settle = 0.0
+        self.fault_axis = "alt"
+        self.fault: tuple[int, str] = (29606, "Drive fault")
+        #: A drive fault latches: every enable faults again until PWI
+        #: disconnects from the controller (``mount disconnect``) or it is
+        #: power-cycled (JDE's hand recovery of T2, 2026-12-07).
+        self.latch_faults = False
+        self._latched = False
+        self._powered_at = -1e9
+        self._connected_at = -1e9
+        #: Every enable: (time, faulted).
+        self.enables: list[tuple[float, bool]] = []
+        #: The next this many homes lose ``fault_axis`` (disabled, ``fault``)
+        #: halfway through (legacy home(): "Motors no longer enabled ...
+        #: Commutation problem?").
+        self.home_drops = 0
+        self._drop_at: float | None = None
         self.homing_axes: tuple[int, ...] = ()
         self.alt, self.mech = alt, az
         self.tracking = False
@@ -272,6 +297,11 @@ class CDK700Model:
             if self._connect_at is not None and now >= self._connect_at:
                 self._connect_at = None
                 self.connected = not self.controller_down
+                self._connected_at = now
+            if self._drop_at is not None and now >= self._drop_at:
+                self._drop_at = None
+                if self.homing_until:
+                    self._drive_fault()
             if self._model_pending is not None and now >= self._model_pending[1]:
                 self.model_file, self._model_pending = self._model_pending[0], None
             if self.homing_until and now >= self.homing_until and not self.slewing:
@@ -340,14 +370,46 @@ class CDK700Model:
             if not self.connected and self._connect_at is None:
                 self._connect_at = time.monotonic() + self.connect_delay
             return
+        if not self.connected:
+            self._connected_at = time.monotonic()
         self.connected = True
+
+    def drive_fault(self) -> None:
+        """A drive fault now (a test's hook): as on an enable that faults."""
+        with self.lock:
+            self._drive_fault()
+
+    def disconnect(self) -> None:
+        """PWI disconnects from the controller (a latched fault clears)."""
+        self.stop()
+        self._connect_at = None
+        self.connected = False
+        self.enabled = [False, False]
+        self._latched = False
+
+    def _drive_fault(self) -> None:
+        """``fault_axis`` faults: disabled, its error reported, the mount
+        stopped (and, with ``latch_faults``, latched)."""
+        self._latched = self.latch_faults
+        self.enabled[0 if self.fault_axis == "azm" else 1] = False
+        self.motor_errors[self.fault_axis] = self.fault
+        self.stop()
 
     def enable(self, axis: int | None = None) -> None:
         if not self.connected:
             self.ignored.append("enable")
             return
+        now = time.monotonic()
+        early = now - max(self._powered_at, self._connected_at) < self.commutation_settle
+        faulted = early or self.enable_faults > 0 or self._latched
+        if self.enable_faults > 0:
+            self.enable_faults -= 1
+        self.enables.append((now, faulted))
         for i in (0, 1) if axis is None else (axis,):
             self.enabled[i] = True
+            self.motor_errors.pop("azm" if i == 0 else "alt", None)
+        if faulted:
+            self._drive_fault()
 
     def disable(self, axis: int | None = None) -> None:
         for i in (0, 1) if axis is None else (axis,):
@@ -384,6 +446,9 @@ class CDK700Model:
             self.homing_axes = axes
             self._home_started = time.monotonic()
             self.homing_until = self._home_started + self.home_time
+            if self.home_drops > 0:
+                self.home_drops -= 1
+                self._drop_at = self._home_started + self.home_time / 2
             if self.altaz_tracks:
                 self.tracking = True  # PWI2 on MINERVA T1: a home leaves it tracking
 
@@ -447,6 +512,8 @@ class CDK700Model:
         drive faults)."""
         self.stop()
         self.motor_errors = {}
+        self._latched = False
+        self._powered_at = time.monotonic()
         self._connect_at = None
         self.controller_down = False
         self.connected = False
@@ -795,8 +862,7 @@ def pwi2_handle(m: CDK700Model, path: str, q: dict[str, list[str]]) -> str:
         elif device == "mount" and cmd == "connect":
             m.connect()
         elif device == "mount" and cmd == "disconnect":
-            m.stop()
-            m.connected = False
+            m.disconnect()
         elif device == "mount" and cmd == "enable":
             m.enable()
         elif device == "mount" and cmd == "disable":

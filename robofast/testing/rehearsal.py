@@ -68,7 +68,8 @@ at the real FAU's geometry (docs/demo.md).
   sequencer, exactly as in production: on a device failure the sequencer
   makes the telescope safe and climbs it (the guard forwards what the
   ladder sends a mount: ``Action("Status")``, ``MountConnect``,
-  ``MotorsEnable``, ``FindHome``; robofast's PWI server allows
+  ``MotorsEnable``, ``MotorsDisable``, ``MountDisconnect`` (the
+  ``reenable`` rung), ``FindHome``; robofast's PWI server allows
   ``FindHome`` only with ``allow_find_home``). At the preflight, a real
   telescope whose endpoints fail gets its ladder once (bounded by the
   policy's step timeouts; the mount through a guard, so never a real

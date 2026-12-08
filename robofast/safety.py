@@ -37,7 +37,13 @@ Any fault, or a failed read, alarms (once per change), revokes the lease and
 blocks opening. If the enclosure is not closed, that is the dangerous case:
 a second, louder alarm, and it closes (the Aqawan also reports
 ``shutterError`` then). A fault with the enclosure closed only alarms; the
-close is not re-sent. :meth:`SafetySupervisor.clear_faults` is for an
+close is not re-sent. An ``error`` the channel marks
+``"errors_noncritical": true`` (the Aqawan's ``noncritical_errors``: only
+errors the site configured as non-critical, such as sensors broken for
+years) is not a fault: it is logged once per change and shown in
+:meth:`SafetySupervisor.status` as ``enclosure_errors_noncritical``, and
+the enclosure operates. A ``fault``, an E-stop, or an error not so marked
+is a fault as before. :meth:`SafetySupervisor.clear_faults` is for an
 operator (logged with their name), and goes out on the supervisor's
 privileged grant, since ``Action:ClearFaults`` is in
 :data:`ENCLOSURE_MEMBERS`.
@@ -564,6 +570,9 @@ class SafetySupervisor:
         #: channel). Unknown until the first good read.
         self._fault: str | None = "not read yet" if self._faults else None
         self._fault_kind: object = "not read yet"  # (fault, error), or why unknown
+        #: The enclosure's error the fault channel marks non-critical (its
+        #: names or text), shown in status; None: none.
+        self._noncritical: str | None = None
         self._fault_escalated = False
         #: When each alarm message was last raised (_alarm's dedupe).
         self._alarmed_at: dict[str, float] = {}
@@ -984,6 +993,7 @@ class SafetySupervisor:
             "reason": self._reason,
             "open_allowed": self.open_allowed(),
             "fault": self._fault,
+            "enclosure_errors_noncritical": self._noncritical,
             "critical": self.critical(),
             "duty": self.duty_status(now),
             "mode": self.mode_status(now),
@@ -1282,6 +1292,10 @@ class SafetySupervisor:
             problem: str | None = f"cannot read enclosure faults: {exc}"
         else:
             self._fault_unreadable_since = None
+            if error and self._error_noncritical(data):
+                error = False  # operates; noted, not a fault
+            else:
+                self._note_noncritical(None)
             kind = (fault, error)
             parts = [
                 name + (f" ({data.get(text)})" if data.get(text) else "")
@@ -1319,6 +1333,36 @@ class SafetySupervisor:
         self._note_estop(faulted)
         if self._fault_auto_clear():
             await self._auto_clear(faulted)
+
+    def _error_noncritical(self, data: dict[str, Any]) -> bool:
+        """The channel marks its error non-critical (and nothing in it names
+        an E-stop): note it, once per change."""
+        if data.get("errors_noncritical") is not True or data.get("estop") is True:
+            return False
+        if mentions_estop(data.get("errors")) or mentions_estop(data.get("faults")):
+            return False
+        names = data.get("error_names")
+        what = (
+            ", ".join(map(str, names))
+            if isinstance(names, list) and names
+            else str(data.get("errors") or "unnamed")
+        )
+        self._note_noncritical(what)
+        return True
+
+    def _note_noncritical(self, what: str | None) -> None:
+        if what == self._noncritical:
+            return
+        if what is not None:
+            log.warning(
+                "%s: enclosure reports non-critical errors (%s): operating", self.name, what
+            )
+            self.timeline.event(self.name, "enclosure_errors_noncritical", errors=what)
+        else:
+            log.info(
+                "%s: enclosure non-critical errors gone (were: %s)", self.name, self._noncritical
+            )
+        self._noncritical = what
 
     def _note_estop(self, data: dict[str, Any] | None) -> None:
         """An emergency stop on the fault channel: a critical alarm, once."""

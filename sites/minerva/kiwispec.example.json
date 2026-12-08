@@ -29,6 +29,10 @@
     "current coolant): sent to the camera's RAM at every connection; the refuse-to-expose window is -95..-78.",
     "backlight false: the backlight's servo stopped answering (2026-11); the guiders use the fiber positions in",
     "their configs, and the service sends no backlight command.",
+    "thermal_enclosure null: not read here. The site's config sets it to read the enclosure's daily CSV log",
+    "(docs/kiwispec.md, The thermal enclosure): {\"dir\": <the log share as mounted>, \"ssh\": <a host alias, only",
+    "where the share is not mounted here>, \"stale_after\": 600, \"tolerance\": 1.0, \"log_dir\": <under the morning",
+    "report's --data-root>}. Warnings only; legacy read the same file into every frame's header.",
     "stage_fixed null: the iodine stage is driven. With the stage dead, \"stage_fixed\": \"in\" runs without it: no",
     "stage command or reading, only iodine-in frames, I2FIXED in the header (docs/kiwispec.md, A fixed iodine stage)."
   ],
@@ -56,6 +60,7 @@
   "camera_restart": true,
   "camera_restart_after": 2,
   "chiller": null,
+  "thermal_enclosure": null,
   "ccd_setpoint": -80.0,
   "ccd_operational_temp": -75.0,
   "ccd_temp_max": -78.0,

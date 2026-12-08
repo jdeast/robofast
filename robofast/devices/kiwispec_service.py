@@ -206,6 +206,13 @@ from robofast.devices.kiwispec_client import (
 )
 from robofast.devices.kiwispec_fits import FitsRewriteError, standardize
 from robofast.devices.kiwispec_flux import FluxLog, fau_flux, parse_frames
+from robofast.devices.thermal_enclosure import (
+    ThermalEnclosure,
+    ThermalEnclosureConfig,
+    age,
+    append_night_log,
+    night_log_path,
+)
 
 log = logging.getLogger(__name__)
 
@@ -247,6 +254,14 @@ DEFAULT_OBJECT = {
 _OBJECT = re.compile(r"^[A-Za-z0-9_+-]{1,60}$")
 _NIGHT = re.compile(r"^n\d{8}$")
 _CLIENT = re.compile(r"^[A-Za-z0-9_.:/+-]{0,80}$")
+#: The thermal enclosure's header keywords (when configured): keyword, the
+#: reading's key, comment. ``ENCSETP`` is legacy's keyword.
+ENCLOSURE_KEYS = (
+    ("ENCSETP", "setpoint", "Thermal enclosure set point (C)"),
+    ("ENCTIN", "inside_avg", "Thermal enclosure inside average (C)"),
+    ("ENCTAIR", "air_avg", "Thermal enclosure inside air average (C)"),
+    ("ENCTOUT", "outside_avg", "Thermal enclosure outside average (C)"),
+)
 #: The status readings that come from the spectrograph PC's server, and
 #: the client method each is read with (in this order).
 SERVER_READINGS = {
@@ -450,6 +465,12 @@ class KiwiSpecConfig:
     #: The spectrograph's chiller (telemetry only): None, ``{"kind": "sim",
     #: ...}`` or a driver's kind (:mod:`robofast.devices.kiwispec_aux`).
     chiller: dict[str, Any] | None = None
+    #: The thermal enclosure's temperatures, read from its daily CSV log
+    #: (telemetry only, warnings only): None, or
+    #: :class:`~robofast.devices.thermal_enclosure.ThermalEnclosureConfig`
+    #: as a dict (``{"dir": ..., "ssh"?: host, ...}``; docs/kiwispec.md,
+    #: "The thermal enclosure").
+    thermal_enclosure: dict[str, Any] | None = None
     #: The aux devices' Alpaca server (heater, iodine stage, backlight,
     #: pressures, chiller) instead of the legacy server for those devices:
     #: ``{"address": "127.0.0.1:11170", ...}``
@@ -546,6 +567,8 @@ class KiwiSpecConfig:
                 )
         if d.get("chiller") is not None:
             build_chiller(d["chiller"])  # fail at load, not at the first read
+        if d.get("thermal_enclosure") is not None:
+            ThermalEnclosureConfig.from_dict(d["thermal_enclosure"])
         if d.get("aux") is not None:
             aux = AuxConfig.from_dict(d["aux"])
             if aux.chiller and d.get("chiller") is not None:
@@ -758,6 +781,15 @@ class KiwiSpec:
         #: FAU guide-frame flux, per telescope (``POST /flux``).
         self.flux = FluxLog(max_age=config.fau_max_age)
         self.chiller: Chiller | None = build_chiller(config.chiller)
+        #: The thermal enclosure's log (None: not configured), and the time
+        #: of the last row written to the night's log.
+        self.enclosure: ThermalEnclosure | None = (
+            None
+            if config.thermal_enclosure is None
+            else ThermalEnclosure(ThermalEnclosureConfig.from_dict(config.thermal_enclosure))
+        )
+        self._enclosure_logged: str | None = None
+        self._enclosure_task: asyncio.Task | None = None
         #: Camera failures since the last good frame, and SI Image restarts.
         self.camera_failures = 0
         self.camera_restarts: list[dict[str, Any]] = []
@@ -852,6 +884,48 @@ class KiwiSpec:
         except Exception as exc:  # a driver's error is telemetry, not a crash
             self._record("chiller", error=f"{type(exc).__name__}: {exc}")
 
+    async def read_enclosure(self) -> None:
+        """Read the thermal enclosure's newest row into ``readings``
+        (``thermal_enclosure``), and append it to the night's log when it is
+        a new row (``log_dir``). Never raises."""
+        assert self.enclosure is not None
+        try:
+            snap = await self.enclosure.read()
+        except Exception as exc:  # telemetry: a warning, never a crash
+            self._record("thermal_enclosure", error=f"{type(exc).__name__}: {exc}"[:300])
+            return
+        self._record("thermal_enclosure", snap)
+        log_dir = self.enclosure.config.log_dir
+        if log_dir is None or snap["time"] == self._enclosure_logged:
+            return
+        when = datetime.datetime.fromisoformat(snap["time"])
+        path = night_log_path(log_dir, self.night_rule.name(when))
+        try:
+            await asyncio.to_thread(append_night_log, path, snap, self.enclosure.checks(snap))
+            self._enclosure_logged = snap["time"]
+        except OSError as exc:
+            log.warning("thermal enclosure log %s: %s", path, exc)
+
+    async def _enclosure_loop(self) -> None:
+        assert self.enclosure is not None
+        while True:
+            await self.read_enclosure()
+            await asyncio.sleep(self.enclosure.config.interval)
+
+    def _enclosure_frame(self) -> dict[str, Any] | None:
+        """The enclosure's last reading for a frame's result and header:
+        None when it is older than ``stale_after`` (a stale reading is never
+        written), else the snapshot with its age (s)."""
+        if self.enclosure is None:
+            return None
+        snap = (self.readings.get("thermal_enclosure") or {}).get("value")
+        if not snap:
+            return None
+        a = age(snap, self.enclosure.now())
+        if a is None or a > self.enclosure.config.stale_after:
+            return None
+        return {k: v for k, v in snap.items() if k != "labels"} | {"age_s": round(a, 1)}
+
     async def _status_loop(self) -> None:
         while True:
             with contextlib.suppress(Exception):
@@ -859,17 +933,22 @@ class KiwiSpec:
             await asyncio.sleep(self.config.status_interval)
 
     def start_status_loop(self) -> None:
-        self._status_task = asyncio.get_running_loop().create_task(self._status_loop())
+        loop = asyncio.get_running_loop()
+        self._status_task = loop.create_task(self._status_loop())
+        if self.enclosure is not None:
+            self._enclosure_task = loop.create_task(self._enclosure_loop())
 
     async def close(self) -> None:
         if self._status_task is not None:
             self._status_task.cancel()
+        if self._enclosure_task is not None:
+            self._enclosure_task.cancel()
         if self._task is not None and not self._task.done():
             await self.abort("service stopping")
         await self.camera.close()
 
     #: Readings whose errors are warnings, not alarms (telemetry only).
-    WARNING_READINGS = ("chiller", "pump_pressure")
+    WARNING_READINGS = ("chiller", "pump_pressure", "thermal_enclosure")
 
     def _checks(self) -> tuple[list[str], list[str]]:
         """``(alarms, warnings)`` from the last readings and the faults."""
@@ -889,6 +968,8 @@ class KiwiSpec:
             t, sp = chill.get("temp"), chill.get("setpoint")
             if t is not None and sp is not None and abs(t - sp) > self.chiller.tolerance:
                 warns.append(f"chiller at {t} C, set point {sp} C")
+        if self.enclosure is not None:
+            warns += self.enclosure.checks((get("thermal_enclosure") or {}).get("value"))
         for key, r in self.readings.items():
             if r.get("error"):
                 (warns if key in self.WARNING_READINGS else alarms).append(f"{key}: {r['error']}")
@@ -1707,6 +1788,7 @@ class KiwiSpec:
             "heater_setpoint": heater_setpoint,
             "ccd_temp": ccd,
             "spec_pressure": spec_pressure,
+            **({} if self.enclosure is None else {"thermal_enclosure": self._enclosure_frame()}),
             "simulated": simulated,
             "gain": c.gain,
             "read_noise": c.read_noise,
@@ -1878,6 +1960,11 @@ class KiwiSpec:
             "UNKNOWN" if r.get("heater_setpoint") is None else r["heater_setpoint"],
             "Iodine Cell Set Temperature (C)",
         ]
+        if "thermal_enclosure" in r:  # configured (docs/kiwispec.md, "The thermal enclosure")
+            enc = r["thermal_enclosure"] or {}
+            for key, field_, comment in ENCLOSURE_KEYS:
+                v = enc.get(field_)
+                h[key] = ["UNKNOWN" if v is None else v, comment]
         return json.dumps({k: [clean(x) for x in v] for k, v in h.items()})
 
     # -- abort / stop -------------------------------------------------------------------

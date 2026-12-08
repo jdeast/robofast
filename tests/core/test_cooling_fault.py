@@ -62,6 +62,12 @@ class FakePDU:
     def __call__(self, address: str) -> FakePDU:
         return self
 
+    async def off(self, switch: int) -> None:  # off_time: the cycle, as one
+        await self.cycle(switch)
+
+    async def on(self, switch: int) -> None:
+        pass
+
     async def cycle(self, switch: int, action: str = "PowerCycle") -> None:
         self.cycles.append(switch)
         self.cam.Connected = False  # the camera lost power: a new connection after

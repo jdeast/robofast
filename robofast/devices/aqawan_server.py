@@ -51,6 +51,8 @@ Members
   ``status_max_age`` old (``faults``/``errors`` are the PAC's text, once
   fetched; ``estop`` is true when that text names an emergency stop). The
   safety supervisor polls it (``SafetyConfig.fault_action``) and alarms.
+  With ``noncritical_errors`` configured it also carries
+  ``"errors_noncritical": bool`` and ``"error_names": [...]`` (below).
 * ``Action("ClearFaults", note)`` sends ``CLEAR_FAULTS`` then
   ``CLEAR_ERRORS``, logged with ``note`` (who and why). It is refused unless
   both shutters are reported ``CLOSED`` and no open sequence runs. It is for
@@ -63,7 +65,7 @@ Members
   names an E-stop or an emergency close is latched (only an operator
   releases either).
 * ``OpenShutter`` is refused (``InvalidOperationException``) while the PAC
-  reports a Fault or Error, or an operating mode other than ``AUTO``, and
+  reports a Fault or a critical Error (below), or an operating mode other than ``AUTO``, and
   (only if ``interlock_doors`` names them) a door that is not ``CLOSED``.
   Door state does not matter for observing (JDE, 2026-10-31), so the default
   interlocks no doors.
@@ -86,6 +88,29 @@ Members
   never point a safety supervisor at it. ``emergency_close`` is refused in
   the same config. Use a long ``status_max_age`` so the PAC sees few extra
   ``STATUS`` requests.
+
+Non-critical errors
+-------------------
+Some PAC errors are sensors that have been broken for years and cannot be
+cleared (MINERVA Aqawan 2, 2026-12-07: ``SmokeAlarmPower``,
+``PanelFansUnderSpd``, ``DUPS_TVS``; ``CLEAR_ERRORS`` answers ``errors
+still present``). ``noncritical_errors`` lists such names. While the PAC
+reports Error and its ``GET_ERRORS`` text (:func:`parse_error_names`)
+names only listed errors, the Error is *non-critical*: ``OpenShutter`` is
+allowed, an open enclosure reads ``open`` (not ``shutterError``), the
+open sequence carries on, and the fault channel says
+``"errors_noncritical": true`` (the safety supervisor then does not count
+the Error as a fault; :mod:`robofast.safety`). Each change of the names or
+of the verdict is logged once. Everything else stays critical, exactly as
+without the key: the text missing (not yet read, or the read failed), older
+than ``errors_max_age`` (it is re-read every ``errors_refresh`` while the
+Error lasts, and freshly before an open), unparseable, or naming any error
+not listed -- so a new error appearing while open makes it
+``shutterError`` within about ``errors_refresh``. A Fault, an E-stop or
+an emergency close latch is never ignorable (a name that mentions an
+E-stop is refused in the list). ``ClearFaults`` accepts a refused
+``CLEAR_ERRORS`` when the errors left are all non-critical. Empty (the
+default): every Error is critical.
 
 ``Connected`` is tracked per Alpaca ``ClientID``, so one client
 disconnecting (ConformU, an operator tool) never disconnects the safety
@@ -112,7 +137,8 @@ PAC on the default port, the rest are optional)::
 
     {"name": "aqawan1", "listen": "127.0.0.1:11113",
      "pac": {"host": "127.0.0.1", "port": 22004},
-     "open_order": [2, 1]}
+     "open_order": [2, 1],
+     "noncritical_errors": ["SmokeAlarmPower", "PanelFansUnderSpd", "DUPS_TVS"]}
 
 It prints one JSON line, ``{"url": ..., "pac": ...}``, once listening.
 """
@@ -127,6 +153,7 @@ import dataclasses
 import datetime
 import json
 import logging
+import re
 import socket
 import sys
 import threading
@@ -228,6 +255,18 @@ class AqawanConfig:
     emergency_close: dict[str, Any] | None = None
     #: Shadow mode: queries only, every command refused (module doc).
     read_only: bool = False
+    #: PAC error names (the tokens of ``GET_ERRORS``, e.g. ``SmokeAlarmPower``,
+    #: ``PanelFansUnderSpd``, ``DUPS_TVS``) that do not stop operation: while
+    #: the PAC reports Error and *every* error it names is listed here, the
+    #: enclosure opens and reads ``open`` (module doc, "Non-critical
+    #: errors"). Empty (the default): every PAC Error is critical.
+    noncritical_errors: tuple[str, ...] = ()
+    #: With ``noncritical_errors``: the ``GET_ERRORS`` text is re-read in the
+    #: background once it is ``errors_refresh`` old while the PAC reports
+    #: Error, and older than ``errors_max_age`` it no longer counts (the
+    #: Error is then critical, as with no text at all).
+    errors_refresh: float = 10.0
+    errors_max_age: float = 60.0
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> AqawanConfig:
@@ -237,11 +276,13 @@ class AqawanConfig:
         if unknown:
             raise ValueError(f"unknown config keys: {sorted(unknown)}")
         require_keys(d, ("name", "open_order"))
+        if isinstance(d.get("noncritical_errors"), str):
+            raise ValueError("noncritical_errors must be a list of PAC error names")
         pac = d.pop("pac", {})
         pac_names = {f.name for f in dataclasses.fields(PACConfig)}
         if set(pac) - pac_names:
             raise ValueError(f"unknown pac keys: {sorted(set(pac) - pac_names)}")
-        for key in ("open_order", "interlock_doors"):
+        for key in ("open_order", "interlock_doors", "noncritical_errors"):
             if key in d:
                 d[key] = tuple(d[key])
         cfg = cls(pac=PACConfig(**pac), **d)
@@ -252,14 +293,62 @@ class AqawanConfig:
             raise ValueError("close_command must be CLOSE_SEQUENTIAL or CLOSE_SHUTTERS")
         if cfg.read_only and cfg.emergency_close is not None:
             raise ValueError("read_only: a read-only server cannot offer emergency_close")
+        for name in cfg.noncritical_errors:
+            if not isinstance(name, str) or not _ERROR_NAME.fullmatch(name):
+                raise ValueError(f"noncritical_errors: {name!r} is not a PAC error name")
+            if mentions_estop(name):
+                raise ValueError(f"noncritical_errors: {name!r} names an E-stop: never ignorable")
+        if not 0 < cfg.errors_refresh < cfg.errors_max_age:
+            raise ValueError("errors_refresh must be positive and less than errors_max_age")
         return cfg
+
+
+#: GET_ERRORS tokens (``parse_error_names``).
+_ERROR_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+_ERROR_DATE = re.compile(r"\d{4}/\d{1,2}/\d{1,2}")
+_ERROR_TIME = re.compile(r"[\d:.]+")  # also the PAC's garbled "21:21:3521:21:35"
+_ERRORS_SUCCESS = re.compile(r"\s*Success\s*=\s*TRUE\b(.*)", re.IGNORECASE | re.DOTALL)
+
+
+def parse_error_names(text: str | None) -> tuple[str, ...] | None:
+    """The error names in the PAC's ``GET_ERRORS`` reply, in order, each once.
+
+    The real PAC (MINERVA Aqawan 2, 2026-12-05) answers ``Success=TRUE
+    <stamp>, DUPS_TVS <stamp>, SmokeAlarmPower <stamp>, ...``, one name and
+    timestamp per entry (a time is sometimes garbled, ``21:21:3521:21:35``).
+    Dates and times are skipped. ``None`` when the text is missing, is not a
+    ``Success=TRUE`` reply, names nothing, or holds anything else (a word
+    that is not a name, a ``key=value``): the caller then treats the Error
+    as critical.
+    """
+    if not text:
+        return None
+    m = _ERRORS_SUCCESS.match(text)
+    if m is None:
+        return None
+    names: list[str] = []
+    for tok in re.split(r"[\s,]+", m.group(1)):
+        if not tok or _ERROR_DATE.fullmatch(tok) or _ERROR_TIME.fullmatch(tok):
+            continue
+        if not _ERROR_NAME.fullmatch(tok):
+            return None
+        if tok not in names:
+            names.append(tok)
+    return tuple(names) or None
 
 
 # -- the enclosure ------------------------------------------------------------------
 
 
-def aggregate(status: PACStatus, *, sequence: bool, failed: str | None) -> int:
-    """One ASCOM ShutterState for the two shutters (see the module doc)."""
+def aggregate(
+    status: PACStatus, *, sequence: bool, failed: str | None, errors_ok: bool = False
+) -> int:
+    """One ASCOM ShutterState for the two shutters (see the module doc).
+
+    ``errors_ok``: the PAC's Error is non-critical (every error it names is
+    in ``noncritical_errors``), so it does not make an open enclosure
+    ``shutterError``. A Fault always does.
+    """
     s = status.shutters
     if s == ("CLOSED", "CLOSED"):
         return CLOSED
@@ -267,7 +356,7 @@ def aggregate(status: PACStatus, *, sequence: bool, failed: str | None) -> int:
         return ERROR
     if "CLOSING" in s:
         return CLOSING
-    if status.fault or status.error or failed:
+    if status.fault or (status.error and not errors_ok) or failed:
         return ERROR
     if s == ("OPEN", "OPEN"):
         return OPEN
@@ -297,6 +386,11 @@ class Aqawan:
         self._pac_text: dict[str, str | None] = {"GET_FAULTS": None, "GET_ERRORS": None}
         self._odd_shutters: tuple[str, str] | None = None
         self._background: set[asyncio.Task] = set()
+        #: When the GET_ERRORS text was read (noncritical_errors), the read
+        #: in flight, and the last classification logged.
+        self._errors_at = -1e9
+        self._errors_task: asyncio.Task | None = None
+        self._errors_noted: tuple[tuple[str, ...] | None, bool] | None = None
 
     # -- status -------------------------------------------------------------
 
@@ -309,6 +403,12 @@ class Aqawan:
                 self._status, self._status_at = st, t
                 self._note_flags(st)
                 self._note_shutters(st)
+                if (
+                    st.error
+                    and self.config.noncritical_errors
+                    and time.monotonic() - self._errors_at > self.config.errors_refresh
+                ):
+                    self._refresh_errors()  # in the background
             return self._status
 
     def _note_flags(self, st: PACStatus) -> None:
@@ -319,11 +419,15 @@ class Aqawan:
                 self._pac_text["GET_FAULTS"] = None
             if not st.error:
                 self._pac_text["GET_ERRORS"] = None
+                self._errors_at = -1e9
+                self._errors_noted = None
             if st.fault or st.error:
                 log.warning(
                     "PAC reports Fault=%s Error=%s (shutters %s)", st.fault, st.error, st.shutters
                 )
-                self._spawn(self._log_pac_text(st.fault, st.error))
+                self._spawn(self._log_pac_text(st.fault, False))
+                if st.error:
+                    self._refresh_errors(log_text=True)
             else:
                 log.info("PAC Fault and Error cleared")
 
@@ -351,6 +455,89 @@ class Aqawan:
                 log.warning("PAC %s: %s", command, text)
                 if self._flags[0 if command == "GET_FAULTS" else 1]:
                     self._pac_text[command] = text
+                    if command == "GET_ERRORS":
+                        self._errors_at = time.monotonic()
+
+    # -- non-critical errors ------------------------------------------------
+
+    def _refresh_errors(self, *, log_text: bool = False) -> asyncio.Task:
+        """Read GET_ERRORS (and log it: ``log_text``, or no text yet) unless
+        a read is already in flight; return that read."""
+        task = self._errors_task
+        if task is None or task.done():
+            if log_text or self._pac_text["GET_ERRORS"] is None:
+                task = asyncio.ensure_future(self._log_pac_text(False, True))
+            else:
+                task = asyncio.ensure_future(self._read_errors())
+            self._errors_task = task
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+        return task
+
+    async def _read_errors(self) -> None:
+        try:
+            text = await self.pac.command("GET_ERRORS")
+        except PACError as exc:
+            log.warning("PAC GET_ERRORS failed: %s", exc)
+            return
+        if self._flags[1]:
+            self._pac_text["GET_ERRORS"] = text
+            self._errors_at = time.monotonic()
+
+    async def _errors_ok(self, st: PACStatus, *, fresh: bool = False) -> tuple[str, ...] | None:
+        """The PAC's error names if its Error is non-critical: set, and every
+        error it names in ``noncritical_errors``; else None (no Error, none
+        configured, or the Error counts as critical).
+
+        Waits (bounded) for a GET_ERRORS read when there is no current text
+        (or, ``fresh``, when it is older than ``errors_refresh``). Text that
+        is missing, older than ``errors_max_age``, unparseable or names any
+        other error: critical.
+        """
+        cfg = self.config
+        if not (st.error and cfg.noncritical_errors):
+            return None
+        age = time.monotonic() - self._errors_at
+        if (
+            self._pac_text["GET_ERRORS"] is None
+            or age > cfg.errors_max_age
+            or (fresh and age > cfg.errors_refresh)
+        ):
+            task = self._refresh_errors()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), cfg.pac.command_timeout)
+        return self._classify_errors()
+
+    def _classify_errors(self) -> tuple[str, ...] | None:
+        """From the current GET_ERRORS text, without waiting (``_errors_ok``)."""
+        cfg = self.config
+        if not (self._flags[1] and cfg.noncritical_errors):
+            return None
+        text = self._pac_text["GET_ERRORS"]
+        if text is None or time.monotonic() - self._errors_at > cfg.errors_max_age:
+            names = None
+            ok = False
+            why = "GET_ERRORS text missing or stale"
+        else:
+            names = parse_error_names(text)
+            ok = names is not None and set(names) <= set(cfg.noncritical_errors)
+            why = "unparseable GET_ERRORS text" if names is None else "not all non-critical"
+        noted = (names, ok)
+        if noted != self._errors_noted:
+            self._errors_noted = noted
+            if ok:
+                log.warning(
+                    "PAC Error is non-critical (%s, all in noncritical_errors): operating",
+                    ", ".join(names or ()),
+                )
+            else:
+                critical = sorted(set(names or ()) - set(cfg.noncritical_errors))
+                log.warning(
+                    "PAC Error is critical (%s%s)",
+                    why,
+                    f": {', '.join(critical)}" if critical else "",
+                )
+        return names if ok else None
 
     async def faults(self) -> dict[str, Any]:
         """The fault channel: Fault/Error flags, the PAC's text, the shutters."""
@@ -360,6 +547,7 @@ class Aqawan:
         if latched is not None:
             # An emergency close is latched as a fault (robofast.emergency).
             faults = latched if faults is None else f"{faults}; {latched}"
+        ok = await self._errors_ok(st)  # None unless noncritical_errors
         errors = self._pac_text["GET_ERRORS"] if st.error else None
         pac_faults = self._pac_text["GET_FAULTS"] if st.fault else None
         out = {
@@ -371,6 +559,9 @@ class Aqawan:
             "estop": mentions_estop(pac_faults) or mentions_estop(errors),
             "shutters": list(st.shutters),
         }
+        if self.config.noncritical_errors:
+            out["errors_noncritical"] = ok is not None
+            out["error_names"] = list(parse_error_names(errors) or ()) if errors is not None else []
         if self.gate is not None:
             out["emergency_close"] = self.gate.latched
         return out
@@ -408,7 +599,23 @@ class Aqawan:
             st.error,
         )
         try:
-            replies = [await self.pac.action(c) for c in ("CLEAR_FAULTS", "CLEAR_ERRORS")]
+            replies = [await self.pac.action("CLEAR_FAULTS")]
+            try:
+                replies.append(await self.pac.action("CLEAR_ERRORS"))
+            except PACRefused as exc:
+                # The PAC refuses while an error is still present (MINERVA's
+                # broken smoke-alarm supply, 2026-12-07): fine if what is left
+                # is non-critical.
+                if not self.config.noncritical_errors:
+                    raise
+                self._invalidate()
+                after = await self.status(max_age=0)
+                left = await self._errors_ok(after, fresh=True)
+                if after.error and left is None:
+                    raise
+                replies.append(
+                    f"{exc}; remaining errors are non-critical ({', '.join(left or ())})"
+                )
         finally:
             self._invalidate()
         if self.gate is not None and self.gate.clear(note or "ClearFaults"):
@@ -431,7 +638,10 @@ class Aqawan:
 
     async def shutter_status(self) -> int:
         st = await self.status()
-        state = aggregate(st, sequence=self.sequence_running, failed=self._failed)
+        ok = await self._errors_ok(st)
+        state = aggregate(
+            st, sequence=self.sequence_running, failed=self._failed, errors_ok=ok is not None
+        )
         if self._commanded is not None:
             direction, at = self._commanded
             target = "OPENING" if direction == OPENING else "CLOSING"
@@ -451,11 +661,11 @@ class Aqawan:
 
     # -- commands -----------------------------------------------------------
 
-    def _refusal(self, st: PACStatus) -> str | None:
+    def _refusal(self, st: PACStatus, errors_ok: bool = False) -> str | None:
         latched = None if self.gate is None else self.gate.describe()
         if latched is not None:
             return f"{latched} (ClearFaults, with the enclosure closed, releases it)"
-        if st.fault or st.error:
+        if st.fault or (st.error and not errors_ok):
             return f"PAC reports Fault={st.fault} Error={st.error}"
         for door in self.config.interlock_doors:
             value = st.raw.get(door, "")
@@ -471,7 +681,8 @@ class Aqawan:
         if self.sequence_running:
             return
         st = await self.status()  # at most status_max_age old
-        refusal = self._refusal(st)
+        ok = await self._errors_ok(st, fresh=True)
+        refusal = self._refusal(st, errors_ok=ok is not None)
         if refusal:
             raise AlpacaException(INVALID_OPERATION, f"not opening: {refusal}")
         if st.shutters == ("OPEN", "OPEN"):
@@ -537,7 +748,7 @@ class Aqawan:
             while True:
                 st = await self._poll_status()
                 state = st.shutter(n)
-                if st.fault or st.error:
+                if st.fault or (st.error and await self._errors_ok(st) is None):
                     raise PACError(f"PAC Fault/Error while opening shutter {n}")
                 if state == "OPEN":
                     log.info("shutter %d open after %.1f s", n, time.monotonic() - t0)

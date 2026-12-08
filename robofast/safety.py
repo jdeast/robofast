@@ -54,13 +54,22 @@ Automatic fault clearing (``fault_auto_clear``; MINERVA's Aqawan, JDE
 * only while both shutters are confirmed closed (the fault channel's
   ``shutters`` *and* ``ShutterStatus``), never while open or moving;
 * never an E-stop (the channel's ``estop``, or fault text naming one, see
-  :func:`mentions_estop`): a critical alarm instead, and an operator must
-  reset it; never an emergency-close latch (an operator's own close), and
+  :func:`mentions_estop`): a critical alarm instead (once per E-stop), and
+  an operator must release it; never an emergency-close latch (an operator's own close), and
   not before the fault text has arrived (so an E-stop can be recognised);
 * at most once per ``fault_auto_clear_interval`` (1 h), alarming every time;
 * if the fault is back (or never went) within that interval of an automatic
   clear, automatic clearing stops (a critical alarm) until an operator
   clears faults (the console's ``clear_faults``).
+
+An enclosure may also clear its own latched faults routinely, whatever
+the supervisor's mode or policy: the Aqawan server sends ``CLEAR_FAULTS``
+every 14 s, as legacy MINERVA did (``docs/aqawan.md``, "Routine fault
+clearing"). A stale latch then simply goes away on the fault channel; the
+channel's ``routine_clear`` counts such clears, and the supervisor logs each
+and adds an ``enclosure_routine_clear`` timeline event. An E-stop it could
+not clear (``routine_clear.persisting``) stays a fault, with its one
+critical alarm saying it is still engaged; ``estop_cleared`` marks its end.
 
 The supervisor holds the dome owner's single *privileged* grant: the owner
 refuses ``OpenShutter``/``CloseShutter`` from anyone else.
@@ -578,8 +587,13 @@ class SafetySupervisor:
         self._alarmed_at: dict[str, float] = {}
         #: Since when the fault channel has failed to read (None: it reads).
         self._fault_unreadable_since: float | None = None
-        #: The enclosure reports an emergency stop (never cleared automatically).
+        #: The enclosure reports an emergency stop (never cleared by the
+        #: supervisor; the Aqawan's routine CLEAR_FAULTS clears its latch once
+        #: it is released).
         self._estop: str | None = None
+        #: The last routine CLEAR_FAULTS that cleared a fault, as the fault
+        #: channel's ``routine_clear`` reports it (count, when).
+        self._routine_cleared: tuple[object, object] | None = None
         #: Automatic clearing (``fault_auto_clear``): when, how many, whether
         #: the fault went away after the last one, and why it was stopped.
         self._auto_cleared_at: float | None = None
@@ -1292,6 +1306,7 @@ class SafetySupervisor:
             problem: str | None = f"cannot read enclosure faults: {exc}"
         else:
             self._fault_unreadable_since = None
+            self._note_routine_clear(data)
             if error and self._error_noncritical(data):
                 error = False  # operates; noted, not a fault
             else:
@@ -1364,21 +1379,65 @@ class SafetySupervisor:
             )
         self._noncritical = what
 
+    def _note_routine_clear(self, data: dict[str, Any]) -> None:
+        """The enclosure's routine ``CLEAR_FAULTS`` (the Aqawan server's, as
+        legacy MINERVA's dome loop) cleared a latched fault: logged and a
+        timeline event, once per clear (also one made before we started)."""
+        rc = data.get("routine_clear")
+        if not isinstance(rc, dict):
+            return
+        n = rc.get("cleared")
+        key = (n, rc.get("last_cleared_at"))
+        if not isinstance(n, int) or n <= 0 or key == self._routine_cleared:
+            return
+        self._routine_cleared = key
+        what = rc.get("last_cleared")
+        log.warning(
+            "%s: the enclosure's routine CLEAR_FAULTS cleared a latched fault (%s; #%d, at %s)",
+            self.name,
+            what,
+            n,
+            rc.get("last_cleared_at"),
+        )
+        self.timeline.event(
+            self.name, "enclosure_routine_clear", cleared=what, n=n, at=rc.get("last_cleared_at")
+        )
+        self._wake.set()
+
     def _note_estop(self, data: dict[str, Any] | None) -> None:
-        """An emergency stop on the fault channel: a critical alarm, once."""
+        """An emergency stop on the fault channel: a critical alarm, once.
+
+        The supervisor never clears it. An E-stop the routine ``CLEAR_FAULTS``
+        could not clear is still engaged at the enclosure; one that was
+        released is cleared by that routine clear (the channel then reports
+        no fault)."""
         estop = data is not None and (
             data.get("estop") is True
             or mentions_estop(data.get("faults"))
             or mentions_estop(data.get("errors"))
         )
         if not estop:
+            if self._estop is not None:
+                log.warning("%s: enclosure E-stop cleared (was: %s)", self.name, self._estop)
+                self.timeline.event(self.name, "estop_cleared", was=self._estop)
             self._estop = None
             return
         if self._estop is None:
-            self._estop = (
-                f"E-STOP reported by the enclosure ({self._fault}): never cleared"
-                " automatically; an operator must reset it and clear faults"
-            )
+            rc = data.get("routine_clear") if data is not None else None
+            if isinstance(rc, dict) and rc.get("persisting"):
+                how = (
+                    "the enclosure's routine CLEAR_FAULTS could not clear it, so it is"
+                    " still engaged: an operator must release it at the enclosure (the"
+                    " routine clear then clears the latch)"
+                )
+            elif isinstance(rc, dict):
+                how = (
+                    "the enclosure's routine CLEAR_FAULTS clears its latch once it is"
+                    " released; until then an operator must release it at the enclosure"
+                )
+            else:
+                how = "never cleared automatically; an operator must reset it and clear faults"
+            self._estop = f"E-STOP reported by the enclosure ({self._fault}): {how}"
             self._alarm(self._estop, "critical")
 
     async def _auto_clear(self, data: dict[str, Any] | None) -> None:

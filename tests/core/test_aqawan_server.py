@@ -47,13 +47,15 @@ from robofast.devices.aqawan_server import (
     ERROR,
     OPEN,
     OPENING,
+    Aqawan,
     AqawanConfig,
     AqawanServer,
     aggregate,
     parse_error_names,
 )
-from robofast.devices.aqawan_sim import AqawanSim
+from robofast.devices.aqawan_sim import AqawanSim, InProcessPAC
 from robofast.lease_client import RemoteSupervisor
+from robofast.modes import modes_from_config
 from robofast.safety import AUTO_CLEAR_PREFIX, ENCLOSURE_MEMBERS, mentions_estop
 from robofast.supervisor_service import SupervisorServer
 from robofast.testing.alpaca_server import FakeAlpacaServer
@@ -85,6 +87,9 @@ def server_config(sim: AqawanSim, **kw) -> AqawanConfig:
         "start_grace": 1.0,
         "shutter_open_timeout": 5.0,
         "request_timeout": 3.0,
+        # Off unless a test is about it ("routine CLEAR_FAULTS" below), so a
+        # fault injected here stays until the test clears it.
+        "clear_faults_interval": None,
     }
     return AqawanConfig.from_dict({**base, **kw})
 
@@ -667,7 +672,7 @@ class SupRig:
         await asyncio.gather(self.run, return_exceptions=True)
 
 
-def start_supervisor(rig: Rig, **safety) -> SupRig:
+def start_supervisor(rig: Rig, modes: dict | None = None, **safety) -> SupRig:
     tl = Timeline()
     weather = FakeWeather(safe=True)
     sm = DeviceOwner("safetymonitor", lambda: FakeSafetyMonitor(weather), tl, default_timeout=0.5)
@@ -687,6 +692,7 @@ def start_supervisor(rig: Rig, **safety) -> SupRig:
         heartbeat=dome,
         timeline=tl,
         config=SafetyConfig(**{**SUP_SAFETY, "fault_action": "Faults", **safety}),
+        modes=None if modes is None else modes_from_config(modes, fault_action=True),
     )
     return SupRig(sup, asyncio.create_task(sup.run()), tl)
 
@@ -1200,5 +1206,181 @@ async def test_supervisor_operates_under_noncritical_errors(make_rig):
         assert lease.revoked.is_set()
         assert "MotorOverCurrent" in (s.sup.fault or "")
         assert s.sup.status()["enclosure_errors_noncritical"] is None
+    finally:
+        await s.stop()
+
+
+# -- the routine CLEAR_FAULTS (legacy domeControl.py) ---------------------------------
+#
+# MINERVA Aqawan 1, 2026-12-05 to 12-08: an E-stop latched in the PAC; the
+# physical E-stop was reset on 12-07, but the PAC kept reporting the latched
+# "Estop" fault until a CLEAR_FAULTS was sent by hand on 12-08 (it cleared at
+# once and did not re-latch). Legacy MINERVA sent CLEAR_FAULTS on every pass
+# of its 14 s dome loop, so the latch would have gone within one pass; the
+# supervisor treated it as a fault for days. JDE 2026-12-08: match legacy.
+
+ROUTINE = {"clear_faults_interval": 0.3}
+#: Commands the routine clear must never cause: anything that moves the roof,
+#: resets the PAC, or clears errors (CLEAR_ERRORS is ClearFaults' only).
+NEVER_ROUTINE = ("OPEN", "CLOSE", "STOP", "RESET_PAC", "CLEAR_ERRORS")
+
+
+def routine_log(caplog, text: str) -> int:
+    return sum(text in r.getMessage() for r in caplog.records)
+
+
+def test_routine_clear_config():
+    base = {"name": "a", "open_order": [1, 2]}
+    assert AqawanConfig.from_dict(base).clear_faults_interval == 14.0  # legacy's loop
+    assert AqawanConfig.from_dict(base).routine_clear
+    assert not AqawanConfig.from_dict({**base, "clear_faults_interval": None}).routine_clear
+    assert not AqawanConfig.from_dict({**base, "read_only": True}).routine_clear
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="clear_faults_interval"):
+            AqawanConfig.from_dict({**base, "clear_faults_interval": bad})
+
+
+def test_simulator_latched_fault_clears_a_persisting_one_does_not():
+    sim = AqawanSim()
+    sim.set_fault("Estop")  # released, still latched
+    assert sim.execute("CLEAR_FAULTS") == "Success=TRUE" and sim.fault is None
+    sim.set_fault("Estop active", clearable=False)  # still pressed
+    assert sim.execute("CLEAR_FAULTS") == "Success=FALSE, Estop active"
+    assert "Fault=TRUE" in sim.execute("STATUS")
+    sim.set_fault("Estop active", clearable=False, clear_reply="accept")
+    assert sim.execute("CLEAR_FAULTS") == "Success=TRUE"
+    assert "Fault=TRUE" in sim.execute("STATUS") and sim.fault == "Estop active"
+    sim.fault_clearable = True  # released
+    assert sim.execute("CLEAR_FAULTS") == "Success=TRUE" and sim.fault is None
+
+
+async def test_routine_clear_clears_a_stale_estop_latch(make_rig, caplog):
+    caplog.set_level("INFO", logger="robofast.devices.aqawan_server")
+    rig = make_rig({"heartbeat_timeout": None}, **ROUTINE)
+    dome = rig.dome()
+    rig.sim.set_fault("Estop")  # the E-stop was released; the PAC kept the latch
+    await wait_until(lambda: rig.sim.fault is None, 3, what="latch cleared")
+    await asyncio.sleep(0.8)  # more periods: nothing more to clear, nothing logged
+    f = json.loads(await dome.call("Action", "Faults", ""))
+    assert f["fault"] is False and f["estop"] is False
+    rc = f["routine_clear"]
+    assert rc["cleared"] == 1 and "Estop" in rc["last_cleared"] and rc["persisting"] is None
+    assert rc["interval"] == 0.3 and rc["last_cleared_at"]
+    assert routine_log(caplog, "routine CLEAR_FAULTS cleared") == 1
+    assert rig.sim.commands().count("CLEAR_FAULTS") >= 3
+    assert not [c for c in rig.sim.commands() if c.startswith(NEVER_ROUTINE)]
+    # Nobody stepped in, and the enclosure opens.
+    await dome.call("OpenShutter")
+    await until_status(dome, OPEN, 5)
+
+
+@pytest.mark.parametrize("clear_reply", ["refuse", "accept"])
+async def test_routine_clear_leaves_a_persisting_estop_critical(make_rig, caplog, clear_reply):
+    caplog.set_level("INFO", logger="robofast.devices.aqawan_server")
+    rig = make_rig({"heartbeat_timeout": None}, **ROUTINE)
+    dome = rig.dome()
+    rig.sim.set_fault("Estop active", clearable=False, clear_reply=clear_reply)
+    await wait_until(
+        lambda: rig.sim.commands().count("CLEAR_FAULTS") >= 5, 5, what="routine clears"
+    )
+    f = await faults_text(dome)
+    assert f["fault"] is True and f["estop"] is True and rig.sim.fault == "Estop active"
+    assert f["routine_clear"]["persisting"] and f["routine_clear"]["cleared"] == 0
+    assert routine_log(caplog, "persists after routine CLEAR_FAULTS") == 1  # once
+    assert "E-STOP is still engaged" in caplog.text
+    with pytest.raises(InvalidOperationException, match="Fault"):
+        await dome.call("OpenShutter")
+    assert not [c for c in rig.sim.commands() if c.startswith(NEVER_ROUTINE)]
+    # Nothing else may reset it automatically.
+    with pytest.raises(InvalidOperationException, match="E-stop"):
+        await dome.call("Action", "ClearFaults", f"{AUTO_CLEAR_PREFIX} test")
+    # Released at the enclosure: the next routine clear clears the latch.
+    rig.sim.fault_clearable = True
+    await wait_until(lambda: rig.sim.fault is None, 3, what="latch cleared")
+    await asyncio.sleep(0.4)
+    f = json.loads(await dome.call("Action", "Faults", ""))
+    assert f["fault"] is False and f["routine_clear"]["persisting"] is None
+    assert f["routine_clear"]["cleared"] == 1
+    assert routine_log(caplog, "no longer persists") == 1
+
+
+async def test_a_persisting_fault_is_held_while_status_drops_the_flag():
+    """A PAC that answers Success=TRUE and re-latches a moment later may show
+    Fault=FALSE in between: the fault channel keeps the fault (legacy judged
+    by the reply) until a routine clear leaves none."""
+    sim = AqawanSim()
+    aq = Aqawan(
+        InProcessPAC(sim),  # type: ignore[arg-type]
+        AqawanConfig.from_dict({"name": "a", "open_order": [1, 2], "status_max_age": 0}),
+    )
+    sim.set_fault("Estop active", clearable=False)
+    await aq.routine_clear()
+    sim.fault = None  # STATUS between the clear and the re-latch
+    f = await aq.faults()
+    assert f["fault"] is True and f["estop"] is True and "Estop active" in f["faults"]
+    await aq.routine_clear()  # left no fault: no longer persisting
+    f = await aq.faults()
+    assert f["fault"] is False and f["routine_clear"]["persisting"] is None
+    assert f["routine_clear"]["cleared"] == 0  # the PAC had no fault to clear
+    await aq.shutdown()
+
+
+async def test_read_only_server_sends_no_routine_clear(make_rig):
+    rig = make_rig({"heartbeat_timeout": None}, read_only=True, **ROUTINE)
+    rig.sim.set_fault("Estop")
+    dome = rig.dome()
+    await asyncio.sleep(0.8)
+    f = json.loads(await dome.call("Action", "Faults", ""))
+    assert "routine_clear" not in f and f["fault"] is True
+    assert "CLEAR_FAULTS" not in rig.sim.commands()
+
+
+@pytest.mark.parametrize("mode", [None, "engineering", "shadow"])
+async def test_supervisor_stale_estop_cleared_in_any_mode(make_rig, mode):
+    """Whatever the supervisor's mode (automatic fault clearing off), the
+    stale latch goes without an operator, and the clear is on its timeline."""
+    rig = make_rig({"heartbeat_timeout": 2.0}, clear_faults_interval=1.0)
+    rig.sim.set_fault("Estop")
+    s = start_supervisor(rig, modes=None if mode is None else {"mode": mode})
+    try:
+        await wait_until(lambda: rig.sim.fault is None, 3, what="latch cleared")
+        await wait_until(lambda: s.sup.fault is None, 3, what="supervisor fault cleared")
+        await wait_until(
+            lambda: s.timeline.events("enclosure_routine_clear"), 3, what="timeline event"
+        )
+        [ev] = s.timeline.events("enclosure_routine_clear")
+        assert "Estop" in ev.detail["cleared"] and ev.detail["n"] == 1
+        assert not s.sup.critical()
+        assert s.sup.status()["fault_auto_clear"] is None  # not the supervisor's doing
+        assert "CLEAR_ERRORS" not in rig.sim.commands()  # no ClearFaults went out
+        if mode is None:
+            await wait_until(s.sup.open_allowed, 3, what="open allowed")
+    finally:
+        await s.stop()
+
+
+async def test_supervisor_persisting_estop_alarms_once(make_rig):
+    rig = make_rig({"heartbeat_timeout": 2.0}, **ROUTINE)
+    dome = rig.dome()
+    rig.sim.set_fault("Estop active", clearable=False)
+    await wait_until(lambda: rig.sim.commands().count("CLEAR_FAULTS") >= 2, 3, what="clears")
+    f = await faults_text(dome)
+    assert f["routine_clear"]["persisting"]
+    s = start_supervisor(rig)
+    try:
+        await wait_until(lambda: s.sup.critical(), 3, what="E-stop alarm")
+        await asyncio.sleep(1.5)  # many routine clears and supervisor passes
+        estops = [a for a in s.sup.alarms if a.startswith("E-STOP")]
+        assert len(estops) == 1, s.sup.alarms
+        assert "could not clear it" in estops[0] and "release it" in estops[0]
+        assert not s.sup.open_allowed() and rig.sim.fault == "Estop active"
+        assert "CLEAR_ERRORS" not in rig.sim.commands()
+        assert not s.timeline.events("enclosure_routine_clear")
+        # Released at the enclosure: cleared without an operator.
+        rig.sim.fault_clearable = True
+        await wait_until(lambda: s.sup.fault is None, 3, what="supervisor fault cleared")
+        assert not s.sup.critical() and s.timeline.events("estop_cleared")
+        assert s.timeline.events("enclosure_routine_clear")
+        assert len([a for a in s.sup.alarms if a.startswith("E-STOP")]) == 1
     finally:
         await s.stop()

@@ -64,6 +64,7 @@ Members
   with ``auto:``; such a clear is also refused here while the PAC's text
   names an E-stop or an emergency close is latched (only an operator
   releases either).
+* The routine ``CLEAR_FAULTS`` (below) runs in the server's own loop.
 * ``OpenShutter`` is refused (``InvalidOperationException``) while the PAC
   reports a Fault or a critical Error (below), or an operating mode other than ``AUTO``, and
   (only if ``interlock_doors`` names them) a door that is not ``CLOSED``.
@@ -88,6 +89,29 @@ Members
   never point a safety supervisor at it. ``emergency_close`` is refused in
   the same config. Use a long ``status_max_age`` so the PAC sees few extra
   ``STATUS`` requests.
+
+Routine fault clearing
+----------------------
+Legacy MINERVA's dome daemon (``minerva_library/domeControl.py``, lines
+85-100) sent ``CLEAR_FAULTS`` to each Aqawan's PAC on every pass of its 14 s
+loop, and mailed once when the reply named an ``Estop`` (and again when it no
+longer did). On 2026-12-05 an E-stop latched in MINERVA Aqawan 1's PAC; the
+E-stop was reset at the enclosure on 12-07, but the PAC kept the latched
+``Estop`` fault until a hand-sent ``CLEAR_FAULTS`` on 12-08 (it cleared at
+once, for good). JDE 2026-12-08: match legacy. So the server sends
+``CLEAR_FAULTS`` every ``clear_faults_interval`` (14 s; null: off), whatever
+the shutters, an open sequence or the supervisor's mode, and never from a
+``read_only`` server: it moves nothing. It lives here, not in the
+supervisor, because like legacy's daemon it must run whatever the
+supervisor's mode or policy, or whether it runs at all, and because only
+the server sees the PAC's reply. Never ``CLEAR_ERRORS``, ``RESET_PAC``, the
+emergency close latch, or anything that moves. :meth:`Aqawan.routine_clear`
+says how it judges the result: a fault that is gone afterwards was a stale
+latch (logged once per clear, counted in the fault channel's
+``routine_clear``); one still present afterwards *persists* (an E-stop
+still pressed): logged once per change, reported on the fault channel
+(``estop`` for an E-stop) until a later routine clear leaves no fault, and
+``OpenShutter`` is refused meanwhile. ``docs/aqawan.md`` has the details.
 
 Non-critical errors
 -------------------
@@ -138,7 +162,8 @@ PAC on the default port, the rest are optional)::
     {"name": "aqawan1", "listen": "127.0.0.1:11113",
      "pac": {"host": "127.0.0.1", "port": 22004},
      "open_order": [2, 1],
-     "noncritical_errors": ["SmokeAlarmPower", "PanelFansUnderSpd", "DUPS_TVS"]}
+     "noncritical_errors": ["SmokeAlarmPower", "PanelFansUnderSpd", "DUPS_TVS"],
+     "clear_faults_interval": 14.0}
 
 It prints one JSON line, ``{"url": ..., "pac": ...}``, once listening.
 """
@@ -267,6 +292,11 @@ class AqawanConfig:
     #: Error is then critical, as with no text at all).
     errors_refresh: float = 10.0
     errors_max_age: float = 60.0
+    #: The routine ``CLEAR_FAULTS`` (module doc, "Routine fault clearing"):
+    #: sent every this many seconds, whatever the shutters or the
+    #: supervisor's mode, as legacy ``domeControl.py`` did on every pass of
+    #: its 14 s loop. None: off. Never sent by a ``read_only`` server.
+    clear_faults_interval: float | None = 14.0
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> AqawanConfig:
@@ -300,7 +330,14 @@ class AqawanConfig:
                 raise ValueError(f"noncritical_errors: {name!r} names an E-stop: never ignorable")
         if not 0 < cfg.errors_refresh < cfg.errors_max_age:
             raise ValueError("errors_refresh must be positive and less than errors_max_age")
+        if cfg.clear_faults_interval is not None and not cfg.clear_faults_interval > 0:
+            raise ValueError("clear_faults_interval must be > 0 (or null: off)")
         return cfg
+
+    @property
+    def routine_clear(self) -> bool:
+        """The routine CLEAR_FAULTS runs (configured, and not a shadow server)."""
+        return self.clear_faults_interval is not None and not self.read_only
 
 
 #: GET_ERRORS tokens (``parse_error_names``).
@@ -391,6 +428,12 @@ class Aqawan:
         self._errors_at = -1e9
         self._errors_task: asyncio.Task | None = None
         self._errors_noted: tuple[tuple[str, ...] | None, bool] | None = None
+        #: The routine CLEAR_FAULTS: the fault still present after the last
+        #: one (None: it left none), and the clears that cleared a fault.
+        self._persisting: str | None = None
+        self._routine_cleared = 0
+        self._routine_last: str | None = None
+        self._routine_last_at: str | None = None
 
     # -- status -------------------------------------------------------------
 
@@ -539,10 +582,122 @@ class Aqawan:
                 )
         return names if ok else None
 
+    # -- routine CLEAR_FAULTS (legacy domeControl.py) ------------------------
+
+    async def routine_clear_loop(self) -> None:
+        """:meth:`routine_clear` every ``clear_faults_interval`` (less the
+        time it took, as legacy's loop slept), until cancelled."""
+        interval = self.config.clear_faults_interval
+        assert interval is not None
+        log.info("routine CLEAR_FAULTS every %g s (legacy domeControl.py)", interval)
+        failed: str | None = None
+        while True:
+            t0 = time.monotonic()
+            try:
+                await self.routine_clear()
+            except asyncio.CancelledError:
+                raise
+            except PACError as exc:  # the PAC is not answering: once per change
+                if str(exc) != failed:
+                    log.warning("routine CLEAR_FAULTS: %s", exc)
+                failed = str(exc)
+            except Exception:  # never let the loop die
+                log.exception("routine CLEAR_FAULTS failed")
+            else:
+                failed = None
+            await asyncio.sleep(max(interval - (time.monotonic() - t0), 0.0))
+
+    async def routine_clear(self) -> None:
+        """Send ``CLEAR_FAULTS`` once, as legacy MINERVA did on every pass of
+        its dome loop, and judge what it left.
+
+        It moves nothing, so it goes out whatever the shutters, an open
+        sequence or the supervisor's mode. A fault the PAC had latched and
+        that is gone afterwards is logged (once per clear that cleared
+        something) and counted on the fault channel's ``routine_clear``. A
+        fault still present afterwards -- the PAC refused the clear, its
+        reply names an E-stop (legacy's test: ``'Estop' in response``), or
+        ``STATUS`` still reports Fault -- is *persisting*: the fault channel
+        reports it (an E-stop as ``estop``) until a later routine clear
+        leaves no fault, even if ``STATUS`` drops the flag in between, and
+        it is logged once per change. Never ``CLEAR_ERRORS`` (legacy sent
+        only ``CLEAR_FAULTS``; errors are ``ClearFaults``' and
+        ``noncritical_errors``' business), never the emergency close latch.
+        """
+        before = await self.status()
+        what = self._pac_text["GET_FAULTS"] if before.fault else None
+        if before.fault and what is None:
+            with contextlib.suppress(PACError):
+                what = await self.pac.command("GET_FAULTS")
+        reply: str | None = None
+        refused: str | None = None
+        try:
+            reply = await self.pac.action("CLEAR_FAULTS")
+        except PACRefused as exc:
+            refused = exc.reason or "(no reason given)"
+        except PACPreempted:
+            return  # a close or STOP went first; next period
+        finally:
+            self._invalidate()
+        after = await self.status(max_age=0)
+        persisting: str | None = None
+        if refused is not None:
+            persisting = f"CLEAR_FAULTS refused: {refused}"
+        elif mentions_estop(reply):
+            persisting = f"CLEAR_FAULTS answered {reply}"
+        elif after.fault:
+            text = None
+            with contextlib.suppress(PACError):
+                text = await self.pac.command("GET_FAULTS")
+            persisting = f"Fault still reported after CLEAR_FAULTS ({text or 'no text'})"
+        if before.fault and persisting is None:
+            self._routine_cleared += 1
+            self._routine_last = what or "Fault (no text)"
+            self._routine_last_at = datetime.datetime.now(datetime.UTC).isoformat(
+                timespec="seconds"
+            )
+            log.warning(
+                "routine CLEAR_FAULTS cleared the PAC's latched fault (%s); clear #%d",
+                self._routine_last,
+                self._routine_cleared,
+            )
+        self._note_persisting(persisting, what)
+
+    def _note_persisting(self, persisting: str | None, what: str | None = None) -> None:
+        was = self._persisting
+        self._persisting = persisting
+        if persisting is not None:
+            estop = mentions_estop(persisting) or mentions_estop(what)
+            if was is None or mentions_estop(was) != estop:
+                log.error(
+                    "PAC fault persists after routine CLEAR_FAULTS: %s (%s)%s",
+                    persisting,
+                    what or "no fault text",
+                    "; an E-STOP is still engaged: it must be released at the enclosure"
+                    if estop
+                    else "",
+                )
+        elif was is not None:
+            log.warning("PAC fault no longer persists (was: %s)", was)
+
+    def _routine_report(self) -> dict[str, Any]:
+        return {
+            "interval": self.config.clear_faults_interval,
+            "cleared": self._routine_cleared,
+            "last_cleared": self._routine_last,
+            "last_cleared_at": self._routine_last_at,
+            "persisting": self._persisting,
+        }
+
     async def faults(self) -> dict[str, Any]:
         """The fault channel: Fault/Error flags, the PAC's text, the shutters."""
         st = await self.status()
         faults = self._pac_text["GET_FAULTS"] if st.fault else None
+        persisting = self._persisting
+        if persisting is not None and (faults is None or persisting not in faults):
+            # Still present after the last routine clear: reported until a
+            # later one leaves no fault, whatever STATUS says meanwhile.
+            faults = persisting if faults is None else f"{faults}; {persisting}"
         latched = None if self.gate is None else self.gate.describe()
         if latched is not None:
             # An emergency close is latched as a fault (robofast.emergency).
@@ -551,14 +706,18 @@ class Aqawan:
         errors = self._pac_text["GET_ERRORS"] if st.error else None
         pac_faults = self._pac_text["GET_FAULTS"] if st.fault else None
         out = {
-            "fault": st.fault or latched is not None,
+            "fault": st.fault or latched is not None or persisting is not None,
             "error": st.error,
             "faults": faults,
             "errors": errors,
             # The PAC's own text names an emergency stop: never auto-cleared.
-            "estop": mentions_estop(pac_faults) or mentions_estop(errors),
+            "estop": mentions_estop(pac_faults)
+            or mentions_estop(errors)
+            or mentions_estop(persisting),
             "shutters": list(st.shutters),
         }
+        if self.config.routine_clear:
+            out["routine_clear"] = self._routine_report()
         if self.config.noncritical_errors:
             out["errors_noncritical"] = ok is not None
             out["error_names"] = list(parse_error_names(errors) or ()) if errors is not None else []
@@ -582,6 +741,7 @@ class Aqawan:
             texts = (
                 self._pac_text["GET_FAULTS"] if st.fault else None,
                 self._pac_text["GET_ERRORS"] if st.error else None,
+                self._persisting,
             )
             if any(mentions_estop(t) for t in texts):
                 raise AlpacaException(
@@ -622,6 +782,8 @@ class Aqawan:
             replies.append("emergency close latch cleared")
         st = await self.status(max_age=0)
         log.warning("after ClearFaults: PAC Fault=%s Error=%s", st.fault, st.error)
+        if not st.fault and not any(mentions_estop(r) for r in replies):
+            self._note_persisting(None)  # CLEAR_FAULTS went through and left none
         return "; ".join(replies)
 
     def _spawn(self, coro: Awaitable[Any]) -> None:
@@ -667,6 +829,8 @@ class Aqawan:
             return f"{latched} (ClearFaults, with the enclosure closed, releases it)"
         if st.fault or (st.error and not errors_ok):
             return f"PAC reports Fault={st.fault} Error={st.error}"
+        if self._persisting is not None:
+            return f"PAC fault persists after routine CLEAR_FAULTS ({self._persisting})"
         for door in self.config.interlock_doors:
             value = st.raw.get(door, "")
             if value.upper() != "CLOSED":
@@ -803,8 +967,13 @@ class Aqawan:
 
     async def shutdown(self) -> None:
         await self._cancel_sequence()
-        for t in list(self._background):
+        tasks = list(self._background)
+        for t in tasks:
             t.cancel()
+        if tasks:
+            # Let them finish cancelling (the routine clear loop, a PAC read)
+            # before the loop stops.
+            await asyncio.wait(tasks, timeout=2.0)
 
 
 # -- Alpaca over HTTP ------------------------------------------------------------------
@@ -1254,6 +1423,10 @@ class AqawanServer(ThreadingHTTPServer):
     # -- lifecycle --------------------------------------------------------------------
 
     def start(self) -> AqawanServer:
+        if self.config.routine_clear:
+            # The device server's own loop, as legacy domeControl.py: it
+            # runs whatever the supervisor does (or whether it runs at all).
+            self._loop.call_soon_threadsafe(self.aqawan._spawn, self.aqawan.routine_clear_loop())
         self._http_thread = threading.Thread(
             target=self.serve_forever, name="aqawan-http", daemon=True
         )

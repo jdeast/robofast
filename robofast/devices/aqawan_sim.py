@@ -26,9 +26,15 @@ did: "ensure 4 heartbeats before timeout").
 
 Fault injection (thread-safe methods, or ``SIM ...`` lines on the same port
 when it runs as a process): :meth:`set_fault` (an E-stop-like fault: motion
-stops and is refused; ``clearable=False`` survives ``CLEAR_FAULTS``;
-``blocks_motion=False`` is a fault that only refuses opening, so a close
-still works),
+stops and is refused; ``blocks_motion=False`` is a fault that only refuses
+opening, so a close still works). A fault is *latched*: by default its cause
+is gone and ``CLEAR_FAULTS`` clears it (MINERVA Aqawan 1, 2026-12-05 to
+12-08: an E-stop reset at the enclosure stayed latched as ``Estop`` in the
+PAC until a ``CLEAR_FAULTS``, which cleared it at once and for good).
+``clearable=False`` is a fault whose cause persists (an E-stop still
+pressed): ``CLEAR_FAULTS`` answers ``Success=FALSE, <fault>``, or, with
+``clear_reply="accept"``, ``Success=TRUE`` and the fault stays (what the
+real PAC answers is not known; the server handles both).
 :meth:`set_error`, :meth:`set_errors` (named errors in the real PAC's
 ``GET_ERRORS`` format; ``clearable=False``, the default, makes
 ``CLEAR_ERRORS`` answer ``errors still present``, as MINERVA's Aqawan 2
@@ -66,7 +72,13 @@ import time
 from dataclasses import dataclass
 
 from robofast import hwgate
-from robofast.devices.aqawan_pac import COMMANDS, TelnetFilter
+from robofast.devices.aqawan_pac import (
+    COMMANDS,
+    PACStatus,
+    TelnetFilter,
+    check_success,
+    parse_status,
+)
 
 log = logging.getLogger(__name__)
 
@@ -138,6 +150,7 @@ class AqawanSim:
         self.fault: str | None = None
         self.fault_clearable = True
         self.fault_blocks_motion = True
+        self.fault_clear_reply = "refuse"
         self.error: str | None = None
         #: Named errors (set_errors): (name, PAC timestamp) in order.
         self.errors: list[tuple[str, str]] = []
@@ -227,12 +240,25 @@ class AqawanSim:
     # -- fault injection --------------------------------------------------------
 
     def set_fault(
-        self, text: str | None, *, clearable: bool = True, blocks_motion: bool = True
+        self,
+        text: str | None,
+        *,
+        clearable: bool = True,
+        blocks_motion: bool = True,
+        clear_reply: str = "refuse",
     ) -> None:
+        """A latched fault (``clearable``: its cause is gone, ``CLEAR_FAULTS``
+        clears it) or one whose cause persists (``clearable=False``;
+        ``clear_reply`` ``"refuse"``: ``CLEAR_FAULTS`` answers
+        ``Success=FALSE, <text>``; ``"accept"``: ``Success=TRUE``, and the
+        fault stays). None: no fault."""
+        if clear_reply not in ("refuse", "accept"):
+            raise ValueError(clear_reply)
         with self._lock:
             self._tick(time.monotonic())
             self.fault, self.fault_clearable = text, clearable
             self.fault_blocks_motion = blocks_motion
+            self.fault_clear_reply = clear_reply
             if text is not None and blocks_motion:
                 self._stop_all()
 
@@ -332,6 +358,8 @@ class AqawanSim:
                 return f"Errors={self.error or 'None'}"
             if command == "CLEAR_FAULTS":
                 if self.fault and not self.fault_clearable:
+                    if self.fault_clear_reply == "accept":
+                        return "Success=TRUE"  # and the cause re-latches it
                     return f"Success=FALSE, {self.fault}"
                 self.fault = None
                 return "Success=TRUE"
@@ -381,8 +409,12 @@ class AqawanSim:
         rest = " ".join(args[1:])
         if what == "FAULT":
             self.set_fault(rest or None)
-        elif what == "LATCHFAULT":
+        elif what in ("LATCHFAULT", "ESTOP"):
+            # An E-stop still pressed: CLEAR_FAULTS cannot clear it.
             self.set_fault(rest or "Estop active", clearable=False)
+        elif what == "STALEESTOP":
+            # An E-stop released, still latched in the PAC: CLEAR_FAULTS clears it.
+            self.set_fault(rest or "Estop")
         elif what == "SOFTFAULT":
             self.set_fault(rest or "Motor overload", blocks_motion=False)
         elif what == "ERROR":
@@ -516,6 +548,29 @@ class AqawanSim:
                 self._loop.call_soon_threadsafe(self._stopping.set)
         if self._thread is not None:
             self._thread.join(timeout=5)
+
+
+class InProcessPAC:
+    """A stand-in for :class:`~robofast.devices.aqawan_pac.PACClient` that
+    runs each command straight on an :class:`AqawanSim` (no socket, no
+    thread; the simulator need not be started), for tests on a virtual
+    clock. Only ``command``, ``status`` and ``action``, as the server uses."""
+
+    read_only = False
+
+    def __init__(self, sim: AqawanSim) -> None:
+        self.sim = sim
+
+    async def command(self, command: str, *, timeout: float | None = None) -> str:
+        if command not in COMMANDS:
+            raise ValueError(f"{command!r} is not an allowed PAC command")
+        return self.sim.execute(command)
+
+    async def status(self, *, timeout: float | None = None) -> PACStatus:
+        return parse_status(await self.command("STATUS"))
+
+    async def action(self, command: str, *, timeout: float | None = None) -> str:
+        return check_success(command, await self.command(command))
 
 
 def main(argv: list[str] | None = None) -> None:

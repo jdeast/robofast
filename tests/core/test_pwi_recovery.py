@@ -435,13 +435,27 @@ def test_the_guard_forwards_a_ladder_only_for_a_telescope_with_one(pwi2):
 # -- the rehearsal's preflight --------------------------------------------------------------
 
 
+#: The dead endpoints' sockets, held until the test ends: bound, never
+#: listening, so a connect is refused. A port that was freed again could be
+#: handed to a fake server started next (``fake_real`` binds port 0 too):
+#: the "dead" telescope then answered (CI, PR #200: DID NOT RAISE).
+_DEAD_SOCKETS: list = []
+
+
+@pytest.fixture(autouse=True)
+def _close_dead_sockets():
+    yield
+    while _DEAD_SOCKETS:
+        _DEAD_SOCKETS.pop().close()
+
+
 def _dead_endpoint() -> Endpoint:
     import socket
 
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    return Endpoint("127.0.0.1", port, 0)
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    _DEAD_SOCKETS.append(s)
+    return Endpoint("127.0.0.1", s.getsockname()[1], 0)
 
 
 @pytest.fixture

@@ -142,6 +142,68 @@ async def test_a_preemption_wakes_the_closed_phase(make_rig):
     assert _events(rig, "observe_start")[1].t - t0 < 1.0
 
 
+# -- a refused lease request is withdrawn when the plan has no light work ----------
+
+
+@pytest.mark.parametrize("lease_path", ["local", "remote"])
+@pytest.mark.parametrize("then", ["done", "dark", "idle"])
+async def test_a_refused_lease_request_is_withdrawn_when_light_work_ends(make_rig, then):
+    """The supervisor refuses every lease (unsafe all night). While light
+    work remains the sequencer keeps asking (``lease_waiting``); once the
+    plan has none (the night is over, only dark frames, or an idle wait), it
+    withdraws the request and goes on closed: no lease is left behind. (A
+    closed-roof rehearsal on real hardware waited 34 h; see
+    test_fault_nights.py.)"""
+    plan = SwitchPlan({"t1": "work"}, idle_seconds=0.2)
+    rig = make_rig(plan=plan, weather_safe=False, seq=dict(lease_wait_recheck=0.3))
+    await rig.start()
+    await wait_until(lambda: len(_events(rig, "lease_waiting")) >= 2, 3, what="waiting")
+    assert _events(rig, "lease_waiting")[0].detail["telescopes"] == ["t1"]
+    plan.modes["t1"] = then
+    await wait_until(lambda: _events(rig, "lease_request_withdrawn"), 2, what="withdrawn")
+    if then == "done":
+        await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), BOUND)
+        assert _events(rig, "plan_exhausted") and not rig.sequencer.needs_operator
+    elif then == "dark":
+        await wait_until(lambda: rig.cams[0].exposures_started > 0, BOUND, what="darks, closed")
+    else:
+        await wait_until(lambda: _events(rig, "closed_idle"), BOUND, what="idle, closed")
+    assert not rig.timeline.events("lease_granted") and rig.dome.opens == 0
+    assert rig.supervisor.outstanding() is None
+    # Light work again: a new request, still refused, still logged.
+    if then != "done":
+        n = len(_events(rig, "lease_waiting"))
+        plan.modes["t1"] = "work"
+        await wait_until(lambda: len(_events(rig, "lease_waiting")) > n, 3, what="asking again")
+
+
+@pytest.mark.parametrize("lease_path", ["remote"])
+async def test_a_lease_granted_to_a_withdrawn_remote_request_is_released(make_rig):
+    """A withdrawn request's poll may still be granted at the supervisor (it
+    cannot see the client leave): that lease is released, or it would
+    block every new one."""
+    rig = make_rig(safety=dict(reopen_hold=0.1))
+    await rig.start(sequencer=False)
+    sup = rig.supervisor
+    real = sup.request_open
+
+    async def slow(holder):
+        await asyncio.sleep(0.2)  # the grant lands after the client gave up
+        return await real(holder)
+
+    sup.request_open = slow
+    request = asyncio.ensure_future(rig.remote.request_open("seq"))
+    await asyncio.sleep(0.05)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    await wait_until(lambda: rig.timeline.events("lease_granted"), 2, what="late grant")
+    await wait_until(lambda: sup.outstanding() is None, 2, what="late grant released")
+    sup.request_open = real
+    lease = await asyncio.wait_for(rig.remote.request_open("seq"), 2)  # a new one is granted
+    lease.release()
+
+
 # -- calibrations: dark frames without a lease -----------------------------------
 
 

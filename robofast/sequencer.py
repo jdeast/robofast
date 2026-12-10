@@ -4902,10 +4902,18 @@ class Sequencer:
         cfg = self.config
         spec = obs.spectrum
         assert spec is not None and state.spectrograph is not None
+        name = _spec_object(obs.object or obs.name)
+        # Each telescope's state as the exposure starts, for the raw frame's
+        # header (kiwispec_header: the service never talks to a telescope).
+        # Read first: a telescope may drop out of the feed while it is read
+        # (an operator park, a fault), and the feed is fixed after it.
+        header = await self._spectrum_header(session, session.active(), name)
         feeding = session.active()
         if not feeding:
             raise SpectrumFailed(f"{session.id}: every telescope of the feed dropped out")
-        name = _spec_object(obs.object or obs.name)
+        snaps = header["telescopes"]
+        for t in session.dropped:
+            snaps[self._spec_name(t)] = {"guide_state": "dropped"}
         frame: dict[str, Any] = {
             "kind": "science",
             "exptime": obs.exptime,
@@ -4923,9 +4931,7 @@ class Sequencer:
         night = self._night_name(asked)
         if night is not None:
             frame["night"] = night
-        # Each telescope's state as the exposure starts, for the raw frame's
-        # header (kiwispec_header: the service never talks to a telescope).
-        frame["header"] = await self._spectrum_header(session, feeding, name)
+        frame["header"] = header
         session.started = True
         exposing = [self.units[t] for t in feeding]
         for u in exposing:
@@ -5043,8 +5049,8 @@ class Sequencer:
         guider's state and fiber position, the mount, focuser, rotator and
         OTA, and its optics, read now (read only; bounded by
         ``spectrum_header_timeout``; what fails is left out and the header
-        says ``UNKNOWN``); a member that dropped out says so (FAUSTAT
-        FAILED). Never raises."""
+        says ``UNKNOWN``). The caller marks the members that dropped out
+        (FAUSTAT FAILED). Never raises."""
         out: dict[str, dict[str, Any]] = {}
 
         async def one(t: str) -> None:
@@ -5057,9 +5063,6 @@ class Sequencer:
                 log.warning("%s: %s: header snapshot incomplete (%r)", self.name, t, exc)
 
         await asyncio.gather(*(one(t) for t in feeding))
-        for t in session.dropped:
-            if t not in feeding:
-                out[self._spec_name(t)] = {"guide_state": "dropped"}
         return {"telescopes": out}
 
     async def _header_snapshot(self, t: str, tel: Any, snap: dict[str, Any]) -> None:

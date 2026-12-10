@@ -2,10 +2,12 @@
 
 The dispatch scheduler (:mod:`robofast.dispatch`) writes every answer
 it gives and every report it gets to a :class:`PlanRecord`: one file per
-night, ``<dir>/<name>-<YYYY-MM-DD>.jsonl``, where the date is the local date
-of the *evening*, by the site's :class:`robofast.clock.NightRule` (the one
-rule every night name comes from: a time before ``night_rollover_hour``
-local time belongs to the previous date's night).
+night, ``<dir>/<name>-<YYYY-MM-DD>.jsonl``, where the date is the night's
+label by the site's :class:`robofast.clock.NightRule` (the one rule every
+night name comes from: a time before ``night_rollover_hour`` local time
+belongs to the previous date's night; the label is the local date of the
+*evening*, or with ``night_label: "utc_date"`` the UTC date of the night's
+middle, as the night's frames and spectra are labelled).
 
 Each line is one JSON object with ``t`` (ISO 8601, UTC) and ``kind``:
 
@@ -107,7 +109,10 @@ class PlanRecord:
         self._snapshotted: set[Path] = set()
 
     def night(self, when: datetime) -> date:
-        return self.rule.date(when)
+        """The night's label (the file name's date): the rule's
+        :meth:`~robofast.clock.NightRule.label_date`, the same name the
+        night's frames and spectra carry."""
+        return self.rule.label_date(when)
 
     def path(self, when: datetime) -> Path:
         return self.directory / f"{self.name}-{self.night(when).isoformat()}.jsonl"

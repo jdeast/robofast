@@ -50,10 +50,11 @@ the evening calibrations.
 Night labels
 ------------
 The *night* (:meth:`NightRule.date`: which evening a time belongs to, what
-the planner, the plan record and the night state reason about) is always
-the rule above. Its *label* -- the ``n<YYYYMMDD>`` in file and directory
-names (:meth:`NightRule.name`, :meth:`NightRule.label_date`) -- is a site
-option, ``"night_label"`` in ``site``:
+the planner and the night state reason about) is always the rule above.
+Its *label* -- the ``n<YYYYMMDD>`` in file and directory names (frames,
+spectra, the plan record's file; :meth:`NightRule.name`,
+:meth:`NightRule.label_date`) -- is a site option, ``"night_label"`` in
+``site``:
 
 * ``"local_evening"`` (default): the local date of the evening, as above.
 * ``"utc_date"``: the **UTC date of the middle of the night** (the local

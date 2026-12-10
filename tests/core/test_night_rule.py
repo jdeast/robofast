@@ -18,8 +18,9 @@ local noon (the rollover), 00:00 UT (17:00 MST) and local midnight.
 MINERVA's site labels its nights by the UT date (``night_label:
 "utc_date"``, as legacy MINERVA did): the frames, the spectra and the
 request API's data paths carry the UT date of the night's middle, one day
-after the MST date of the evening, for the whole night. The plan record
-stays on the planning night, the evening's date.
+after the MST date of the evening, for the whole night; so does the plan
+record's file. The planning night (which evening the scheduler plans) is
+the evening's, unchanged.
 """
 
 from __future__ import annotations
@@ -105,11 +106,10 @@ def _components(tmp_path: Path) -> dict[str, object]:
 @pytest.mark.parametrize(("when", "want"), BOUNDARIES, ids=lambda x: str(x))
 def test_every_component_names_the_same_night_at_each_boundary(tmp_path, when, want):
     names = {what: name(when) for what, name in _components(tmp_path).items()}
-    # The planning night is the evening's date; every data label the UT date
-    # of that night's middle (the next day).
+    # Every label is the UT date of the night's middle: the day after the
+    # evening's date (the planning night).
     label = f"n{datetime.strptime(want, 'n%Y%m%d') + timedelta(days=1):%Y%m%d}"
-    expect = dict.fromkeys(names, label) | {"plan record": want}
-    assert names == expect, f"{when:%H:%M:%S} UTC: {names}"
+    assert names == dict.fromkeys(names, label), f"{when:%H:%M:%S} UTC: {names}"
 
 
 def test_minerva_rule_is_the_mst_date_of_the_evening():

@@ -774,8 +774,10 @@ label is fixed for the whole night, so all of a night's frames share it
 across 00:00 UTC (17:00 MST); the one difference from legacy is a frame
 taken between the noon rollover and 17:00 MST (afternoon calibrations),
 which legacy labelled with the evening's own UTC date and robofast with the
-night's. The night itself (what the planner, the plan record and the night
-state reason about) does not change, only its name.
+night's. The night itself (what the planner and the night state reason
+about) does not change, only its name; the plan record's file
+(`plan-<date>.jsonl`) takes the label too, so one night has one name in
+every output.
 
 **The object in the file name.** The target's name is written verbatim in
 the header (`OBJECT`, `OBJECTn`). It goes into the file name as it is when

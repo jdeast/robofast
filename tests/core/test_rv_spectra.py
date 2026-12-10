@@ -497,6 +497,12 @@ async def test_two_telescopes_feed_one_spectrum(make_rig, tmp_path):
     # TARGRAn/TARGDECn/PMRAn header keywords (degrees, mas/yr; epoch J2000).
     want = {"ra": TARGET["ra_hours"] * 15, "dec": TARGET["dec_deg"], "pm_ra": -1729.7}
     assert frame["targets"] == {t: {**want, "epoch": 2000.0} for t in ("t1", "t2")}
+    # The per-telescope snapshot for the legacy header (OBJECTn, FAUSTATn,
+    # TELRAn...): taken read-only, the object verbatim, the guider's state.
+    snaps = frame["header"]["telescopes"]
+    assert sorted(snaps) == ["t1", "t2"]
+    for snap in snaps.values():
+        assert snap["object"] == "rv1" and snap["guide_state"] == "guiding"
     # Never without guiding: both were guiding before it started.
     start = rig.timeline.events("expose", "spectrograph")[0].t
     for name in ("t1", "t2"):

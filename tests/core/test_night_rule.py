@@ -14,6 +14,12 @@ Here every component that names a night is built from the shipped MINERVA
 configs, the way the sequencer, the dispatch scheduler, the request API and
 the KiwiSpec service build them, and asked for the night at each boundary:
 local noon (the rollover), 00:00 UT (17:00 MST) and local midnight.
+
+MINERVA's site labels its nights by the UT date (``night_label:
+"utc_date"``, as legacy MINERVA did): the frames, the spectra and the
+request API's data paths carry the UT date of the night's middle, one day
+after the MST date of the evening, for the whole night. The plan record
+stays on the planning night, the evening's date.
 """
 
 from __future__ import annotations
@@ -92,23 +98,31 @@ def _components(tmp_path: Path) -> dict[str, object]:
             t, kiwi.night_rule
         ),
         "plan record": lambda t: "n" + record.path(t).stem.split("-", 1)[1].replace("-", ""),
-        "request API data paths": lambda t: f"n{view.night_rule.date(t):%Y%m%d}",
+        "request API data paths": lambda t: f"n{view.night_rule.label_date(t):%Y%m%d}",
     }
 
 
 @pytest.mark.parametrize(("when", "want"), BOUNDARIES, ids=lambda x: str(x))
 def test_every_component_names_the_same_night_at_each_boundary(tmp_path, when, want):
     names = {what: name(when) for what, name in _components(tmp_path).items()}
-    assert names == dict.fromkeys(names, want), f"{when:%H:%M:%S} UTC: {names}"
+    # The planning night is the evening's date; every data label the UT date
+    # of that night's middle (the next day).
+    label = f"n{datetime.strptime(want, 'n%Y%m%d') + timedelta(days=1):%Y%m%d}"
+    expect = dict.fromkeys(names, label) | {"plan record": want}
+    assert names == expect, f"{when:%H:%M:%S} UTC: {names}"
 
 
 def test_minerva_rule_is_the_mst_date_of_the_evening():
     rule = NightRule.from_site(load_config(SITES / "aqawan1.json")["site"])
-    assert rule == NightRule("America/Phoenix")
+    assert rule.timezone == "America/Phoenix" and rule.rollover_hour == 12.0
+    assert rule.label == "utc_date"
+    evening = NightRule("America/Phoenix")
     # Without a time zone: standard time (UTC-7 at -110.88), the same names.
     standard = NightRule(longitude=-110.878977)
     for when, want in BOUNDARIES:
-        assert rule.name(when) == standard.name(when) == want
+        assert evening.name(when) == standard.name(when) == want
+        assert rule.date(when) == evening.date(when)  # the planning night
+        assert rule.label_date(when) == evening.date(when) + timedelta(days=1)
     with pytest.raises(ValueError, match="aware"):
         rule.name(datetime(2026, 11, 9, 19))
 

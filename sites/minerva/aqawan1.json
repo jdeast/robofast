@@ -10,9 +10,9 @@
     "t1, t2: ASCOM Remote on each telescope's Windows PC, serving its mount (PWI4) and camera as device 0.",
     "safety and sequencer: SafetyConfig and SequencerConfig fields; omitted ones take the defaults in docs/design.md section 6.",
     "plan: calibration frames only (taken with the enclosure closed); or run with --plan dispatch.example.json (the dispatch scheduler) or --plan targets.example.json (a static list).",
-    "site: Mt. Hopkins (minerva-control site_mtHopkins.ini), for python -m robofast.when (start the night at a Sun altitude; deploy/robofast-sequencer@.service).",
+    "site: Mt. Hopkins (minerva-control site_mtHopkins.ini), for python -m robofast.when (start the night at a Sun altitude; deploy/robofast-sequencer@.service). night_label utc_date: nights are labelled n<UTC date of the night's middle> as legacy MINERVA named them (robofast/clock.py, Night labels): the frame directories, the spectrum sidecars and the raw spectra; the night itself (planning, the plan record) is unchanged.",
     "A telescope may also name a filterwheel (an Alpaca FilterWheel) and a port_action (its Alpaca Action that selects an M3 port), and a focuser and rotator (read only, for the FITS headers).",
-    "images: every frame is saved under data_root (docs/data.md); the optics give an approximate WCS. plate_scale (arcsec per unbinned imager pixel) from minerva-control imager_t1.ini/imager_t2.ini PLATESCALE; aperture and focal length from the legacy FITS headers (control.py APTDIA, FOCALLEN). position_angle 0 (north up, east left) assumes PWI4 derotates the imager port to PA 0 as legacy did (sites/minerva/README.md: rotator offsets).",
+    "images: every frame is saved under data_root (docs/data.md); the optics give an approximate WCS. plate_scale (arcsec per unbinned imager pixel) from minerva-control imager_t1.ini/imager_t2.ini PLATESCALE; aperture, focal length and area from the legacy FITS headers (control.py APTDIA, FOCALLEN, APTAREA: legacy's 490000 mm^2 is 700 mm squared, kept as the legacy value for the KiwiSpec header). position_angle 0 (north up, east left) assumes PWI4 derotates the imager port to PA 0 as legacy did (sites/minerva/README.md: rotator offsets).",
     "camera.cooling: the camera's own config: robofast keeps each imaging camera at its setpoint (docs/cooling.md). setpoint = legacy imager_t1.ini / imager_t2.ini SETTEMP (T1 Andor -50 C; T2 Apogee +5 C, odd but legacy's), tolerance = legacy MAXTEMPERROR (max_temp_error); this is the one copy of both (instruments.json no longer repeats T1's and T2's). Set whenever robofast connects or reconnects the camera (T1's Andor driver turns its cooler off on every reconnect).",
     "limits: the observer console's manual-slew altitude limits (deg): legacy telescope_N.ini HORIZON (21) and scheduler.ini MAXALT (83).",
     "T3 and T4 are in Aqawan 2 (down) and are not listed here; their values are in instruments.json, disabled.",
@@ -25,7 +25,7 @@
   "name": "aqawan1",
   "listen": "127.0.0.1:8100",
   "site": {"latitude": 31.680407, "longitude": -110.878977, "elevation": 2316.0,
-           "timezone": "America/Phoenix"},
+           "timezone": "America/Phoenix", "night_label": "utc_date"},
   "devices": {
     "dome": "127.0.0.1:11113",
     "safetymonitor": "127.0.0.1:11111",
@@ -64,8 +64,10 @@
     "compress": false,
     "queue_size": 4,
     "telescopes": {
-      "t1": {"plate_scale": 0.61, "position_angle": 0.0, "flip": false, "aperture": 700.0, "focal_length": 4560.0},
-      "t2": {"plate_scale": 0.679, "position_angle": 0.0, "flip": false, "aperture": 700.0, "focal_length": 4560.0}
+      "t1": {"plate_scale": 0.61, "position_angle": 0.0, "flip": false, "aperture": 700.0, "focal_length": 4560.0,
+             "area": 490000.0},
+      "t2": {"plate_scale": 0.679, "position_angle": 0.0, "flip": false, "aperture": 700.0, "focal_length": 4560.0,
+             "area": 490000.0}
     }
   },
   "spectrograph": {"type": "kiwispec", "url": "http://127.0.0.1:8130",

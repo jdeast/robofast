@@ -1765,3 +1765,28 @@ async def test_regression_20261124_stop_leaves_no_task_pending(make, backend):
     pending = [t for t in asyncio.all_tasks(server._loop) if not t.done()]
 
     assert not pending, pending
+
+
+def test_ota_status_reads_temperatures_and_fans_and_drops_no_sensor():
+    """The OTA snapshot the KiwiSpec header takes (M1TEMPn..., OTAFANn):
+    PWI's -99 "no sensor" and a missing field are None, never a number."""
+    from robofast.devices.pwi_server import ota_status
+
+    got = ota_status(
+        {
+            "temperature.primary": "12.5",
+            "temperature.secondary": "-99",
+            "temperature.ambient": "nan",
+            "temperature.backplate": "11.0",
+            "fans.on": "True",
+        }
+    )
+    assert got == {
+        "m1_temp": 12.5,
+        "m2_temp": None,
+        "m3_temp": None,
+        "ambient_temp": None,
+        "backplate_temp": 11.0,
+        "fans_on": True,
+    }
+    assert ota_status({})["fans_on"] is None

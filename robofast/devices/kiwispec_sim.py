@@ -716,6 +716,10 @@ class KiwiSpecSim:
                 cards[k] = tuple(v) if isinstance(v, list) else v
             utc = time.strftime(fmt, time.gmtime(f["saved_at"])) + ".000"
             cards["DATE-OBS"] = (utc, "UTC at exposure start")
+            # Then the keywords the real server writes itself from SI
+            # Image's cards, whatever the JSON held (kiwispec_header.
+            # SERVER_KEYWORDS): a test notices if any of them goes missing.
+            cards.update(self._server_cards(f))
         else:  # SI Image's own header: PARAMnn, DATE-OBS in local time
             local = f["saved_at"] + self.config.utc_offset_hours * 3600
             cards["PARAM0"] = (1, "SI Image parameter")
@@ -729,6 +733,53 @@ class KiwiSpecSim:
         path = self.raw_path(name)
         path.parent.mkdir(parents=True, exist_ok=True)
         kf.write_si_raw(path, f["pixels"], cards)
+
+    def _server_cards(self, f: dict[str, Any]) -> dict[str, Any]:
+        """The keywords legacy ``write_header_done`` writes from SI Image's
+        PARAMnn cards (as bare values: SI's comments are blank), with this
+        simulator's values."""
+        from robofast.devices.kiwispec_header import SERVER_KEYWORDS
+
+        exptime = float(f.get("exptime_actual") or 0.0)
+        start = f["saved_at"] - exptime - self.config.readout
+        fmt, x0, y0 = self.config.image_shape, 50.0, 0.0
+        values: dict[str, Any] = {
+            "JD": start / 86400.0 + 2440587.5,
+            "MEXPTIME": float(f.get("exptime_requested") or 0.0),
+            "EXPTIME": round(exptime, 3),
+            "SET-TEMP": float(self.config.ccd_setpoint),
+            "CCD-TEMP": float(f.get("ccd_temp") if f.get("ccd_temp") is not None else self.ccd_temp()),
+            "BACKTEMP": 25.0,
+            "XBINNING": 1.0,
+            "YBINNING": 1.0,
+            "XORGSUBF": x0,
+            "YORGSUBF": y0,
+            "SHUTTER": "Closed",
+            "XIRQA": "None",
+            "COOLER": "On",
+            "CONCLEAR": "Enabled",
+            "DSISAMP": "200 KHz",
+            "ANLGATT": "Low",
+            "PORT1OFF": 513,
+            "PORT2OFF": 507,
+            "TDIDELAY": 1800,
+            "CMDTRIG": "Open Shutter",
+            "ADCOFF1": 36417,
+            "ADCOFF2": 36942,
+            "MODEL": 850,
+            "HWREV": 0,
+            "SERIALP": "Normal",
+            "SERIALSP": "Normal",
+            "SERIALS": fmt[1],
+            "PARALP": "Normal",
+            "PARALSP": "Normal",
+            "PARALS": fmt[0],
+            "PARDLY": 100,
+            "NPORTS": "1",
+            "SHUTDLY": 80,
+        }
+        assert set(values) | {"DATE-OBS"} == set(SERVER_KEYWORDS)
+        return values
 
     async def _cmd_write_header(self, arg: str) -> str:
         self.header_buffer += arg

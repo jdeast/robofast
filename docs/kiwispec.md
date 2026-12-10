@@ -757,11 +757,132 @@ the raw file, its sidecar's directory and every other night name agree
 (`robofast/clock.py`, `docs/rv_night.md`). Without it the service names
 the night by its config's `site` rule (`"site": {"timezone":
 "America/Phoenix", "night_rollover_hour": 12}`, the rule every night name
-uses), and one name serves both the file and its directory. It never uses
-the bare UTC date (the legacy spectrograph's label), which would rename the
-night at 17:00 MST, during the evening calibrations. Exposure start times come from the
-service's host clock (NTP-disciplined; `docs/deploy.md`); a simulation may
-give it a `clock` (`{"file": "clock.json"}`).
+uses), and one name serves both the file and its directory. Exposure start
+times come from the service's host clock (NTP-disciplined;
+`docs/deploy.md`); a simulation may give it a `clock` (`{"file":
+"clock.json"}`).
+
+**The label is a site option** (`site.night_label`, `robofast/clock.py`,
+"Night labels"). `local_evening` (the default) labels a night by the local
+date of its evening. `utc_date` labels it by the UTC date of the night's
+middle (the rollover time plus 12 h: local midnight with the noon
+rollover), which is how legacy MINERVA named its directories: its
+spectrograph used `'n' + utcnow().strftime('%Y%m%d')` at frame time, so
+`n20171012.HD217014.0002.fits` (DATE-OBS 2017-10-12T05:57 UTC) is the night
+of the evening of 2017-10-11 MST. MINERVA's configs set `utc_date`. The
+label is fixed for the whole night, so all of a night's frames share it
+across 00:00 UTC (17:00 MST); the one difference from legacy is a frame
+taken between the noon rollover and 17:00 MST (afternoon calibrations),
+which legacy labelled with the evening's own UTC date and robofast with the
+night's. The night itself (what the planner, the plan record and the night
+state reason about) does not change, only its name.
+
+**The object in the file name.** The target's name is written verbatim in
+the header (`OBJECT`, `OBJECTn`). It goes into the file name as it is when
+it matches legacy's pattern (`[A-Za-z0-9_+-]{1,60}`, e.g. `HD217014`);
+any other name is made safe for the file name only (`HD 217014` ->
+`HD_217014`) and the service logs it. MINERVA's target sheet names
+(`HD217014`) all match. A name with a quote or a control character, or
+longer than 68 characters, is refused (the sequencer drops those
+characters before it asks).
+
+### The header
+
+The service sends the header as JSON to the spectrograph PC's legacy
+server, which merges it into SI Image's file and then writes, from SI
+Image's own cards, the keywords listed in
+`robofast.devices.kiwispec_header.SERVER_KEYWORDS` (DATE-OBS, JD, EXPTIME,
+MEXPTIME, SET-TEMP, CCD-TEMP, BACKTEMP, the binning and subframe and the
+camera's settings). Those cards keep SI's blank comments (legacy's came
+from placeholders it sent). The simulator writes them too, so a test
+notices if they go missing.
+
+robofast writes its own keyword names. A site config option renames them
+as they are written: `header.keyword_map` in the KiwiSpec config (module
+doc of `robofast/devices/kiwispec_header.py`): `{robofast name: site
+name}`, or `{robofast name: {"name", "convert"?, "comment"?}}`, or `null`
+to leave one out; per-telescope keywords by their stem (`"MOONSEP{n}":
+"MOONDIS{n}"`). Conversions: `mps_to_mph`, `deg_to_dms`, `hours_to_hms`,
+`str`. Without a map the header has robofast's names and units. MINERVA's
+map (`sites/minerva/kiwispec.example.json`) gives legacy minerva-control's
+names, units and formats; with it, a frame has every keyword of the 2017
+legacy frame (the test `tests/core/test_kiwispec_header.py` checks it
+against that frame's list, `tests/core/data/kiwispec_legacy_keywords.txt`).
+
+| robofast name | MINERVA name | source |
+|---|---|---|
+| `IMAGETYP`, `OBJECT`, `EXPTERM`, `FLUXSRC`, `FAUFLUX`, `FIBFEED`, `SIMULATE`, `TESTTYP`, `I2*` | same | the frame (`IMAGETYP` is the frame's kind, not legacy's constant `UNKNOWN`) |
+| `EXPFLUX`, `MEXPFLUX` | same | the flux record; `MEXPFLUX`'s comment names FAU flux (relative) with `flux_source: fau`, exposure-meter counts with `expmeter` |
+| `FLUXMID`, `FLUXMIDn` | same | the flux-weighted midpoint (JD UTC): the whole fiber's, and each telescope's own from its FAU frames (`UNKNOWN` when its frames cover less than `fau_min_coverage`; with the exposure meter, the one midpoint) |
+| `SPECPRES`, `PUMPPRES` | same | the service's pressure readings |
+| `GAIN`, `RDNOISE`, `CCDMODE` | same | the config (`gain`, `read_noise`, `readout_mode`) |
+| `INSTRUME`, `DETECTOR`, `FIBER`, `OBSERVER`, `XPIXSZ`/`YPIXSZ` | same | `header.instrument`, `detector`, `fiber`, `observer`, `pixel_size` (`UNKNOWN` when not set) |
+| `SWCREATE` | same | `header.camera_software` (MINERVA: SI Image's `SI2479E 2011-12-02`, as legacy wrote it); not sent when unset, so a card SI Image writes itself would stand |
+| `ROBOVER` | same | robofast's version (`git describe`, else the package's) |
+| `SITELAT`, `SITELONG` (deg) | same, `dd:mm:ss.s` | the config's `site` |
+| `SITEELEV` | `SITEALT` | the config's `site` |
+| `ATM_PRES`, `SFOCPOS`, `SN`, `SPECHMID` | same | `UNKNOWN` (legacy never filled them) unless a source names them |
+| `TELESCOP` | same | `ALL` with more than one telescope feeding, else its name |
+| `APTDIA`, `APTAREA`, `FOCALLEN` | same | the feeding telescopes' optics in the enclosure config (`images.telescopes`: `aperture`, `area`, `focal_length`), sent by the sequencer; `UNKNOWN` if they differ |
+| `LST` (hours) | `LST` (`HH MM SS.sss`) | the first feeding telescope's mount |
+| `SUNALT`, `MOONRA`, `MOONDEC` | same | computed at the exposure's start (astropy, offline) |
+| `MOONILLU` | `MOONPHAS` | same |
+| `OBJECTn` | same | the target's name, verbatim |
+| `FAUSTATn` | same | the guider's state at the start: `GUIDING`, `ACQUIRING` (locating, acquiring, lost), `FAILED` (failed, or dropped from the feed), `INACTIVE` (a configured telescope not feeding) |
+| `XFIBERn`, `YFIBERn` | same | the guider's fiber position |
+| `TELRAn`, `TELDECn` | same | the mount's J2000 position (robofast's PWI server's status, else the Alpaca position, converted to ICRS when apparent) |
+| `RAn`, `DECn`, `TARGRAn`, `TARGDECn`, `TARGEPOn`, `PMRAn`, `PMDECn`, `PARLAXn`, `RVn` | same | the target's catalogue astrometry (no proper motion applied; `RAn`/`DECn` as legacy: the target, not the mount) |
+| `ALTn`, `AZn`, `AIRMASSn` | same | the mount |
+| `HAn` (hours) | `HOURANGn` | the target's hour angle (the mount's sidereal time) |
+| `PARANGn` | same | computed from the mount's position |
+| `MOONSEPn` | `MOONDISn` | the mount's position and the Moon |
+| `FOCPOSn`, `PMODELn` | same | robofast's PWI server's status, or the enclosure's focuser |
+| `M3PORTn` | `PORTn` | robofast's PWI server's status |
+| `ROTMECHn` | `ROTPOSn` | the rotator's mechanical angle |
+| `ROTOFFn` | same | the rotator's position minus its mechanical angle |
+| `M1TEMPn`, `M2TEMPn`, `M3TEMPn`, `OTAFANn` | same | robofast's PWI server's status (`ota`: PWI2's temperature and fan fields) |
+| `OTAAMBn`, `OTABCKn` | `AMBTEMPn`, `BCKTEMPn` | same |
+| `DEFOCUSn`, `SKYPAn` | same | `UNKNOWN` (robofast neither defocuses a spectrum on purpose nor keeps legacy's per-port rotator offsets) |
+| weather keywords, e.g. `AMBTEMP` (C), `WINDSPD`/`WINDGUST` (m/s), `WINDDIR`, `PRESSURE` (hPa), `DEWPOINT` | `OUTTEMP`, `WINDSPD`/`WINDGUST` (mph), `WINDIR`, `PRESSURE`, `DEWPOINT` | `header.weather`: any field of the weather bridge's status (`GET /weather/status`), converted from its unit; MINERVA also maps `RAIN`, `TOTRAIN`, `WJD` and the cloud sensors `MCLOUD`, `HCLOUD`, `ACLOUD`, `MINCLOUD` |
+| `AQ*d`, `DOORxd`, `HRTBEATd`, `PANELDRd`, `PANLTMPd`, `INHUMIDd` | same | `header.aqawans`: each Aqawan server's `Action("Status")` (the PAC's STATUS fields) |
+| `PUMPON`, `PUMPVALV`, `VENTVALV`, `EXPMETER`, `LEDLAMP` | same | `header.pdu`: the PDU servers' `Action("Status")` (outlet states) |
+| `TEMPA1`..`TEMPD4` | same | `header.pt100`: the last line of each PT100 log, `<dir>/<night>/temp.<A-D>.<1-4>.log` (written by legacy `PT100.py` on another host; night = its UTC date) |
+| `ENCSETP`, `ENCTIN`, `ENCTAIR`, `ENCTOUT`, `TEMPE01`.. | same | the thermal enclosure's log (`TEMPEnn`: its sensors in the file's column order, labelled) |
+
+**Per-telescope keywords** (`n`: the telescope's number, `T1` -> 1) are
+written for each telescope feeding the fiber; a telescope in the config's
+`telescopes` that is not feeding gets only `FAUSTATn` (`INACTIVE`, or
+`FAILED` when it dropped out of this spectrum's feed). Legacy wrote every
+keyword for every telescope.
+
+**Where the per-telescope values come from.** The KiwiSpec service never
+talks to a telescope. The sequencer reads each feeding telescope as the
+exposure starts (`SequencerConfig.spectrum_header_timeout`, 10 s; read
+only: Alpaca properties, its guider's status and robofast's PWI server's
+`Action("Status")` where the telescope offers it) and sends it as the
+expose request's `header` (`{"telescopes": {name: {field: value}}}`,
+`kiwispec_header.TELESCOPE_FIELDS`; checked like `targets`).
+
+**Read-only sources.** The weather, Aqawan, PDU and PT100 readers only
+read: an HTTP `GET`, an Alpaca connect and `Action("Status")` (nothing
+else can be sent: `kiwispec_header.StatusReader`), and files read from a
+mount or with `tail` over ssh. They run while the shutter is open, bounded
+by `header.source_timeout`. **A header value never fails a spectrum**: a
+source that is not configured writes no keyword; one that is configured
+but fails, times out or is stale writes `UNKNOWN` (logged).
+
+### Known gaps
+
+Not built (JDE 2026-12-10):
+
+- **Different targets in one spectrum.** A spectrum is one target fed by
+  `n` telescopes (`OBJECTn` and the target keywords are the same for every
+  feeding telescope). Sending `n` telescopes to `n` different targets in
+  one frame needs the request model, the scheduler and the sequencer to
+  carry a target per telescope.
+- **Different stars on different fiber channels.** The RV pipeline models
+  one star per frame; a frame whose fiber channels see different stars
+  would need it to model each channel's star separately.
 
 ## 4. Calibration: iodine only
 

@@ -343,6 +343,8 @@ def test_enclosure_optics_agree(catalog):
             "flip": t["imager"]["flip"],
             "aperture": t["aperture"],
             "focal_length": t["focal_length"],
+            # The legacy header's APTAREA (mm^2), as legacy wrote it: 700 mm squared.
+            "area": 490000.0,
         }
 
 

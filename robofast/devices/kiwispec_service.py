@@ -222,6 +222,7 @@ from robofast.devices.kiwispec_client import (
     si_temp_raw,
 )
 from robofast.devices.kiwispec_fits import FitsRewriteError, standardize
+from robofast.devices.kiwispec_flux import FluxLog, fau_flux, parse_frames
 from robofast.devices.kiwispec_header import (
     HeaderConfig,
     Sources,
@@ -232,7 +233,6 @@ from robofast.devices.kiwispec_header import (
     sky_values,
 )
 from robofast.devices.kiwispec_header import build as build_header
-from robofast.devices.kiwispec_flux import FluxLog, fau_flux, parse_frames
 from robofast.devices.thermal_enclosure import (
     ThermalEnclosure,
     ThermalEnclosureConfig,
@@ -1734,9 +1734,7 @@ class KiwiSpec:
         # The header's read-only sources, read while the shutter is open
         # (bounded by source_timeout and never raising: a frame that fails
         # leaves it to finish on its own).
-        sources = (
-            asyncio.ensure_future(self.sources.read()) if self.sources.configured() else None
-        )
+        sources = asyncio.ensure_future(self.sources.read()) if self.sources.configured() else None
         ended_by, samples, failures = "time", [(0.0, 0.0)], 0
         end = f.exptime
         try:

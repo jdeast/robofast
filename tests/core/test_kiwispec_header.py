@@ -251,8 +251,13 @@ def test_faustat_states():
     assert h["FAUSTAT3"][0] == "FAILED"  # requested, dropped out of the feed
     assert h["FAUSTAT4"][0] == "INACTIVE"  # configured, not feeding
     assert "OBJECT4" not in h and "TELRA3" not in h  # only FAUSTAT for those
-    for state, want in (("acquiring", "ACQUIRING"), ("locating", "ACQUIRING"),
-                        ("failed", "FAILED"), ("idle", "INACTIVE"), ("odd", "UNKNOWN")):
+    for state, want in (
+        ("acquiring", "ACQUIRING"),
+        ("locating", "ACQUIRING"),
+        ("failed", "FAILED"),
+        ("idle", "INACTIVE"),
+        ("odd", "UNKNOWN"),
+    ):
         r = full_result(feeding=("T1",), snaps={"T1": snap(guide_state=state)})
         assert json.loads(KiwiSpec._header(r))["FAUSTAT1"][0] == want
     r = full_result(feeding=("T1",), snaps={"T1": snap(guide_state=None)})
@@ -375,10 +380,22 @@ def alpaca(value):
 
 
 PAC = {
-    "Shutter1": "OPEN", "Shutter2": "OPEN", "SWVersion": "7", "EnclHumidity": "13.2",
-    "EntryDoor1": "CLOSED", "EntryDoor2": "CLOSED", "PanelDoor": "CLOSED", "Heartbeat": "52",
-    "SystemUpTime": "14739645", "Fault": "FALSE", "Error": "TRUE", "PanelExhaustTemp": "106.1",
-    "EnclTemp": "12.7", "EnclExhaustTemp": "106.1", "EnclIntakeTemp": "106.0", "LightsOn": "FALSE",
+    "Shutter1": "OPEN",
+    "Shutter2": "OPEN",
+    "SWVersion": "7",
+    "EnclHumidity": "13.2",
+    "EntryDoor1": "CLOSED",
+    "EntryDoor2": "CLOSED",
+    "PanelDoor": "CLOSED",
+    "Heartbeat": "52",
+    "SystemUpTime": "14739645",
+    "Fault": "FALSE",
+    "Error": "TRUE",
+    "PanelExhaustTemp": "106.1",
+    "EnclTemp": "12.7",
+    "EnclExhaustTemp": "106.1",
+    "EnclIntakeTemp": "106.0",
+    "LightsOn": "FALSE",
 }
 
 
@@ -405,8 +422,10 @@ async def test_sources_read_and_only_ever_ask_for_status(tmp_path):
             ("PUT", "/api/v1/dome/0/action"): alpaca(json.dumps({"raw": PAC})),
         }
     )
-    outlets = [{"id": 0, "outlet": 3, "name": "pump", "on": True},
-               {"id": 1, "outlet": 4, "name": "ledlamp", "on": False}]
+    outlets = [
+        {"id": 0, "outlet": 3, "name": "pump", "on": True},
+        {"id": 1, "outlet": 4, "name": "ledlamp", "on": False},
+    ]
     pdu = Fake(
         {
             ("GET", "/api/v1/switch/0/connected"): alpaca(True),
@@ -478,8 +497,10 @@ async def test_sources_read_and_only_ever_ask_for_status(tmp_path):
 async def test_failing_sources_are_unknown_never_an_error(tmp_path, caplog):
     cfg = kh.HeaderConfig.from_dict(
         {
-            "weather": {"url": "http://127.0.0.1:1/weather/status",
-                        "fields": {"WINDSPD": {"from": "redis.wind", "unit": "mph"}}},
+            "weather": {
+                "url": "http://127.0.0.1:1/weather/status",
+                "fields": {"WINDSPD": {"from": "redis.wind", "unit": "mph"}},
+            },
             "aqawans": {"1": "127.0.0.1:1"},
             "pdu": {"PUMPON": {"address": "127.0.0.1:1", "outlet": "pump"}},
             "pt100": {"dir": str(tmp_path / "nowhere")},
@@ -673,7 +694,11 @@ def test_frame_directories_take_the_label(tmp_path):
 
 
 def test_minerva_configs_label_nights_by_utc_date():
-    for name in ("aqawan1.json", "dispatch.example.json", "kiwispec.example.json",
-                 "remote/aqawan1.json"):
+    for name in (
+        "aqawan1.json",
+        "dispatch.example.json",
+        "kiwispec.example.json",
+        "remote/aqawan1.json",
+    ):
         site = json.loads((ROOT / "sites/minerva" / name).read_text())["site"]
         assert NightRule.from_site(site).label == "utc_date", name

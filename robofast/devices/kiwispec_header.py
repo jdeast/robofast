@@ -313,7 +313,9 @@ def apply_map(header: dict[str, list[Any]], kmap: dict[str, MapEntry]) -> dict[s
                 try:
                     v = fn(value)
                 except (TypeError, ValueError, OverflowError) as exc:
-                    log.warning("header %s: %s(%r) failed (%s): UNKNOWN", key, e.convert, value, exc)
+                    log.warning(
+                        "header %s: %s(%r) failed (%s): UNKNOWN", key, e.convert, value, exc
+                    )
                     v = UNKNOWN
                 if src and dst:
                     c = c.replace(f"({src})", f"({dst})")
@@ -477,7 +479,9 @@ def parse_request(d: Any, telescopes: list[str]) -> dict[str, dict[str, Any]]:
                 or (kind == "any" and isinstance(value, str | int) and not isinstance(value, bool))
             )
             if not ok:
-                log.warning("header.telescopes[%r].%s %r: left out (not a %s)", tel, key, value, kind)
+                log.warning(
+                    "header.telescopes[%r].%s %r: left out (not a %s)", tel, key, value, kind
+                )
                 continue
             one[key] = value
         out[str(tel)] = one
@@ -519,7 +523,9 @@ def _sep(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
 def parallactic_angle(ha_hours: float, dec_deg: float, lat_deg: float) -> float:
     """The parallactic angle (deg) of a position at hour angle ``ha_hours``."""
     h, d, p = math.radians(ha_hours * 15.0), math.radians(dec_deg), math.radians(lat_deg)
-    return math.degrees(math.atan2(math.sin(h), math.tan(p) * math.cos(d) - math.sin(d) * math.cos(h)))
+    return math.degrees(
+        math.atan2(math.sin(h), math.tan(p) * math.cos(d) - math.sin(d) * math.cos(h))
+    )
 
 
 # -- building the header ----------------------------------------------------------------
@@ -776,7 +782,10 @@ class PT100Config:
         if "ssh_command" in d:
             d["ssh_command"] = [os.path.expandvars(str(x)) for x in d["ssh_command"]]
         cfg = cls(**d)
-        if not all(re.fullmatch(r"[A-Z]", c) for c in cfg.controllers) or not 1 <= cfg.channels <= 9:
+        if (
+            not all(re.fullmatch(r"[A-Z]", c) for c in cfg.controllers)
+            or not 1 <= cfg.channels <= 9
+        ):
             raise ValueError("header.pt100: controllers single letters, channels 1..9")
         return cfg
 
@@ -785,9 +794,7 @@ class PT100Config:
 _PT100_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?),([^,]*),(.*)$")
 
 
-def parse_pt100_line(
-    line: str, now: datetime.datetime, stale_after: float
-) -> tuple[Any, str]:
+def parse_pt100_line(line: str, now: datetime.datetime, stale_after: float) -> tuple[Any, str]:
     """A PT100 log line as (value, label): the temperature, or ``UNKNOWN``
     when it says ``None``, does not parse or is stale."""
     m = _PT100_LINE.match(line.strip())
@@ -843,7 +850,9 @@ class PT100Logs:
             "; ".join(parts),
         ]
         try:
-            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=c.timeout)
+            p = subprocess.run(
+                cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=c.timeout
+            )
         except subprocess.TimeoutExpired:
             raise OSError(f"ssh timed out after {c.timeout:g} s (killed)") from None
         if p.returncode != 0:
@@ -867,8 +876,8 @@ class PT100Logs:
             lines = {s: v if v is not None else old.get(s) for s, v in lines.items()}
         out = {}
         for s, line in lines.items():
-            value, label = (UNKNOWN, "") if line is None else parse_pt100_line(
-                line, now, self.cfg.stale_after
+            value, label = (
+                (UNKNOWN, "") if line is None else parse_pt100_line(line, now, self.cfg.stale_after)
             )
             out[f"TEMP{s}"] = (value, f"{label} Temperature (C)".strip())
         return out
@@ -887,7 +896,9 @@ class StatusReader:
     async def status(self) -> Any:
         try:
             await self._dev.connect(timeout=self.timeout)
-            text = await self._dev.put("action", timeout=self.timeout, Action="Status", Parameters="")
+            text = await self._dev.put(
+                "action", timeout=self.timeout, Action="Status", Parameters=""
+            )
         finally:
             await self._dev.aclose()
         return json.loads(text) if isinstance(text, str) else text
@@ -971,7 +982,11 @@ class Sources:
         for t in pending:
             t.cancel()
         if pending:
-            log.warning("header sources: %d not read within %g s: UNKNOWN", len(pending), self.cfg.source_timeout)
+            log.warning(
+                "header sources: %d not read within %g s: UNKNOWN",
+                len(pending),
+                self.cfg.source_timeout,
+            )
         for t in done:
             out.update(t.result())
         return {**defaults, **out}
@@ -1032,7 +1047,9 @@ class Sources:
             if f.field == "@time":
                 t = src.get("time")
                 out[kw] = (
-                    UNKNOWN if not t else datetime.datetime.fromisoformat(t)
+                    UNKNOWN
+                    if not t
+                    else datetime.datetime.fromisoformat(t)
                     .astimezone(datetime.UTC)
                     .strftime("%Y-%m-%d %H:%M:%S.%f"),
                     comment,

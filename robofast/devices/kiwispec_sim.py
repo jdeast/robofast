@@ -748,7 +748,9 @@ class KiwiSpecSim:
             "MEXPTIME": float(f.get("exptime_requested") or 0.0),
             "EXPTIME": round(exptime, 3),
             "SET-TEMP": float(self.config.ccd_setpoint),
-            "CCD-TEMP": float(f.get("ccd_temp") if f.get("ccd_temp") is not None else self.ccd_temp()),
+            "CCD-TEMP": float(
+                f.get("ccd_temp") if f.get("ccd_temp") is not None else self.ccd_temp()
+            ),
             "BACKTEMP": 25.0,
             "XBINNING": 1.0,
             "YBINNING": 1.0,

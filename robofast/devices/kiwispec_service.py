@@ -22,10 +22,17 @@ All bodies are JSON; errors are ``{"error": ...}`` with 400 (bad request),
   "heater": bool, "heater_setpoint": C}`` (every key optional) -- waits
   (bounded) for the iodine stage to arrive and the slit-flat LED to warm up.
 * ``POST /expose`` ``{"kind", "exptime", "object"?, "telescopes"?,
-  "target_counts"?, "iodine"?, "targets"?}`` -- start one frame; 202 with
-  the job. ``targets`` (science only, optional) is the target's catalogue
-  astrometry per feeding telescope, ``{telescope: {"ra", "dec", "pm_ra"?,
-  "pm_dec"?, "epoch"?, "parallax"?, "rv"?}}`` (module doc, "The header").
+  "target_counts"?, "iodine"?, "targets"?, "header"?}`` -- start one frame;
+  202 with the job. ``object`` is the target's name, verbatim (the header's
+  ``OBJECT``/``OBJECTn``; the raw file's name takes it as it is when it
+  matches ``[A-Za-z0-9_+-]{1,60}``, else made safe: docs/kiwispec.md,
+  "Night names and times"). ``targets`` (science only, optional) is the
+  target's catalogue astrometry per feeding telescope, ``{telescope:
+  {"ra", "dec", "pm_ra"?, "pm_dec"?, "epoch"?, "parallax"?, "rv"?}}``;
+  ``header`` (optional) the sequencer's per-telescope snapshot at the
+  exposure's start, ``{"telescopes": {telescope: {field: value}}}``
+  (:data:`robofast.devices.kiwispec_header.TELESCOPE_FIELDS`). Both:
+  module doc, "The header".
   Kinds:
   ``science`` (``telescopes`` -- the ones feeding the fiber -- required;
   ``iodine`` default from config; terminated on the flux record
@@ -76,8 +83,16 @@ frames with real object names and IMAGETYP science were extracted as data).
 
 The header
 ----------
-Besides the frame's own keywords (``IMAGETYP``, ``OBJECT``, the iodine
-cell and stage, the flux record), every frame's header says:
+Built by :mod:`robofast.devices.kiwispec_header` with robofast's keyword
+names, then renamed by the site's keyword map (``header.keyword_map``:
+MINERVA's gives legacy minerva-control's names, units and formats); the
+config's ``header`` section names the spectrograph's own values and the
+read-only sources (weather, Aqawans, PDU outlets, PT100 logs) behind the
+rest, and the request's ``header`` carries the telescopes' state
+(docs/kiwispec.md, "The header", has every keyword and its source). A
+header value never fails a spectrum: a source that fails writes
+``UNKNOWN``. Besides the frame's own keywords (``IMAGETYP``, ``OBJECT``,
+the iodine cell and stage, the flux record), every frame's header says:
 
 * ``SPECPRES`` -- the spectrograph's vacuum pressure (mbar) at the start of
   the exposure: the status loop's last reading if it is at most
@@ -113,8 +128,10 @@ locks are released in ``finally``.
 the raw files are named for (the sequencer's, from its clock). Without
 it, the night of this service's clock by the config's ``site`` night rule
 (``{"timezone": "America/Phoenix", "night_rollover_hour": 12}``,
-:class:`robofast.clock.NightRule`, the rule every night name comes from);
-never the bare UT date, which would split a MINERVA night at 17:00 MST.
+:class:`robofast.clock.NightRule`, the rule every night name comes from,
+with its ``night_label``: MINERVA labels nights by a UTC date as legacy
+did, fixed for the whole night); never the frame's own UT date, which
+would split a MINERVA night at 17:00 MST.
 
 The spectrograph PC's server
 ----------------------------
@@ -206,6 +223,16 @@ from robofast.devices.kiwispec_client import (
 )
 from robofast.devices.kiwispec_fits import FitsRewriteError, standardize
 from robofast.devices.kiwispec_flux import FluxLog, fau_flux, parse_frames
+from robofast.devices.kiwispec_header import (
+    HeaderConfig,
+    Sources,
+    apply_map,
+    fit_card,
+    parse_request,
+    robofast_version,
+    sky_values,
+)
+from robofast.devices.kiwispec_header import build as build_header
 from robofast.devices.thermal_enclosure import (
     ThermalEnclosure,
     ThermalEnclosureConfig,
@@ -251,7 +278,12 @@ DEFAULT_OBJECT = {
     "dark": "Dark",
     "bias": "Bias",
 }
+#: An object name that goes into a raw file's name as it is (legacy
+#: ``n<night>.<name>.<NNNN>.fits``); any other name is written verbatim in
+#: the header and made safe for the file name (:func:`file_object`).
 _OBJECT = re.compile(r"^[A-Za-z0-9_+-]{1,60}$")
+#: An object name the header takes (printable, no quote; FITS strings).
+_OBJECT_NAME = re.compile(r"^[^\x00-\x1f\x7f']{1,68}$")
 _NIGHT = re.compile(r"^n\d{8}$")
 _CLIENT = re.compile(r"^[A-Za-z0-9_.:/+-]{0,80}$")
 #: The thermal enclosure's header keywords (when configured): keyword, the
@@ -496,6 +528,11 @@ class KiwiSpecConfig:
     #: site's ``timezone``, ``night_rollover_hour`` (and ``longitude``);
     #: without it UTC with a noon rollover (logged at start).
     site: dict[str, Any] | None = None
+    #: The header's site keywords and keyword map, the spectrograph's own
+    #: values and the read-only sources behind the rest
+    #: (:class:`~robofast.devices.kiwispec_header.HeaderConfig`; module
+    #: doc, "The header"). None: robofast's keywords, no sources.
+    header: dict[str, Any] | None = None
     #: The SI camera set-up legacy sent at start (initialize_si).
     readout_mode: int = 3
     ccd_format: tuple[int, int, int, int, int, int] = (50, 2090, 1, 0, 2052, 1)
@@ -567,6 +604,7 @@ class KiwiSpecConfig:
                 )
         if d.get("chiller") is not None:
             build_chiller(d["chiller"])  # fail at load, not at the first read
+        HeaderConfig.from_dict(d.get("header"))
         if d.get("thermal_enclosure") is not None:
             ThermalEnclosureConfig.from_dict(d["thermal_enclosure"])
         if d.get("aux") is not None:
@@ -628,6 +666,14 @@ class Frame:
     #: The target's catalogue astrometry per feeding telescope (module doc,
     #: "The header"): ``{telescope: {"ra", "dec", "pm_ra", ...}}``.
     targets: dict[str, dict[str, float]] = field(default_factory=dict)
+    #: The request's per-telescope header snapshot (module doc, "The header").
+    header: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: The object as it goes into the raw file's name (:func:`file_object`).
+    file_object: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.file_object:
+            self.file_object = file_object(self.object)
 
 
 @dataclass
@@ -660,6 +706,17 @@ class Job:
             "created": self.created,
             "ended": self.ended,
         }
+
+
+def file_object(name: str) -> str:
+    """The object name in a raw file's name: ``name`` itself when it matches
+    the legacy pattern (``HD217014``), else made safe (``HD_217014``, logged):
+    the header keeps the name verbatim."""
+    if _OBJECT.match(name):
+        return name
+    safe = re.sub(r"[^A-Za-z0-9_+-]", "_", name)[:60] or "object"
+    log.warning("object name %r is not file-safe: the raw file is named %r", name, safe)
+    return safe
 
 
 def _num(value: Any, what: str) -> float:
@@ -755,6 +812,10 @@ class KiwiSpec:
         self._waiters: deque[list[Any]] = deque()
         self.clock = clock_from_config(config.clock)
         self.night_rule = NightRule.from_site(config.site)
+        #: The header's config and read-only sources (module doc, "The header").
+        self.header_config = HeaderConfig.from_dict(config.header)
+        self.sources = Sources(self.header_config, self.clock)
+        self.robover = robofast_version()
         if config.site is None:
             log.warning(
                 "no 'site' night rule: a request without a night is named by UTC"
@@ -1402,11 +1463,13 @@ class KiwiSpec:
             raise ValueError("a science frame needs the telescopes feeding the fiber")
         if not needs_teles and teles:
             raise ValueError(f"a {kind} frame takes no telescopes")
-        obj = str(d.get("object") or DEFAULT_OBJECT.get(kind, ""))
+        obj = str(d.get("object") or DEFAULT_OBJECT.get(kind, "")).strip()
         if not obj:
             raise ValueError("a science frame needs an object name")
-        if not _OBJECT.match(obj):
-            raise ValueError(f"object name {obj!r} must match {_OBJECT.pattern}")
+        if not _OBJECT_NAME.match(obj):
+            raise ValueError(
+                f"object name {obj!r}: 1-68 printable characters, no quote ({_OBJECT_NAME.pattern})"
+            )
         counts = d.get("target_counts")
         if counts is not None:
             if not KINDS[kind][3]:
@@ -1423,6 +1486,7 @@ class KiwiSpec:
         if night_label is not None and not _NIGHT.match(str(night_label)):
             raise ValueError(f"night {night_label!r} must look like n20261109")
         targets = parse_targets(d.get("targets"), teles)
+        snapshot = parse_request(d.get("header"), c.telescopes)
         return Frame(
             kind,
             exptime,
@@ -1432,6 +1496,7 @@ class KiwiSpec:
             iodine,
             None if night_label is None else str(night_label),
             targets,
+            snapshot,
         )
 
     def submit(self, kind: str, frames: list[Frame], client: str = "") -> Job:
@@ -1636,7 +1701,7 @@ class KiwiSpec:
         # One night label for the file name and its directory (module doc).
         night_label = f.night or night(self.clock(), self.night_rule)
         test = ".test" if c.test_frames else ""
-        file_name = f"{night_label}.{f.object}{test}.{index:04d}.fits"
+        file_name = f"{night_label}.{f.file_object}{test}.{index:04d}.fits"
         await self.spec.call("set_file_name", file_name)
 
         source = c.flux_source if uses_meter else "none"
@@ -1666,6 +1731,10 @@ class KiwiSpec:
         # exposure window is matched against them in the same time, even
         # when a simulation runs this service on a scaled clock.
         start_unix = time.time()
+        # The header's read-only sources, read while the shutter is open
+        # (bounded by source_timeout and never raising: a frame that fails
+        # leaves it to finish on its own).
+        sources = asyncio.ensure_future(self.sources.read()) if self.sources.configured() else None
         ended_by, samples, failures = "time", [(0.0, 0.0)], 0
         end = f.exptime
         try:
@@ -1733,6 +1802,9 @@ class KiwiSpec:
         self.camera_failures = 0
         midpoint = counts = fau_counts = None
         fau_detail: dict[str, Any] | None = None
+        flux_record = source
+        #: Per telescope: its own flux-weighted midpoint (FLUXMIDn), JD UTC.
+        midpoints: dict[str, float | None] = {}
         if meter and len(samples) > 1:
             lag = c.expmeter_period / 2
             shifted = [(samples[0][0], samples[0][1])] + [(t - lag, n) for t, n in samples[1:]]
@@ -1752,14 +1824,23 @@ class KiwiSpec:
                 )
             else:
                 midpoint = res.midpoint - t_start
+            for tel, v in res.telescopes.items():
+                own = v.get("midpoint")
+                ok = own is not None and v["coverage"] >= c.fau_min_coverage
+                midpoints[tel] = (
+                    jd(start_utc + datetime.timedelta(seconds=own - t_start)) if ok else None
+                )
         if midpoint is None:
             source = "none"
         mid_utc = None if midpoint is None else start_utc + datetime.timedelta(seconds=midpoint)
+        if meter and mid_utc is not None:  # one meter for the whole fiber
+            midpoints = dict.fromkeys(f.telescopes, jd(mid_utc))
         result: dict[str, Any] = {
             "file": file_name,
             "kind": f.kind,
             "test": c.test_frames,
             "object": f.object,
+            "file_object": f.file_object,
             "telescopes": f.telescopes,
             "dark": dark,
             "exptime_requested": f.exptime,
@@ -1774,6 +1855,8 @@ class KiwiSpec:
             "flux_midpoint_s": midpoint,
             "flux_midpoint_utc": None if mid_utc is None else mid_utc.isoformat(),
             "flux_midpoint_jd": None if mid_utc is None else jd(mid_utc),
+            "flux_midpoints": midpoints,
+            "flux_record": flux_record,
             # The midpoint for the barycentric correction: the flux-weighted
             # one, else the middle of the exposure.
             "midpoint_source": "geometric" if mid_utc is None else source,
@@ -1792,6 +1875,8 @@ class KiwiSpec:
             "simulated": simulated,
             "gain": c.gain,
             "read_noise": c.read_noise,
+            "readout_mode": c.readout_mode,
+            "pump_pressure": (self.readings.get("pump_pressure") or {}).get("value"),
             "targets": {
                 t: {"n": telescope_number(t, c.telescopes), **f.targets.get(t, {})}
                 for t in f.telescopes
@@ -1799,8 +1884,16 @@ class KiwiSpec:
             "warnings": warnings,
         }
         job.phase = f"{f.kind}: header"
+        result["header_inputs"] = await self._header_inputs(f, start_utc, sources)
         try:
-            await self.spec.write_header(self._header(result))
+            text = self._header(result, self.header_config)
+        except Exception:  # a header value never fails a spectrum
+            log.exception("header: building failed; writing robofast's frame keywords only")
+            result["header_inputs"] = None
+            text = self._header(result)
+        result.pop("header_inputs", None)
+        try:
+            await self.spec.write_header(text)
             result["header_written"] = True
         except KiwiSpecError as exc:
             result["header_written"] = False
@@ -1811,6 +1904,37 @@ class KiwiSpec:
             if result["fits"].get("error"):
                 warnings.append(f"raw file not rewritten: {result['fits']['error']}")
         return result
+
+    async def _header_inputs(
+        self, f: Frame, start: datetime.datetime, sources: asyncio.Future | None
+    ) -> dict[str, Any]:
+        """What the header needs beyond the frame's result (module doc, "The
+        header"): the request's snapshot, the sources' readings, the Sun
+        and Moon at the start, the site and the version. Never raises."""
+        c = self.config
+        read: dict[str, Any] = {}
+        if sources is not None:
+            try:
+                async with asyncio.timeout(self.header_config.source_timeout + 5.0):
+                    read = await sources
+            except (Exception, TimeoutError) as exc:
+                log.warning("header sources: %r: UNKNOWN", exc)
+                read = self.sources._defaults()
+        site = {k: (c.site or {}).get(k) for k in ("latitude", "longitude", "elevation")}
+        sky: dict[str, Any] = {}
+        if f.kind == "science" and site["latitude"] is not None and site["longitude"] is not None:
+            sky = await asyncio.to_thread(sky_values, site, start)
+        enc = (self.readings.get("thermal_enclosure") or {}).get("value") or {}
+        return {
+            "telescopes": f.header,
+            "configured": list(c.telescopes) if f.telescopes else [],
+            "numbers": {t: telescope_number(t, c.telescopes) for t in c.telescopes},
+            "sources": read,
+            "sky": sky,
+            "site": site,
+            "robover": self.robover,
+            "enclosure_labels": enc.get("labels") or {},
+        }
 
     def _fau(self, telescopes: list[str], start: float, end: float) -> Any:
         """The FAU flux of ``telescopes`` in ``[start, end]`` (Unix s)."""
@@ -1874,98 +1998,19 @@ class KiwiSpec:
                 await asyncio.sleep(c.save_retry)
 
     @staticmethod
-    def _header(r: dict[str, Any]) -> str:
-        """Header keywords for the raw file, legacy JSON ``{key: [value, comment]}``."""
+    def _header(r: dict[str, Any], config: HeaderConfig | None = None) -> str:
+        """Header keywords for the raw file, legacy JSON ``{key: [value,
+        comment]}``: robofast's keywords
+        (:func:`~robofast.devices.kiwispec_header.build`), renamed by the
+        site's keyword map (module doc, "The header")."""
 
         def clean(v: Any) -> Any:
             return v.replace("'", "") if isinstance(v, str) else v
 
-        h: dict[str, Any] = {
-            "IMAGETYP": (
-                [TEST_IMAGETYP, "Test frame (rehearsal / dry run): not data"]
-                if r.get("test")
-                else [r["kind"], "Type of image"]
-            ),
-            "OBJECT": [r["object"], "Object name"],
-            "EXPTERM": [r["ended_by"], "What ended the exposure (time/counts/stop)"],
-            "FLUXSRC": [r["flux_source"], "Flux record for FLUXMID (fau/expmeter/none)"],
-            "EXPFLUX": [
-                "UNKNOWN" if r["expmeter_counts"] is None else r["expmeter_counts"],
-                "Exposure meter flux during exposure in counts",
-            ],
-            "FAUFLUX": [
-                "UNKNOWN" if r["fau_counts"] is None else round(r["fau_counts"], 1),
-                "Summed FAU fiber-aperture flux (relative)",
-            ],
-            "MEXPFLUX": [
-                "NA" if r["target_counts"] is None else r["target_counts"],
-                "Maximum Exposure meter flux in counts",
-            ],
-            "FLUXMID": [
-                "UNKNOWN" if r["flux_midpoint_jd"] is None else r["flux_midpoint_jd"],
-                "Flux-weighted mid exposure time (JD_UTC)",
-            ],
-            "I2POSAF": [
-                "UNKNOWN" if r["iodine"]["mm"] is None else r["iodine"]["mm"],
-                "Iodine Stage Actual Position (mm)",
-            ],
-            "I2POSAS": [
-                "UNKNOWN" if r["iodine"]["name"] is None else r["iodine"]["name"],
-                "Iodine Stage Actual Position [string]",
-            ],
-            "I2POSSS": [r["iodine"]["requested"], "Iodine Stage Set Position [string]"],
-            **(
-                {
-                    "I2FIXED": [
-                        r["iodine"]["fixed"],
-                        "Iodine stage not driven: position assumed",
-                    ]
-                }
-                if r["iodine"].get("fixed")
-                else {}
-            ),
-            "FIBFEED": [",".join(r["telescopes"]) or "NONE", "Telescopes feeding the fiber"],
-            "SWCREATE": ["robofast kiwispec_service", "Software that drove the exposure"],
-            "SIMULATE": [bool(r.get("simulated")), "Simulated spectrograph: no light"],
-            "SPECPRES": [
-                "UNKNOWN" if r.get("spec_pressure") is None else r["spec_pressure"],
-                "Spectrograph pressure (mbar)",
-            ],
-            "GAIN": [
-                "UNKNOWN" if r.get("gain") is None else r["gain"],
-                "Detector gain (e-/ADU), photon transfer 2016-19",
-            ],
-            "RDNOISE": [
-                "UNKNOWN" if r.get("read_noise") is None else r["read_noise"],
-                "Detector read noise (e-)",
-            ],
-        }
-        for tel in r["telescopes"]:
-            t = (r.get("targets") or {}).get(tel) or {}
-            n = t.get("n")
-            if not n:
-                continue
-            for key, (_, stem, comment) in TARGET_KEYS.items():
-                h[f"{stem}{n}"] = [
-                    "UNKNOWN" if t.get(key) is None else t[key],
-                    comment.format(n=n),
-                ]
-        if r.get("test"):
-            h["TESTTYP"] = [r["kind"], "Frame type had this not been a test"]
-        h["I2TEMPA"] = [
-            "UNKNOWN" if r.get("heater_temp") is None else r["heater_temp"],
-            "Iodine Cell Actual Temperature (C)",
-        ]
-        h["I2TEMPS"] = [
-            "UNKNOWN" if r.get("heater_setpoint") is None else r["heater_setpoint"],
-            "Iodine Cell Set Temperature (C)",
-        ]
-        if "thermal_enclosure" in r:  # configured (docs/kiwispec.md, "The thermal enclosure")
-            enc = r["thermal_enclosure"] or {}
-            for key, field_, comment in ENCLOSURE_KEYS:
-                v = enc.get(field_)
-                h[key] = ["UNKNOWN" if v is None else v, comment]
-        return json.dumps({k: [clean(x) for x in v] for k, v in h.items()})
+        h = build_header(r, config)
+        if config is not None:
+            h = apply_map(h, config.keyword_map)
+        return json.dumps({k: fit_card(clean(v), clean(c)) for k, (v, c) in h.items()})
 
     # -- abort / stop -------------------------------------------------------------------
 

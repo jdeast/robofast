@@ -46,6 +46,33 @@ Local time is ``timezone`` (an IANA name). Without one it is the site's
 UTC-7: the same as America/Phoenix); with neither, UTC. Never the UT date
 alone: that would split a MINERVA night at 00:00 UT (17:00 MST), during
 the evening calibrations.
+
+Night labels
+------------
+The *night* (:meth:`NightRule.date`: which evening a time belongs to, what
+the planner and the night state reason about) is always the rule above.
+Its *label* -- the ``n<YYYYMMDD>`` in file and directory names (frames,
+spectra, the plan record's file; :meth:`NightRule.name`,
+:meth:`NightRule.label_date`) -- is a site option, ``"night_label"`` in
+``site``:
+
+* ``"local_evening"`` (default): the local date of the evening, as above.
+* ``"utc_date"``: the **UTC date of the middle of the night** (the local
+  rollover time plus 12 h; with the default noon rollover, local
+  midnight). Legacy MINERVA named nights ``'n' + utcnow().strftime(...)``
+  at frame time; a frame taken between 17:00 MST and the next noon (every
+  night-time frame) got the UTC date of the evening plus one day, and so
+  gets the same label here (``n20171012.HD217014.0002.fits``, DATE-OBS
+  2017-10-12T05:57 UTC, is the night of the evening of 10-11 MST). Unlike
+  legacy's frame-time UTC date, the label is fixed for the whole night, so
+  a night's frames all share one label even across 00:00 UTC (17:00 MST):
+  frames taken between the noon rollover and 17:00 MST (afternoon
+  calibrations), which legacy named with the evening's own UTC date, get
+  the night's label too.
+
+Only the label changes: two rules that differ only in it name the same
+nights (:meth:`NightRule.date` agrees) but different directories, so
+they compare unequal.
 """
 
 from __future__ import annotations
@@ -171,7 +198,9 @@ def clock_from_config(entry: Any, base: Path | None = None) -> Clock:
 
 
 #: The ``site`` keys of the night convention (module doc).
-NIGHT_KEYS = ("timezone", "night_rollover_hour")
+NIGHT_KEYS = ("timezone", "night_rollover_hour", "night_label")
+#: How a night is labelled (module doc, "Night labels").
+NIGHT_LABELS = ("local_evening", "utc_date")
 
 
 @dataclass(frozen=True, eq=False)
@@ -186,10 +215,15 @@ class NightRule:
     longitude: float | None = None
     #: Local hour (0..24) before which a time belongs to the previous night.
     rollover_hour: float = 12.0
+    #: How the night is labelled in names (module doc, "Night labels"):
+    #: ``local_evening`` or ``utc_date``.
+    label: str = "local_evening"
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.rollover_hour < 24.0:
             raise ValueError(f"night_rollover_hour {self.rollover_hour!r}: expected 0..24")
+        if self.label not in NIGHT_LABELS:
+            raise ValueError(f"night_label {self.label!r}: one of {list(NIGHT_LABELS)}")
         if self.timezone is not None:
             ZoneInfo(self.timezone)  # raises for an unknown zone
 
@@ -198,8 +232,8 @@ class NightRule:
         """What decides the night names: two rules with the same key name
         every time's night alike."""
         if self.timezone is not None:
-            return (self.timezone, self.rollover_hour)
-        return (self.zone.utcoffset(None), self.rollover_hour)
+            return (self.timezone, self.rollover_hour, self.label)
+        return (self.zone.utcoffset(None), self.rollover_hour, self.label)
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, NightRule) and self.key == other.key
@@ -209,7 +243,8 @@ class NightRule:
 
     def __str__(self) -> str:
         zone = self.timezone or str(self.zone)
-        return f"{zone}, rollover {self.rollover_hour:g} h"
+        label = "" if self.label == "local_evening" else f", labelled {self.label}"
+        return f"{zone}, rollover {self.rollover_hour:g} h{label}"
 
     @property
     def zone(self) -> Any:
@@ -227,14 +262,30 @@ class NightRule:
         local = when.astimezone(self.zone).replace(tzinfo=None)
         return (local - timedelta(hours=self.rollover_hour)).date()
 
+    def label_date(self, when: datetime) -> date:
+        """The date in the label of the night ``when`` belongs to (module
+        doc, "Night labels"): :meth:`date` (``local_evening``), or the UTC
+        date of the night's middle, its local rollover time plus 12 h
+        (``utc_date``)."""
+        evening = self.date(when)
+        if self.label == "local_evening":
+            return evening
+        middle = datetime.combine(evening, datetime.min.time()) + timedelta(
+            hours=self.rollover_hour + 12.0
+        )
+        zone = self.zone
+        if isinstance(zone, ZoneInfo):
+            return middle.replace(tzinfo=zone).astimezone(UTC).date()
+        return (middle - zone.utcoffset(None)).date()
+
     def name(self, when: datetime) -> str:
-        """``n<YYYYMMDD>``."""
-        return f"n{self.date(when):%Y%m%d}"
+        """``n<YYYYMMDD>``: the night's label (:meth:`label_date`)."""
+        return f"n{self.label_date(when):%Y%m%d}"
 
     @classmethod
     def from_site(cls, site: Mapping[str, Any] | None) -> NightRule:
         """The rule of a config's ``site`` (``timezone``,
-        ``night_rollover_hour``, ``longitude``; module doc)."""
+        ``night_rollover_hour``, ``night_label``, ``longitude``; module doc)."""
         site = site or {}
         tz = site.get("timezone")
         lon = site.get("longitude")
@@ -243,6 +294,7 @@ class NightRule:
                 None if tz is None else str(tz),
                 None if lon is None else float(lon),
                 float(site.get("night_rollover_hour", 12.0)),
+                str(site.get("night_label", "local_evening")),
             )
         except (TypeError, ValueError, KeyError) as exc:  # ZoneInfoNotFoundError is a KeyError
             raise ValueError(f"site: {exc}") from None
@@ -252,6 +304,8 @@ class NightRule:
         out: dict[str, Any] = {"night_rollover_hour": self.rollover_hour}
         if self.timezone is not None:
             out["timezone"] = self.timezone
+        if self.label != "local_evening":
+            out["night_label"] = self.label
         return out
 
 

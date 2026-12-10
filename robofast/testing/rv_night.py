@@ -1571,7 +1571,8 @@ def output_problems(o: Outcome) -> list[str]:
     if not list(data.glob("minerva/t*/n*/*.frames.jsonl")):
         bad.append("no frame index")
     # One night, by the one clock, everywhere (robofast.clock).
-    want = NightRule("America/Phoenix").name(o.settings.start)
+    # The shipped site's rule: MINERVA labels nights by the UT date.
+    want = NightRule.from_site(json.loads(ENCLOSURE.read_text())["site"]).name(o.settings.start)
     names = night_names(o)
     if names != [want]:
         bad.append(f"night names {names}, expected only {want}")

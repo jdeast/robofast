@@ -540,6 +540,31 @@ def _fmt_opt(x: float | None, fmt: str) -> str:
     return "-" if x is None else format(x, fmt)
 
 
+#: PWI's OTA status fields -> the report's ``ota`` keys (PWI2's names).
+OTA_FIELDS = {
+    "temperature.primary": "m1_temp",
+    "temperature.secondary": "m2_temp",
+    "temperature.m3": "m3_temp",
+    "temperature.ambient": "ambient_temp",
+    "temperature.backplate": "backplate_temp",
+}
+
+
+def ota_status(raw: dict[str, str]) -> dict[str, Any]:
+    """The OTA's temperatures (C) and fans from PWI's raw status; a field PWI
+    does not report, or reports as its -99 "no sensor", is None."""
+    out: dict[str, Any] = {}
+    for key, name in OTA_FIELDS.items():
+        try:
+            v = float(raw[key])
+        except (KeyError, TypeError, ValueError):
+            v = None
+        out[name] = None if v is None or not math.isfinite(v) or v <= -99.0 else v
+    fans = raw.get("fans.on")
+    out["fans_on"] = None if fans is None else fans.strip().lower() == "true"
+    return out
+
+
 def coast_deg(config: PWIConfig, speed: float) -> float:
     """How far (deg) a mount moving at ``speed`` (deg/s) goes before a stop
     sent now takes hold: ``stop_distance`` scaled as the square of the
@@ -1771,6 +1796,9 @@ class PWIMount:
             "pointing_model_wanted": self.models.get(st.m3_port),
             "model_loads": [list(x) for x in self.model_loads],
             "model_busy": self.model_busy(st),
+            # The OTA's temperatures and fans, where PWI reports them (PWI2
+            # <temperature>, <fans>): the spectrograph header (M1TEMPn...).
+            "ota": ota_status(st.raw),
         }
 
     # -- the limit watch -----------------------------------------------------------------

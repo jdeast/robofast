@@ -497,6 +497,12 @@ async def test_two_telescopes_feed_one_spectrum(make_rig, tmp_path):
     # TARGRAn/TARGDECn/PMRAn header keywords (degrees, mas/yr; epoch J2000).
     want = {"ra": TARGET["ra_hours"] * 15, "dec": TARGET["dec_deg"], "pm_ra": -1729.7}
     assert frame["targets"] == {t: {**want, "epoch": 2000.0} for t in ("t1", "t2")}
+    # The per-telescope snapshot for the legacy header (OBJECTn, FAUSTATn,
+    # TELRAn...): taken read-only, the object verbatim, the guider's state.
+    snaps = frame["header"]["telescopes"]
+    assert sorted(snaps) == ["t1", "t2"]
+    for snap in snaps.values():
+        assert snap["object"] == "rv1" and snap["guide_state"] == "guiding"
     # Never without guiding: both were guiding before it started.
     start = rig.timeline.events("expose", "spectrograph")[0].t
     for name in ("t1", "t2"):
@@ -521,6 +527,32 @@ async def test_two_telescopes_feed_one_spectrum(make_rig, tmp_path):
     assert on_disk["barycentric"]["bjd_tdb"] == rec["barycentric"]["bjd_tdb"]
     leader = next(o for o in plan.history if o[3] == 1)[0]
     assert [f for t, _, f in plan.files if t == leader] == [[str(files[0].relative_to(tmp_path))]]
+
+
+async def test_a_telescope_dropped_while_the_header_is_read_is_not_in_the_feed(make_rig, tmp_path):
+    """The e2e RV night of 2026-12-10 (this PR's first run): an operator
+    parked t2 while the sequencer read the telescopes for the spectrum's
+    header, and the spectrum started with t2 in its feed, unguided. The
+    feed is fixed after the header is read: a telescope that dropped out
+    meanwhile is not fed, and the header marks it dropped (FAUSTAT FAILED)."""
+    plan = StaticPlan([spectrum_target()], ["t1", "t2"])
+    rig = rv_rig(make_rig, tmp_path, plan)
+    s = rig.sequencer
+    read = s._spectrum_header
+
+    async def read_then_drop(session, feeding, name):
+        out = await read(session, feeding, name)
+        if "t2" in feeding and not session.started:
+            session.drop("t2", "operator park")
+        return out
+
+    s._spectrum_header = read_then_drop
+    await run_to_end(rig)
+    frame = rig.spec.science()[0]
+    assert frame["telescopes"] == ["t1"]
+    assert sorted(frame["targets"]) == ["t1"]
+    assert frame["header"]["telescopes"]["t2"] == {"guide_state": "dropped"}
+    assert frame["header"]["telescopes"]["t1"]["guide_state"] == "guiding"
 
 
 async def test_a_spectrum_after_imaging_goes_back_to_the_spectrum_port(make_rig, tmp_path):

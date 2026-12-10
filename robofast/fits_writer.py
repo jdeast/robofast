@@ -12,7 +12,9 @@ and written with ``IMAGETYP = 'test'``, their real type in ``TESTTYP``
 rule every night name comes from: before ``night_rollover_hour`` local
 time is the previous night), from the sequencer's clock when ``StartExposure`` was sent
 (``DATE-CMD``; :mod:`robofast.clock`: the one clock every night name
-comes from). ``seq`` counts up per telescope
+comes from). The site may label a night by a UTC date instead (``site``
+``night_label: "utc_date"``, :mod:`robofast.clock`, "Night labels"): the
+directory and file names then carry that label. ``seq`` counts up per telescope
 and night (the legacy ``getIndex``: one more than the highest number in the
 directory). Beside the frames, ``n<YYYYMMDD>.<telescope>.frames.jsonl``
 indexes them, one JSON line per frame.
@@ -96,18 +98,21 @@ class Optics:
 
     ``plate_scale`` arcsec per unbinned pixel; ``position_angle`` deg, of the
     image +y axis east of north; ``flip``: east is to the right (odd
-    parity) instead of the left. Aperture and focal length in mm."""
+    parity) instead of the left. Aperture and focal length in mm; ``area``
+    the collecting area (mm^2) as the site states it (the spectrograph
+    header's ``APTAREA``)."""
 
     plate_scale: float | None = None
     position_angle: float = 0.0
     flip: bool = False
     aperture: float | None = None
     focal_length: float | None = None
+    area: float | None = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> Optics:
         d = dict(d or {})
-        known = {"plate_scale", "position_angle", "flip", "aperture", "focal_length"}
+        known = {"plate_scale", "position_angle", "flip", "aperture", "focal_length", "area"}
         if set(d) - known:
             raise ValueError(f"optics: unknown keys {sorted(set(d) - known)}")
         return cls(**d)
@@ -611,7 +616,8 @@ class FrameStore:
         self._next: dict[tuple[str, date], int] = {}
 
     def night(self, when: datetime) -> date:
-        return self.rule.date(when)
+        """The date of the night's label (:meth:`robofast.clock.NightRule.label_date`)."""
+        return self.rule.label_date(when)
 
     def directory(self, telescope: str, night: date) -> Path:
         return self.root / self.site / safe_name(telescope) / f"n{night:%Y%m%d}"
@@ -656,7 +662,7 @@ class FrameStore:
         d.mkdir(parents=True, exist_ok=True)
         key = (info.telescope, night)
         seq = self._next.get(key) or self._scan(d, info.telescope, night)
-        _card(header, "NIGHT", f"n{night:%Y%m%d}", "Night (local date of the evening)")
+        _card(header, "NIGHT", f"n{night:%Y%m%d}", "Night label (site night rule)")
         compressed = self.compress and data.dtype.kind in "iu"  # Rice: integers only
         tmp = d / f".{uuid.uuid4().hex}.tmp"
         try:

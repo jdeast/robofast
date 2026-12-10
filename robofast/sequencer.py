@@ -401,6 +401,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import json
 import logging
 import math
 import re
@@ -872,6 +873,10 @@ class SequencerConfig:
     spectrum_check_interval: float = 2.0
     spectrum_poll: float = 2.0
     spectrum_margin: float = 180.0
+    #: Bound on the per-telescope header snapshot read as each spectrum
+    #: frame starts (module doc, "Spectra"); what is not read by then is
+    #: ``UNKNOWN`` in the header.
+    spectrum_header_timeout: float = 10.0
     locate_fiber: bool = True
     locate_timeout: float = 60.0
     spectrograph_abort_wait: float = 10.0
@@ -1072,6 +1077,8 @@ class _Spectrum:
     dropped: dict[str, str] = field(default_factory=dict)
     #: The first exposure has started: nobody joins any more.
     started: bool = False
+    #: Each member's telescope grant, for the header snapshot (read only).
+    grants: dict[str, Any] = field(default_factory=dict)
     done: asyncio.Event = field(default_factory=asyncio.Event)
     #: Set (and replaced) on every change: a telescope ready or dropped, a
     #: frame begun or ended.
@@ -1181,6 +1188,9 @@ class Sequencer:
                 imaging.store.rule = night_rule
             if spectra is not None:
                 spectra.rule = night_rule
+        #: Per telescope: it offers robofast's PWI ``Action("Status")`` (the
+        #: spectrum header's snapshot reads it).
+        self._status_action: dict[str, bool] = {}
         #: Spectrograph health (module doc): faults in a row, and why it is
         #: down (None: up).
         self.spectrograph_failures = 0
@@ -4690,6 +4700,7 @@ class Sequencer:
         session = _Spectrum(sid, obs, unit.name, expected)
         state.spectra[sid] = session
         unit.spectrum = sid
+        session.grants[unit.name] = tel
         session.mark_ready(unit.name)
         self._event(
             "spectrum_session",
@@ -4751,6 +4762,7 @@ class Sequencer:
             return
         unit.spectrum = sid
         try:
+            session.grants[unit.name] = tel
             session.mark_ready(unit.name)
             self._event(
                 "spectrum_joined",
@@ -4890,13 +4902,22 @@ class Sequencer:
         cfg = self.config
         spec = obs.spectrum
         assert spec is not None and state.spectrograph is not None
+        name = _spec_object(obs.object or obs.name)
+        # Each telescope's state as the exposure starts, for the raw frame's
+        # header (kiwispec_header: the service never talks to a telescope).
+        # Read first: a telescope may drop out of the feed while it is read
+        # (an operator park, a fault), and the feed is fixed after it.
+        header = await self._spectrum_header(session, session.active(), name)
         feeding = session.active()
         if not feeding:
             raise SpectrumFailed(f"{session.id}: every telescope of the feed dropped out")
+        snaps = header["telescopes"]
+        for t in session.dropped:
+            snaps[self._spec_name(t)] = {"guide_state": "dropped"}
         frame: dict[str, Any] = {
             "kind": "science",
             "exptime": obs.exptime,
-            "object": _spec_object(obs.object or obs.name),
+            "object": name,
             "telescopes": [self._spec_name(t) for t in feeding],
         }
         # The target's catalogue astrometry, per feeding telescope, for the
@@ -4910,6 +4931,7 @@ class Sequencer:
         night = self._night_name(asked)
         if night is not None:
             frame["night"] = night
+        frame["header"] = header
         session.started = True
         exposing = [self.units[t] for t in feeding]
         for u in exposing:
@@ -5018,6 +5040,130 @@ class Sequencer:
         if view.get("state") != "done":
             raise SpectrographFault(f"job {job_id} {view.get('state')}: {view.get('error')}")
         return view
+
+    async def _spectrum_header(
+        self, session: _Spectrum, feeding: list[str], name: str
+    ) -> dict[str, Any]:
+        """The expose request's ``header`` (:mod:`robofast.devices.
+        kiwispec_header`): per feeding telescope, the target's name, its
+        guider's state and fiber position, the mount, focuser, rotator and
+        OTA, and its optics, read now (read only; bounded by
+        ``spectrum_header_timeout``; what fails is left out and the header
+        says ``UNKNOWN``). The caller marks the members that dropped out
+        (FAUSTAT FAILED). Never raises."""
+        out: dict[str, dict[str, Any]] = {}
+
+        async def one(t: str) -> None:
+            snap: dict[str, Any] = {"object": name}
+            out[self._spec_name(t)] = snap
+            try:
+                async with asyncio.timeout(self.config.spectrum_header_timeout):
+                    await self._header_snapshot(t, session.grants.get(t), snap)
+            except Exception as exc:
+                log.warning("%s: %s: header snapshot incomplete (%r)", self.name, t, exc)
+
+        await asyncio.gather(*(one(t) for t in feeding))
+        return {"telescopes": out}
+
+    async def _header_snapshot(self, t: str, tel: Any, snap: dict[str, Any]) -> None:
+        """Fill ``snap`` for telescope ``t`` (:meth:`_spectrum_header`)."""
+        from robofast.fits_writer import Optics, mount_to_icrs
+
+        if self.imaging is not None:
+            optics = Optics.from_dict(self.imaging.config.telescopes.get(t))
+            for key in ("aperture", "area", "focal_length"):
+                if getattr(optics, key) is not None:
+                    snap[key] = float(getattr(optics, key))
+        status = getattr(self.units[t].guider, "status", None)
+        if status is not None:
+            try:
+                st = await status()
+                snap["guide_state"] = str(st.get("state"))
+                fib = st.get("fiber") or st.get("target")
+                if isinstance(fib, list | tuple) and len(fib) == 2:
+                    snap["fiber_x"], snap["fiber_y"] = float(fib[0]), float(fib[1])
+            except Exception as exc:
+                log.warning("%s: %s guider status for the header: %r", self.name, t, exc)
+        if tel is None:
+            return
+
+        async def get(member: str) -> Any:
+            try:
+                return await tel.get(member)
+            except (GrantRevoked, asyncio.CancelledError):
+                raise
+            except Exception:
+                return None
+
+        for member, key in (("Altitude", "alt"), ("Azimuth", "az"), ("SiderealTime", "lst")):
+            v = await get(member)
+            if isinstance(v, int | float) and not isinstance(v, bool):
+                snap[key] = float(v)
+        details = await self._pwi_status(t, tel)
+        pwi = details.get("pwi") or {}
+        if pwi.get("ra2000_hours") is not None and pwi.get("dec2000_deg") is not None:
+            snap["ra_j2000"] = (float(pwi["ra2000_hours"]) * 15.0) % 360.0
+            snap["dec_j2000"] = float(pwi["dec2000_deg"])
+        else:
+            ra, dec = await get("RightAscension"), await get("Declination")
+            if isinstance(ra, int | float) and isinstance(dec, int | float):
+                eqsys = await get("EquatorialSystem")
+                site = getattr(self.imaging, "site", None)
+                args = (float(ra), float(dec), eqsys, self.clock(), site)
+                if eqsys == 1 and site is not None:  # apparent: astropy, off the loop
+                    r_deg, d_deg, _, _ = await asyncio.to_thread(mount_to_icrs, *args)
+                else:
+                    r_deg, d_deg, _, _ = mount_to_icrs(*args)
+                snap["ra_j2000"], snap["dec_j2000"] = r_deg, d_deg
+        for src, key in (
+            ("focuser_position", "focuser"),
+            ("rotator_mech_deg", "rotator_mech"),
+            ("m3_port", "port"),
+            ("pointing_model", "pointing_model"),
+        ):
+            if pwi.get(src) not in (None, 0, ""):
+                snap[key] = pwi[src]
+        ota = details.get("ota") or {}
+        for key in ("m1_temp", "m2_temp", "m3_temp", "ambient_temp", "backplate_temp", "fans_on"):
+            if ota.get(key) is not None:
+                snap[key] = ota[key]
+        for grant, _, kind in getattr(self.imaging, "_aux", {}).get(t, []):
+            for member, key in (
+                (("Position", "focuser"),)
+                if kind == "focuser"
+                else (("Position", "rotator_position"), ("MechanicalPosition", "rotator_mech"))
+            ):
+                try:
+                    v = await grant.get(member)
+                except (GrantRevoked, asyncio.CancelledError):
+                    raise
+                except Exception:
+                    continue
+                if isinstance(v, int | float) and not isinstance(v, bool):
+                    snap.setdefault(key, float(v))
+
+    async def _pwi_status(self, t: str, tel: Any) -> dict[str, Any]:
+        """robofast's PWI server's ``Action("Status")`` (read only), when the
+        telescope offers it (``SupportedActions``, asked once); {} otherwise."""
+        if t not in self._status_action:
+            try:
+                actions = await tel.get("SupportedActions")
+                self._status_action[t] = isinstance(actions, list) and "Status" in actions
+            except (GrantRevoked, asyncio.CancelledError):
+                raise
+            except Exception:
+                return {}
+        if not self._status_action[t]:
+            return {}
+        try:
+            text = await tel.call("Action", "Status", "")
+            out = json.loads(text) if isinstance(text, str) else text
+            return out if isinstance(out, dict) else {}
+        except (GrantRevoked, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            log.warning("%s: %s PWI status for the header: %r", self.name, t, exc)
+            return {}
 
     async def _guide_stats(self, telescopes: list[str]) -> dict[str, Any]:
         """Each feeding telescope's guide telemetry now (residual rms, flux,
@@ -5380,8 +5526,10 @@ class Sequencer:
 
 
 def _spec_object(name: str) -> str:
-    """An object name the spectrograph service accepts (its file names)."""
-    return re.sub(r"[^A-Za-z0-9_+-]", "_", name)[:60] or "object"
+    """The target's name as the spectrograph service takes it: verbatim
+    (its header's ``OBJECTn``; the service makes the raw file's name safe
+    itself), less quotes and control characters, at most 68 characters."""
+    return re.sub(r"[\x00-\x1f\x7f']", "", name).strip()[:68] or "object"
 
 
 def _spec_astrometry(target: Any, obs: Observation) -> dict[str, float]:

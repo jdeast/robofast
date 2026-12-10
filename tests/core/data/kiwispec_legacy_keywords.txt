@@ -1,0 +1,290 @@
+# The header keywords of a legacy MINERVA KiwiSpec raw frame (minerva-control,
+# n20171012.HD217014.0002.fits, all four telescopes), less the FITS structure keywords:
+# keyword, value as written, comment. tests/core/test_kiwispec_header.py checks a
+# robofast frame written with MINERVA's keyword map against this list.
+DATE-OBS	'2017-10-12T05:57:05.533'	UTC at exposure start
+SITELAT	'31:40:49.5'	Site Latitude
+SITELONG	'-110:52:44.3'	East Longitude of the imaging location
+SITEALT	2316.0	Site Altitude (m)
+OBSERVER	'MINERVA Robot'	Observer
+TELESCOP	'ALL'	Telescope name
+APTDIA	700	Diameter of the telescope in mm
+APTAREA	490000	Collecting area of the telescope in mm^2
+FOCALLEN	4560.0	Focal length of the telescope in mm
+ROBOVER	'515'	Git commit number for robotic control software
+EXPTIME	1800.052	Exposure time in seconds
+MEXPTIME	1800.0	Maximum Exposure time in seconds
+EXPFLUX	''	Exposure meter flux during exposure in counts
+MEXPFLUX	'NA'	Maximum Exposure meter flux in counts
+SET-TEMP	-90.0	CCD temperature setpoint (C)
+CCD-TEMP	-89.8	CCDtemperature at start of exposure (C)
+BACKTEMP	25.7	Camera backplate temperature (C)
+XPIXSZ	'UNKNOWN'	Pixel Width (microns after binning)
+YPIXSZ	'UNKNOWN'	Pixel Height (microns after binning)
+XBINNING	1.0	Binning factor in width
+YBINNING	1.0	Binning factor in height
+XORGSUBF	50.0	Subframe X position in binned pixels
+YORGSUBF	0.0	Subframe Y position in binned pixels
+IMAGETYP	'UNKNOWN'	Type of image
+JD	2458038.747980706	Julian Date at the start of exposure (UTC)
+SWCREATE	'SI2479E 2011-12-02'	Name of the software that created the image
+INSTRUME	'KiwiSpec'	Name of the instrument
+SHUTTER	'Closed'	Shuter Status
+XIRQA	'None'	XIRQA status
+COOLER	'On'	Cooler Status
+CONCLEAR	'Enabled'	Continuous Clear
+DSISAMP	'200 KHz'	DSI Sample Time
+ANLGATT	'Low'	Analog Attenuation
+PORT1OFF	513	Port 1 Offset
+PORT2OFF	507	Port 2 Offset
+TDIDELAY	1800	TDI Delay,us
+CMDTRIG	'Open Shutter'	Command on Trigger
+ADCOFF1	36417	Port 1 ADC Offset
+ADCOFF2	36942	Port 2 ADC Offset
+MODEL	850	Instrument Model
+SN	'UNKNOWN'	Instrument SN
+HWREV	0	Hardware Revision
+SERIALP	'Normal'	Serial Phasing
+SERIALSP	'Normal'	Serial Split
+SERIALS	2098	Serial Size,Pixels
+PARALP	'Normal'	Parallel Phasing
+PARALSP	'Normal'	Parallel Split
+PARALS	2052	Parallel Size,Pixels
+PARDLY	100	Parallel Shift Delay, ns
+NPORTS	'1'	Number of Ports
+SHUTDLY	80	Shutter Close Delay, ms
+GAIN	1.3	SI Detector gain (e-/ADU)
+RDNOISE	3.63	SI Detector read noise (e-)
+CCDMODE	'UNKNOWN'	CCD Readout Mode
+FIBER	'4-legged'	Fiber Bundle Used
+ATM_PRES	'UNKNOWN'	Atmospheric Pressure (mbar)
+DETECTOR	'SI850'	Detector Name
+SPECPRES	0.00173	spectrograph pressure (mbars)
+PUMPPRES	0.0016	vacuum pump pressure (mbars)
+SPECHMID	'UNKNOWN'	Spectrograph Room Humidity (%)
+PUMPVALV	True	Pump valve open?
+VENTVALV	False	Vent valve open?
+PUMPON	True	Vacuum pump on?
+TEMPA1	25.095882727	Echelle Side Temperature (C)
+TEMPA2	25.1027373129	Echelle Top Temperature (C)
+TEMPA3	25.1479491702	Optical Bench Temperature (C)
+TEMPA4	25.0373584328	Air in vacuum Temperature (C)
+TEMPB1	27.7870600443	Iodine Cell Temperature (C)
+TEMPB2	25.5290208538	Input Optics Feed Temperature (C)
+TEMPB3	21.1194993912	CCD Water Supply Temperature (C)
+TEMPB4	23.343295054	CCD Water Return Temperature (C)
+TEMPC1	25.1761475171	Vacuum Input Window Temperature (C)
+TEMPC2	26.9997826123	CCD Shutter Temperature (C)
+TEMPC3	25.3717409912	CCD Mount Temperature (C)
+TEMPC4	25.4047782067	Camera (CCD Side) Temperature (C)
+TEMPD1	25.1635849598	Top of grism Temperature (C)
+TEMPD2	25.166411511	CCD invar table leg Temperature (C)
+TEMPD3	25.1897544016	CCD housing Temperature (C)
+TEMPD4	'UNKNOWN'	Vacuum input port Temperature (C)
+TEMPE01	21.1013	Air top South corner Temperature (C)
+TEMPE02	23.0903	Optical table under I2 cell Temperature (C)
+TEMPE03	'NaN'	HVAC return Temperature (C)
+TEMPE04	24.998	Air inside box left Temperature (C)
+TEMPE05	18.651	Air inside box right Temperature (C)
+TEMPE06	25.146	Air under enclosure Temperature (C)
+TEMPE07	19.507	Under invar table Temperature (C)
+TEMPE08	'NaN'	Air top West corner Temperature (C)
+TEMPE09	24.998	Collimator Mount Temperature (C)
+TEMPE10	19.332	Collimator Optic Temperature (C)
+TEMPE11	25.216	-- Temperature (C)
+TEMPE12	18.682	-- Temperature (C)
+ENCSETP	25.0	Thermal enclosure set point (C)
+I2TEMPA	55.0	Iodine Cell Actual Temperature (C)
+I2TEMPS	55.0	Iodine Cell Set Temperature (C)
+I2POSAF	3.0	Iodine Stage Actual Position (mm)
+I2POSAS	'in'	Iodine Stage Actual Position [string]
+I2POSSS	'in'	Iodine Stage Set Position [string]
+SFOCPOS	'UNKNOWN'	KiwiSpec Focus Stage Position
+EXPMETER	True	Exposure meter powered?
+LEDLAMP	False	LED lamp powered?
+XFIBER1	295.0574	X position of fiber on FAU
+YFIBER1	222.8139	Y position of fiber on FAU
+XFIBER2	410.0	X position of fiber on FAU
+YFIBER2	200.0	Y position of fiber on FAU
+XFIBER3	335.0	X position of fiber on FAU
+YFIBER3	251.0	Y position of fiber on FAU
+XFIBER4	254.8501	X position of fiber on FAU
+YFIBER4	264.2909	Y position of fiber on FAU
+MOONRA	106.5174420389161	Moon RA (J2000 deg)
+MOONDEC	19.46681833142053	Moon Dec (J2000 deg)
+MOONPHAS	0.532013053894043	Moon Phase (Fraction)
+LST	'23 57 37.855'	Local Sidereal Time
+OBJECT1	'HD217014'	Object name
+FAUSTAT1	'ACQUIRING'	State of the FAU at start of exposure
+TELRA1	344.3712291666667	Telescope RA (J2000 deg)
+TELDEC1	20.76828055555556	Telescope Dec (J2000 deg)
+RA1	344.3665905	Solved RA (J2000 deg)
+DEC1	20.76883	Solved Dec (J2000 deg)
+TARGRA1	344.3665905	Target RA (J2000 deg)
+TARGDEC1	20.76883	Target Dec (J2000 deg)
+ALT1	66.02697449109986	Telescope altitude (deg)
+AZ1	242.6609761545302	Telescope azimuth (deg E of N)
+AIRMASS1	1.094407000215669	airmass (plane approximation)
+HOURANG1	1.002333355063048	Hour angle
+PMRA1	0.0	Target Proper Motion in RA (mas/yr)
+PMDEC1	0.0	Target Proper Motion in DEC (mas/yr)
+PARLAX1	0.0	Target Parallax (mas)
+RV1	0.0	Target RV (km/s)
+FLUXMID1	'UNKNOWN'	Flux-weighted mid exposure time (JD_UTC)
+PMODEL1	'T1.Port2.PXP'	Pointing Model File
+FOCPOS1	19704.0	Focus Position (microns)
+DEFOCUS1	0.0	Intentional defocus (mm)
+ROTPOS1	207.017	Mechanical rotator position (degrees)
+ROTOFF1	317.94	Mechanical rotator offset (degrees)
+PARANG1	57.29197697998925	Parallactic Angle (degrees)
+SKYPA1	168.2149769799893	Position angle on the sky (degrees E of N)
+PORT1	2	Selected port on the telescope
+OTAFAN1	'False'	OTA Fans on?
+M1TEMP1	15.6	Primary Mirror Temp (C)
+M2TEMP1	13.1	Secondary Mirror Temp (C)
+M3TEMP1	'UNKNOWN'	Tertiary Mirror Temp (C)
+AMBTEMP1	13.0	Ambient Temp (C)
+BCKTEMP1	14.5	Backplate Temp (C)
+MOONDIS1	110.542197452635	Distance between pointing and moon (deg)
+OBJECT2	'HD217014'	Object name
+FAUSTAT2	'INACTIVE'	State of the FAU at start of exposure
+TELRA2	359.0749583333333	Telescope RA (J2000 deg)
+TELDEC2	76.59650277777777	Telescope Dec (J2000 deg)
+RA2	344.3665905	Solved RA (J2000 deg)
+DEC2	20.76883	Solved Dec (J2000 deg)
+TARGRA2	344.3665905	Target RA (J2000 deg)
+TARGDEC2	20.76883	Target Dec (J2000 deg)
+ALT2	45.00047192256374	Telescope altitude (deg)
+AZ2	359.9616801713016	Telescope azimuth (deg E of N)
+AIRMASS2	1.414201914201971	airmass (plane approximation)
+HOURANG2	1.002559233544726	Hour angle
+PMRA2	0.0	Target Proper Motion in RA (mas/yr)
+PMDEC2	0.0	Target Proper Motion in DEC (mas/yr)
+PARLAX2	0.0	Target Parallax (mas)
+RV2	0.0	Target RV (km/s)
+FLUXMID2	'UNKNOWN'	Flux-weighted mid exposure time (JD_UTC)
+PMODEL2	'T2.Port1.PXP'	Pointing Model File
+FOCPOS2	2290.0	Focus Position (microns)
+DEFOCUS2	-0.001	Intentional defocus (mm)
+ROTPOS2	294.724	Mechanical rotator position (degrees)
+ROTOFF2	201.51	Mechanical rotator offset (degrees)
+PARANG2	179.8589114381468	Parallactic Angle (degrees)
+SKYPA2	86.64491143814678	Position angle on the sky (degrees E of N)
+PORT2	1	Selected port on the telescope
+OTAFAN2	'False'	OTA Fans on?
+M1TEMP2	15.9	Primary Mirror Temp (C)
+M2TEMP2	13.8	Secondary Mirror Temp (C)
+M3TEMP2	15.1	Tertiary Mirror Temp (C)
+AMBTEMP2	13.3	Ambient Temp (C)
+BCKTEMP2	14.8	Backplate Temp (C)
+MOONDIS2	75.00874103212158	Distance between pointing and moon (deg)
+OBJECT3	'HD217014'	Object name
+FAUSTAT3	'ACQUIRING'	State of the FAU at start of exposure
+TELRA3	344.3666	Telescope RA (J2000 deg)
+TELDEC3	20.76884166666667	Telescope Dec (J2000 deg)
+RA3	344.3665905	Solved RA (J2000 deg)
+DEC3	20.76883	Solved Dec (J2000 deg)
+TARGRA3	344.3665905	Target RA (J2000 deg)
+TARGDEC3	20.76883	Target Dec (J2000 deg)
+ALT3	72.90541303573671	Telescope altitude (deg)
+AZ3	234.3686954954726	Telescope azimuth (deg E of N)
+AIRMASS3	1.046221227220571	airmass (plane approximation)
+HOURANG3	1.002801782525804	Hour angle
+PMRA3	0.0	Target Proper Motion in RA (mas/yr)
+PMDEC3	0.0	Target Proper Motion in DEC (mas/yr)
+PARLAX3	0.0	Target Parallax (mas)
+RV3	0.0	Target RV (km/s)
+FLUXMID3	'UNKNOWN'	Flux-weighted mid exposure time (JD_UTC)
+PMODEL3	'T3.Port1.PXP'	Pointing Model File
+FOCPOS3	17596.0	Focus Position (microns)
+DEFOCUS3	0.0	Intentional defocus (mm)
+ROTPOS3	79.946	Mechanical rotator position (degrees)
+ROTOFF3	28.89	Mechanical rotator offset (degrees)
+PARANG3	47.75343079319639	Parallactic Angle (degrees)
+SKYPA3	-3.302569206803611	Position angle on the sky (degrees E of N)
+PORT3	1	Selected port on the telescope
+OTAFAN3	'False'	OTA Fans on?
+M1TEMP3	15.8	Primary Mirror Temp (C)
+M2TEMP3	12.7	Secondary Mirror Temp (C)
+M3TEMP3	'UNKNOWN'	Tertiary Mirror Temp (C)
+AMBTEMP3	12.5	Ambient Temp (C)
+BCKTEMP3	14.6	Backplate Temp (C)
+MOONDIS3	110.5455940041831	Distance between pointing and moon (deg)
+OBJECT4	'HD217014'	Object name
+FAUSTAT4	'ACQUIRING'	State of the FAU at start of exposure
+TELRA4	344.3665666666666	Telescope RA (J2000 deg)
+TELDEC4	20.768825	Telescope Dec (J2000 deg)
+RA4	344.3665905	Solved RA (J2000 deg)
+DEC4	20.76883	Solved Dec (J2000 deg)
+TARGRA4	344.3665905	Target RA (J2000 deg)
+TARGDEC4	20.76883	Target Dec (J2000 deg)
+ALT4	72.90380875391035	Telescope altitude (deg)
+AZ4	234.3735656367312	Telescope azimuth (deg E of N)
+AIRMASS4	1.046230236749776	airmass (plane approximation)
+HOURANG4	1.002834903597627	Hour angle
+PMRA4	0.0	Target Proper Motion in RA (mas/yr)
+PMDEC4	0.0	Target Proper Motion in DEC (mas/yr)
+PARLAX4	0.0	Target Parallax (mas)
+RV4	0.0	Target RV (km/s)
+FLUXMID4	'UNKNOWN'	Flux-weighted mid exposure time (JD_UTC)
+PMODEL4	'T4.Port2.PXP'	Pointing Model File
+FOCPOS4	21040.0	Focus Position (microns)
+DEFOCUS4	0.0	Intentional defocus (mm)
+ROTPOS4	146.919	Mechanical rotator position (degrees)
+ROTOFF4	275.13	Mechanical rotator offset (degrees)
+PARANG4	47.7585782653892	Parallactic Angle (degrees)
+SKYPA4	175.9695782653892	Position angle on the sky (degrees E of N)
+PORT4	2	Selected port on the telescope
+OTAFAN4	'False'	OTA Fans on?
+M1TEMP4	14.9	Primary Mirror Temp (C)
+M2TEMP4	13.2	Secondary Mirror Temp (C)
+M3TEMP4	15.0	Tertiary Mirror Temp (C)
+AMBTEMP4	13.8	Ambient Temp (C)
+BCKTEMP4	14.6	Backplate Temp (C)
+MOONDIS4	110.545629286315	Distance between pointing and moon (deg)
+WJD	'2017-10-12 05:56:11.285000'	Last update of weather (UTC)
+RAIN	0.0	Current Rain since UT 00:00 (mm)
+TOTRAIN	749.1	Total yearly rain (mm)
+OUTTEMP	15.3	Outside Temperature (C)
+MCLOUD	-48.9	Mearth Cloud Sensor (C)
+HCLOUD	-40.5	HAT Cloud Sensor (C)
+ACLOUD	-34.3	Aurora Cloud Sensor (C)
+MINCLOUD	-38.4	MINERVA Cloud Sensor (C)
+DEWPOINT	4.6	Dewpoint (C)
+WINDSPD	7.0	Wind Speed (mph)
+WINDGUST	10.0	Wind Gust Speed (mph)
+WINDIR	233.0	Wind Direction (Deg E of N)
+PRESSURE	1014.2	Outside Pressure (mbar)
+SUNALT	-60.4408289088739	Sun Altitude (deg)
+AQSOFTV1	'7'	Aqawan software version number
+AQSHUT11	'OPEN'	Aqawan shutter 1 state
+AQSHUT21	'OPEN'	Aqawan shutter 2 state
+INHUMID1	13.2	Humidity inside enclosure
+DOOR11	'CLOSED'	Door 1 into aqawan state
+DOOR21	'CLOSED'	Door 2 into aqawan state
+PANELDR1	'CLOSED'	Aqawan control panel door state
+HRTBEAT1	52	Heartbeat timer
+AQPACUP1	'14739645'	PAC uptime (seconds)
+AQFAULT1	'FALSE'	Aqawan fault present?
+AQERROR1	'TRUE'	Aqawan error present?
+PANLTMP1	106.1	Aqawan control panel exhaust temp (C)
+AQTEMP1	12.7	Enclosure temperature (C)
+AQEXTMP1	106.1	Enclosure exhaust temperature (C)
+AQINTMP1	106.0	Enclosure intake temperature (C)
+AQLITON1	'FALSE'	Aqawan lights on?
+AQSOFTV2	'7'	Aqawan software version number
+AQSHUT12	'OPEN'	Aqawan shutter 1 state
+AQSHUT22	'OPEN'	Aqawan shutter 2 state
+INHUMID2	58.4	Humidity inside enclosure
+DOOR12	'CLOSED'	Door 1 into aqawan state
+DOOR22	'CLOSED'	Door 2 into aqawan state
+PANELDR2	'CLOSED'	Aqawan control panel door state
+HRTBEAT2	52	Heartbeat timer
+AQPACUP2	'14739676'	PAC uptime (seconds)
+AQFAULT2	'TRUE'	Aqawan fault present?
+AQERROR2	'TRUE'	Aqawan error present?
+PANLTMP2	15.6	Aqawan control panel exhaust temp (C)
+AQTEMP2	14.1	Enclosure temperature (C)
+AQEXTMP2	14.2	Enclosure exhaust temperature (C)
+AQINTMP2	14.4	Enclosure intake temperature (C)
+AQLITON2	'FALSE'	Aqawan lights on?

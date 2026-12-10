@@ -1222,7 +1222,7 @@ class RequestApi:
                                     "enclosure": enc.name,
                                     # The night the frame was written
                                     # under: the site's one rule.
-                                    "night": f"{view.night_rule.date(t):%Y%m%d}",
+                                    "night": f"{view.night_rule.label_date(t):%Y%m%d}",
                                     "telescope": o["telescope"],
                                     "group": entry["id"],
                                     "request": r["id"],

@@ -133,7 +133,13 @@ def fau_flux(
             wsum += part * (lo + hi) / 2
             covered += hi - lo
             used += 1
-        per[tel] = {"counts": counts, "frames": used, "coverage": min(1.0, covered / span)}
+        per[tel] = {
+            "counts": counts,
+            "frames": used,
+            "coverage": min(1.0, covered / span),
+            # This telescope's own flux-weighted midpoint (Unix s; FLUXMIDn).
+            "midpoint": wsum / counts if counts > 0 else None,
+        }
         total += counts
         weighted += wsum
     return FluxResult(total, weighted / total if total > 0 else None, per)

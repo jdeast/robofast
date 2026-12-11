@@ -55,7 +55,7 @@ nothing reads them back into a command.
 - `pointmodel build` leaves acquisition samples out unless
   `--source acquisition` is given.
 
-`python -m robofast.acqpointing fit --samples FILE...` compares, per
+`python -m robofast.acqpointing fit --latitude LAT --samples FILE...` compares, per
 telescope and port, the rms and leave-one-out rms of:
 
 - a **constant** alt/az offset;

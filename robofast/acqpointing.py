@@ -37,8 +37,9 @@ added to the commanded position for the fiber to land on the target,
 including a ``pointing_offset`` the guider already put on.
 
     python -m robofast.acqpointing backfill --guider-log guider-t4.log \\
-        --seq-log seq-aqawan2.log --telescope t4 [--out samples.jsonl]
-    python -m robofast.acqpointing fit --samples samples.jsonl [--telescope t4]
+        --seq-log seq-aqawan2.log --telescope t4 --latitude LAT --longitude LON \\
+        [--out samples.jsonl]
+    python -m robofast.acqpointing fit --samples samples.jsonl --latitude LAT [--telescope t4]
 """
 
 from __future__ import annotations
@@ -58,7 +59,7 @@ from typing import Any
 
 import numpy as np
 
-from robofast.pointing import altaz_to_hadec, basis, hadec_to_altaz
+from robofast.pointing import basis, hadec_to_altaz
 from robofast.pointmodel import Sample
 
 __all__ = [
@@ -69,10 +70,6 @@ __all__ = [
     "sample_from_guider",
     "usable",
 ]
-
-#: MINERVA (legacy site config); every function takes its own.
-LATITUDE = 31.680407
-LONGITUDE = -110.878977
 
 
 def gmst_deg(t: datetime) -> float:
@@ -101,7 +98,10 @@ def sample_from_guider(
     move = d.get("correction")
     if not move or d.get("correction_units") != "arcsec" or "ha" not in sp or "ra" not in sp:
         return None
-    lat = float(sp.get("lat", latitude if latitude is not None else LATITUDE))
+    lat = sp.get("lat", latitude)
+    if lat is None:
+        return None
+    lat = float(lat)
     lst = (float(sp["ra"]) + float(sp["ha"])) * 15.0 % 360.0
     target = d.get("target_radec")
     if target:
@@ -164,13 +164,18 @@ def _altaz(ra: float, dec: float, lst: float, lat: float) -> tuple[float, float]
 
 
 def points_from_samples(
-    samples: Iterable[Sample], *, latitude: float = LATITUDE
+    samples: Iterable[Sample], *, latitude: float | None = None
 ) -> list[AcqPoint]:
+    """The samples' corrections in alt/az. ``latitude`` (deg) for samples
+    whose sky PA does not carry it."""
     out = []
     for s in samples:
         extra = getattr(s, "extra", None) or {}
         sp = extra.get("sky_pa") or {}
-        lat = float(sp.get("lat", latitude))
+        lat = sp.get("lat", latitude)
+        if lat is None:
+            raise ValueError(f"{s.when}: no latitude (pass latitude=)")
+        lat = float(lat)
         maz, malt = _altaz(s.mount_ra, s.mount_dec, s.lst, lat)
         taz, talt = _altaz(s.true_ra, s.true_dec, s.lst, lat)
         daz = ((maz - taz + 180.0) % 360.0 - 180.0) * 3600.0 * math.cos(math.radians(talt))
@@ -303,7 +308,7 @@ def _select_terms(pts: Sequence[AcqPoint], y: np.ndarray, latitude: float) -> li
     return terms
 
 
-def compare(pts: Sequence[AcqPoint], *, latitude: float = LATITUDE) -> dict[str, Any]:
+def compare(pts: Sequence[AcqPoint], *, latitude: float) -> dict[str, Any]:
     """Every model's fit to ``pts`` (one telescope and port)."""
     kept, rejected = _robust(list(pts))
     res: dict[str, Any] = {"n": len(pts), "used": len(kept), "rejected": len(rejected)}
@@ -394,9 +399,9 @@ def parse_logs(
     seq_logs: Sequence[str | Path],
     telescope: str,
     *,
+    latitude: float,
+    longitude: float,
     utc_offset_h: float = -7.0,
-    latitude: float = LATITUDE,
-    longitude: float = LONGITUDE,
     port: str | None = "fau",
 ) -> list[Sample]:
     """Samples from a guider's log and its sequencer's timeline (read only).
@@ -562,14 +567,14 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--seq-log", action="append", required=True)
     b.add_argument("--telescope", required=True)
     b.add_argument("--utc-offset", type=float, default=-7.0, help="log time zone (h)")
-    b.add_argument("--latitude", type=float, default=LATITUDE)
-    b.add_argument("--longitude", type=float, default=LONGITUDE)
+    b.add_argument("--latitude", type=float, required=True, help="site latitude (deg)")
+    b.add_argument("--longitude", type=float, required=True, help="site longitude (deg, east +)")
     b.add_argument("--out", help="append the samples to this JSONL (default: stdout)")
     b.add_argument("--fit", action="store_true", help="also fit and print the comparison")
     f = sub.add_parser("fit", help="compare the models on acquisition samples (JSONL)")
     f.add_argument("--samples", required=True, action="append")
     f.add_argument("--telescope")
-    f.add_argument("--latitude", type=float, default=LATITUDE)
+    f.add_argument("--latitude", type=float, required=True, help="site latitude (deg)")
     f.add_argument("--all", action="store_true", help="also acquisitions that never guided")
     a = p.parse_args(argv)
     if a.cmd == "backfill":
@@ -589,7 +594,8 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(lines))
         if a.fit:
             good = [s for s in samples if usable(s)]
-            print(json.dumps(compare(points_from_samples(good), latitude=a.latitude), indent=1))
+            pts = points_from_samples(good, latitude=a.latitude)
+            print(json.dumps(compare(pts, latitude=a.latitude), indent=1))
         return 0
     samples = [s for path in a.samples for s in _read_samples(path, a.telescope)]
     if not a.all:
@@ -598,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
     for s in samples:
         by.setdefault((s.telescope, s.port), []).append(s)
     report = {
-        f"{t}/{port}": compare(points_from_samples(ss), latitude=a.latitude)
+        f"{t}/{port}": compare(points_from_samples(ss, latitude=a.latitude), latitude=a.latitude)
         for (t, port), ss in sorted(by.items(), key=lambda kv: (kv[0][0], str(kv[0][1])))
     }
     print(json.dumps(report, indent=1))

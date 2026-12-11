@@ -1,3 +1,4 @@
+# ruff: noqa: E501  (verbatim log lines)
 """Acquisition pointing samples (robofast.acqpointing): the sample from the
 guider's dict, the model comparison, the log back-fill."""
 
@@ -21,6 +22,7 @@ from robofast.pointing import basis
 from robofast.pointmodel import Sample, SampleLog
 
 LAT = 31.68
+LON = -110.9
 
 
 def _points(n, fn, *, seed=1, noise=1.0, rotator=True):
@@ -178,7 +180,7 @@ def test_back_fill_from_the_logs(tmp_path, capsys):
     g, q = tmp_path / "guider-t2.log", tmp_path / "seq.log"
     g.write_text(GUIDER_LOG)
     q.write_text(SEQ_LOG)
-    ss = parse_logs(g, [q], "t2")
+    ss = parse_logs(g, [q], "t2", latitude=LAT, longitude=LON)
     # The first acquisition predates the live sky PA: not taken.
     assert [s.when for s in ss] == ["2026-12-11T05:13:49+00:00", "2026-12-11T05:30:05+00:00"]
     a, b = ss
@@ -191,9 +193,9 @@ def test_back_fill_from_the_logs(tmp_path, capsys):
     assert abs(a.mount_ra - (75.0 - 234.9 / 3600.0 / math.cos(math.radians(30.0)))) < 1e-9
     out = tmp_path / "s.jsonl"
     assert main(["backfill", "--guider-log", str(g), "--seq-log", str(q), "--telescope", "t2",
-                 "--out", str(out)]) == 0  # fmt: skip
+                 "--latitude", str(LAT), "--longitude", str(LON), "--out", str(out)]) == 0  # fmt: skip
     assert len(out.read_text().splitlines()) == 2
-    assert main(["fit", "--samples", str(out)]) == 0
+    assert main(["fit", "--samples", str(out), "--latitude", str(LAT)]) == 0
     rep = json.loads(capsys.readouterr().out)
     assert rep["t2/fau"]["n"] == 1 and rep["t2/fau"]["note"] == "too few samples"
 

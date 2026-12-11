@@ -803,3 +803,23 @@ async def test_example_config_runs(tmp_path):
         assert await svc.guider.wait_state(("guiding", "failed"), 20) == "guiding"
     finally:
         await svc.stop()
+
+
+async def test_regression_20261211_live_mount_calibration_is_asked_before_each_move():
+    # onsky1210: a fixed mount matrix is wrong once an alt-az field turns
+    # (T4 spiralled out at HIP111802); the guider now asks a source of the
+    # calibration of the moment (robofast.guider.skypa) before every move.
+    clock = VirtualClock()
+    g, _ = _rig(clock, star=(380.0, 200.0), mount=True, config={"capture_radius": 5.0})
+    good = g.mount_cal
+    g.mount_cal = Calibration("mount", "fau", (-good.m).tolist())  # stale: would diverge
+    asked = []
+
+    async def source():
+        asked.append(clock.now())
+        return good
+
+    g.mount_cal_source = source
+    await _guide_for(g, clock, 1.0)
+    assert asked and g.state == "guiding"
+    assert "not_converging" not in [a.kind for a in g.alarms]

@@ -307,6 +307,10 @@ class Guider:
         self.tt_cal = tt_cal
         self.mount = mount
         self.mount_cal = mount_cal
+        #: Optional ``async () -> Calibration | None``: the mount calibration
+        #: of the moment (alt-az field rotation: robofast.guider.skypa),
+        #: asked before every acquisition move.
+        self.mount_cal_source: Any = None
         self.offloader = offloader
         self.backlight = backlight
         self.clock = clock or RealClock()
@@ -717,6 +721,10 @@ class Guider:
             if self.mount is None or self.mount_cal is None or c.mode != "closed":
                 self.reason = f"star {dist:.1f} px from the target and no calibrated mount"
                 return None
+            if self.mount_cal_source is not None:
+                live = await self.mount_cal_source()
+                if live is not None:
+                    self.mount_cal = live
             move = self.mount_cal.to_device(off)
             log.info("acquire %d: star %.1f px away; mount %.2f, %.2f", i, dist, move[0], move[1])
             await self.mount.move_by(float(move[0]), float(move[1]))
@@ -757,6 +765,7 @@ class Guider:
             last_t = frame.t_end
             u = np.zeros(2)
             latency = processing = math.nan
+            cal = self.fine_cal  # the mount's may be refreshed (field rotation)
             if c.mode == "closed" and cal is not None:
                 u = self.controller.update((m.x, m.y), dt)
                 d = cal.to_device(u)

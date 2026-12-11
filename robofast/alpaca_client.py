@@ -245,11 +245,21 @@ class AlpacaDevice:
         self._ctid = itertools.count(1)
         # trust_env=False: never route device traffic through an HTTP proxy
         # picked up from the environment. ``transport`` is for tests.
-        self._http = httpx.AsyncClient(
+        self._http_kw = dict(
             base_url=f"http://{address}/api/v1/{self.device_type}/{number}/",
             trust_env=False,
             transport=transport,
         )
+        self._http = httpx.AsyncClient(**self._http_kw)
+
+    def _client(self) -> httpx.AsyncClient:
+        """The HTTP client, made again after :meth:`aclose` (a closed device
+        can be reopened: the guider's ``POST /reconnect`` closes the camera
+        and opens it again; onsky1210 every reconnect failed "Cannot send a
+        request, as the client has been closed")."""
+        if self._http.is_closed:
+            self._http = httpx.AsyncClient(**self._http_kw)
+        return self._http
 
     def _next_ctid(self) -> int:
         n = next(self._ctid)
@@ -264,9 +274,9 @@ class AlpacaDevice:
         what = f"{self.label} {verb} {member}"
         try:
             if verb == "GET":
-                r = await isolated(self._http.get(member.lower(), params=args, timeout=timeout))
+                r = await isolated(self._client().get(member.lower(), params=args, timeout=timeout))
             else:
-                r = await isolated(self._http.put(member.lower(), data=args, timeout=timeout))
+                r = await isolated(self._client().put(member.lower(), data=args, timeout=timeout))
         except httpx.TimeoutException as exc:
             raise DeviceTimeout(f"{what}: no answer within {timeout} s") from exc
         except httpx.TransportError as exc:
@@ -294,7 +304,7 @@ class AlpacaDevice:
         what = f"{self.label} GET ImageArray"
 
         async def fetch() -> tuple[httpx.Response, str, bytearray | bytes]:
-            async with self._http.stream(
+            async with self._client().stream(
                 "GET", "imagearray", params=args, headers={"Accept": accept}, timeout=timeout
             ) as r:
                 ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()

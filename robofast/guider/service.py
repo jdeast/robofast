@@ -215,6 +215,13 @@ class GuiderServiceConfig:
     flux_report: dict[str, Any] | None = None
     #: Log every guide frame to a file (:class:`~robofast.guider.guide_log.GuideLogConfig`).
     guide_log: dict[str, Any] | None = None
+    #: The mount calibration from the live sky PA (an alt-az port whose
+    #: field turns: :mod:`robofast.guider.skypa`): ``{"rotator_offset":
+    #: degrees (legacy ROTATOROFFSET of this port), "plate_scale"?:
+    #: arcsec/px (default guide.plate_scale), "address"?: the Alpaca
+    #: server (default mount.address), "refresh"?: s (default 30)}``.
+    #: Replaces any stored mount calibration.
+    sky_pa: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> GuiderServiceConfig:
@@ -418,6 +425,8 @@ class GuiderService:
         self._server: asyncio.Server | None = None
         self._writers: set[asyncio.StreamWriter] = set()
         self._busy: str | None = None
+        self.sky_pa: Any = None
+        self._sky_pa_task: asyncio.Task[None] | None = None
 
     def _load_calibrations(self) -> None:
         g = self.guider
@@ -497,6 +506,7 @@ class GuiderService:
         for dev in (p.tiptilt, p.mount):
             if dev is not None:
                 await dev.open()
+        await self._start_sky_pa()
         self._server = await asyncio.start_server(self._connection, self.host, self.port)
         self.port = self._server.sockets[0].getsockname()[1]
         if self.flux_reporter is not None:
@@ -504,6 +514,45 @@ class GuiderService:
         if self.guide_log is not None:
             self.guide_log.start()
         return self
+
+    async def _start_sky_pa(self) -> None:
+        sp = self.config.sky_pa
+        if not sp or self.parts.mount is None:
+            return
+        from robofast.alpaca_client import AlpacaDevice
+        from robofast.guider.skypa import LiveSkyPA
+
+        address = sp.get("address") or (self.config.mount or {}).get("address")
+        ps = sp.get("plate_scale") or self.guider.config.plate_scale
+        if not address or not ps:
+            log.error("sky_pa: needs an address and a plate scale; not used")
+            return
+        live = LiveSkyPA(
+            AlpacaDevice(str(address), "telescope", 0),
+            AlpacaDevice(str(address), "rotator", 0),
+            rotator_offset=float(sp["rotator_offset"]),
+            plate_scale=float(ps),
+            device=self.parts.mount.name,
+            port=self.config.port,
+        )
+        await live.open()
+        self.sky_pa = live
+        g = self.guider
+        g.mount_cal_source = live.calibration
+        cal = await live.calibration()
+        if cal is not None:
+            g.mount_cal = cal
+            log.info("sky_pa: %s", cal.notes)
+        refresh = float(sp.get("refresh", 30.0))
+
+        async def keep() -> None:
+            while True:
+                await asyncio.sleep(refresh)
+                c = await live.calibration()
+                if c is not None:
+                    g.mount_cal = c
+
+        self._sky_pa_task = asyncio.create_task(keep())
 
     async def reconnect_camera(self) -> None:
         """Stop guiding, close the camera and open it again (``POST
@@ -528,6 +577,14 @@ class GuiderService:
     async def stop(self) -> None:
         with contextlib.suppress(Exception):
             await self.guider.stop("service stopping")
+        if self._sky_pa_task is not None:
+            self._sky_pa_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._sky_pa_task
+        if self.sky_pa is not None:
+            for dev in (self.sky_pa.telescope, self.sky_pa.rotator):
+                with contextlib.suppress(Exception):
+                    await dev.aclose()
         if self.flux_reporter is not None:
             await self.flux_reporter.stop()
         if self.guide_log is not None:

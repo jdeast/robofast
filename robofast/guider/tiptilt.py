@@ -654,7 +654,16 @@ class MountOffset(_Tally):
         self.sent: list[tuple[float, float]] = []
 
     async def open(self) -> None:
-        pass
+        # Connect this client: an Alpaca server may track Connected per
+        # ClientID (robofast's pwi_server does), and refuses Action and
+        # PulseGuide from a client that never connected (onsky1210: every
+        # guider failed "Action: not connected" on its first correction).
+        connect = getattr(self.driver, "connect", None)
+        if connect is not None:
+            try:
+                await connect(timeout=self.timeout)
+            except Exception as exc:  # not fatal: a move retries through the driver
+                log.warning("%s: connect: %s: %s", self.name, type(exc).__name__, exc)
 
     async def close(self) -> None:
         aclose = getattr(self.driver, "aclose", None)

@@ -484,10 +484,13 @@ async def test_service_end_to_end(tmp_path):
             # A target's exposure lasts one /start (onsky 2026-12-11): the
             # next start without one is back at the default (POST /exposure).
             await remote.start(dec=20.0, exposure=0.03)
-            assert svc.guider.config.exposure == 0.03
+            # Acquired with it too (onsky 2026-12-11: HIP28035 acquired at
+            # the 5 s acq_exposure though its exposure was 15 s).
+            assert svc.guider.config.exposure == svc.guider.config.acq_exposure == 0.03
             assert await remote.stop("next target")
             await remote.start(dec=20.0)
             assert svc.guider.config.exposure == 0.02
+            assert svc.guider.config.acq_exposure == 0.05  # the config's
     finally:
         await remote.stop("teardown")
         await svc.stop()

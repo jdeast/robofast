@@ -4347,6 +4347,13 @@ class Sequencer:
             session.stopped(why)
             if guiding and unit.guider is not None:
                 await unit.guider.stop("manual control ended")  # bounded, never raises
+            # The session's grants end with it, not with the generation
+            # (onsky 2026-12-10: revoked only at the next sequencer stop).
+            for g in (mtel, mcam):
+                if not g.revoked:
+                    g.revoke(f"manual control ended ({why})")
+                if g in state.extra_grants:
+                    state.extra_grants.remove(g)
             self._event("manual_end", gen=state.gen, telescope=unit.name, why=why)
 
     async def _manual_command(

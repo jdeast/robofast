@@ -236,6 +236,14 @@ async def test_manual_control_end_to_end_and_weather_preempts_it(make_rig, tmp_p
         r = await manual(op="release", reason="done")
         assert r.status_code == 200, r.text
         await wait_until(lambda: rig.exposing(0), 10, what="t1 robotic again")
+        # The session's grants ended with it (onsky 2026-12-10: they lived on
+        # until the generation ended).
+        ended = [
+            e
+            for e in rig.timeline.events("grant_revoked")
+            if "/manual:" in e.source and "manual control ended" in e.detail["reason"]
+        ]
+        assert {e.detail["device"] for e in ended} >= {"t1.telescope", "t1.camera"}
         assert "t1" not in (read_holds(tmp_path / "control") or {}).get("holds", {})
         audit = [
             json.loads(x)

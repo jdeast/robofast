@@ -37,11 +37,14 @@ catches its own errors (a device error, a timeout, a refused slew, a bug):
 it aborts its exposure and parks (bounded), then backs off for
 ``error_backoff`` while the others keep observing, and after
 ``max_consecutive_errors`` in a row it gives up for the night (an alarm) and
-the rest carry on. Only when no telescope is left working does the
-generation end, so the lease is released and the enclosure closes; a
-telescope still waiting out a backoff then waits a full ``error_backoff``
-with the enclosure closed before the next lease (so a dead camera cannot
-cycle the enclosure open and shut). The night ends when every telescope has
+the rest carry on. A telescope waiting out its backoff keeps the
+generation going (``backoff_keeps_open``, legacy: the roof stayed open);
+only when no telescope is working or backing off does the generation end,
+so the lease is released and the enclosure closes. A dead camera cannot
+cycle the enclosure open and shut: it gives up. With ``backoff_keeps_open``
+false the generation ends when none is working, and a telescope still
+waiting out a backoff then waits a full ``error_backoff`` with the
+enclosure closed before the next lease. The night ends when every telescope has
 finished its plan or given up.
 
 **What a telescope cannot do is not its error.** An observation that needs
@@ -844,6 +847,12 @@ class SequencerConfig:
     #: the module doc).
     error_backoff: float = 300.0
     max_consecutive_errors: int = 3
+    #: A telescope waiting out its backoff keeps the generation, and so the
+    #: enclosure, open (legacy: the roof stayed open between targets; onsky
+    #: 2026-12-10 the backoff of T1 and T2 together closed Aqawan 1). False:
+    #: when no telescope is left working the enclosure closes, and a
+    #: telescope still backing off waits a full backoff closed.
+    backoff_keeps_open: bool = True
     #: A guider that works but cannot acquire fails the target (it is
     #: skipped, no device recovery); this many different targets failing in
     #: a row count as the telescope's error (onsky1210).
@@ -854,6 +863,10 @@ class SequencerConfig:
     #: skipped (once noted); a failed focus is alarmed and the spectrum goes on
     #: at the focus it had.
     fau_autofocus: bool = True
+    #: The FAU autofocus exposes as the target's acquisition does
+    #: (``acquisition_config.exposure_time``); a target needing longer than
+    #: this is too faint to focus on quickly: skipped, the focus kept.
+    fau_autofocus_max_exptime: float = 5.0
     #: Bound on one call to the plan provider's ``next_observation``.
     plan_timeout: float = 30.0
     #: At startup, how often to re-check a predecessor's lease or retry its
@@ -1020,6 +1033,9 @@ class _Generation:
     rotators: dict[str, Grant] = field(default_factory=dict)
     #: Telescopes that left the generation in the middle of a backoff.
     backing_off: set[str] = field(default_factory=set)
+    #: Telescopes waiting out a backoff that keep the generation going
+    #: (``backoff_keeps_open``): not working, but the generation is not over.
+    waiting: set[str] = field(default_factory=set)
     errors: int = 0
     revoked: bool = False
     #: Spectra being taken, by id.
@@ -1033,9 +1049,16 @@ class _Generation:
     def closed(self) -> bool:
         return self.lease is None
 
+    def leave_working(self, telescope: str) -> None:
+        """Stop working, but stay if waiting out a backoff (``waiting``)."""
+        self.working.discard(telescope)
+        if not self.working and not self.waiting:
+            self.idle.set()
+
     def leave(self, telescope: str) -> None:
         self.working.discard(telescope)
-        if not self.working:
+        self.waiting.discard(telescope)
+        if not self.working and not self.waiting:
             self.idle.set()
 
 
@@ -2531,19 +2554,24 @@ class Sequencer:
         delay = unit.retry_at - time.monotonic()
         if delay <= 0:
             return True
-        state.leave(unit.name)
+        if self.config.backoff_keeps_open and not state.closed:
+            state.waiting.add(unit.name)  # before leaving: the generation goes on
+        state.leave_working(unit.name)
         while True:
             # An escalation ending (robofast/escalation.py) wakes it early.
             await _wait_any([state.idle, unit.rejoin], delay)
             if state.idle.is_set():
+                state.waiting.discard(unit.name)
                 if unit.active:
                     state.backing_off.add(unit.name)
                 return False
             unit.rejoin.clear()
             if not unit.active:
+                state.leave(unit.name)
                 return False
             delay = unit.retry_at - time.monotonic()
             if delay <= 0:
+                state.waiting.discard(unit.name)
                 state.working.add(unit.name)
                 return True
 
@@ -3234,6 +3262,8 @@ class Sequencer:
                     extra["pointing_sigma"] = sigma
                 if obs.guide_offset is not None:
                     extra["offset_guide"] = obs.guide_offset
+                if acq.get("exposure") is not None:
+                    extra["exposure"] = float(acq["exposure"])
                 if obs.spectrum:
                     await self._fau_autofocus(state, unit, obs)
                 try:
@@ -3884,8 +3914,20 @@ class Sequencer:
         focus = getattr(unit.guider, "autofocus", None)
         if not self.config.fau_autofocus or focus is None or unit.fau_autofocus_unconfigured:
             return
+        exptime = ((obs.spectrum or {}).get("acquisition") or {}).get("exposure")
+        limit = self.config.fau_autofocus_max_exptime
+        if exptime is not None and exptime > limit:
+            # onsky 2026-12-11: V = 10.8 (15 s) at 2 s: 0 stars at every point.
+            self._event(
+                "fau_autofocus_skipped",
+                gen=state.gen,
+                telescope=unit.name,
+                target=obs.name,
+                why=f"acquisition exposure {exptime:g} s > {limit:g} s",
+            )
+            return
         try:
-            res = await focus()
+            res = await focus() if exptime is None else await focus(target_exptime=float(exptime))
         except GuiderError as exc:
             if "no autofocus config" in str(exc):
                 unit.fau_autofocus_unconfigured = True
@@ -4347,6 +4389,13 @@ class Sequencer:
             session.stopped(why)
             if guiding and unit.guider is not None:
                 await unit.guider.stop("manual control ended")  # bounded, never raises
+            # The session's grants end with it, not with the generation
+            # (onsky 2026-12-10: revoked only at the next sequencer stop).
+            for g in (mtel, mcam):
+                if not g.revoked:
+                    g.revoke(f"manual control ended ({why})")
+                if g in state.extra_grants:
+                    state.extra_grants.remove(g)
             self._event("manual_end", gen=state.gen, telescope=unit.name, why=why)
 
     async def _manual_command(
@@ -5022,7 +5071,7 @@ class Sequencer:
         session.pulse()
         try:
             try:
-                job = await state.spectrograph.expose(**frame)
+                job = await self._expose_while_fed(state, session, frame)
             except SpectrographBusy as exc:
                 raise SpectrographBusy(str(exc)) from exc
             except SpectrographError as exc:
@@ -5079,6 +5128,44 @@ class Sequencer:
             flux_midpoint_utc=result.get("flux_midpoint_utc"),
         )
         return SpectrumFrame(str(result.get("file")), path, record)
+
+    async def _expose_while_fed(
+        self, state: _Generation, session: _Spectrum, frame: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The expose request, withdrawn if every telescope of the feed drops
+        out while it waits in the spectrograph's queue (behind the other
+        enclosure's exposure, up to ``spectrograph_queue_wait``). Before,
+        it waited on with nobody feeding it: Aqawan 1 sat idle 22 min behind
+        T4's 1800 s spectrum, then started a 1800 s job only to abort it
+        (onsky 2026-12-11). Cancelling the request closes its connection;
+        the spectrograph service then drops it from the queue."""
+        assert state.spectrograph is not None
+        req = asyncio.ensure_future(state.spectrograph.expose(**frame))
+        try:
+            while not req.done():
+                if not session.active():
+                    req.cancel()
+                    await asyncio.gather(req, return_exceptions=True)
+                    if req.cancelled():
+                        raise SpectrumFailed(
+                            f"{session.id}: every telescope of the feed dropped out"
+                            " while waiting for the spectrograph"
+                        )
+                    break  # it started just then: the job's wait aborts it
+                tick = asyncio.ensure_future(session.tick.wait())
+                try:
+                    await asyncio.wait(
+                        [req, tick],
+                        timeout=self.config.spectrum_check_interval,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    tick.cancel()
+            return req.result()
+        finally:
+            if not req.done():  # we were cancelled: withdraw it too
+                req.cancel()
+                await asyncio.gather(req, return_exceptions=True)
 
     async def _wait_spectrograph_job(
         self,

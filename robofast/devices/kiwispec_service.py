@@ -2130,8 +2130,13 @@ class KiwiSpecServer:
 
     async def _connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         self._writers.add(writer)
+        carry = b""
         try:
-            while line := await reader.readline():
+            while True:
+                line = carry if carry.endswith(b"\n") else carry + await reader.readline()
+                carry = b""
+                if not line:
+                    break
                 method, target, _ = line.decode("latin-1").split(" ", 2)
                 headers = {}
                 while (h := await reader.readline()) not in (b"\r\n", b"\n", b""):
@@ -2141,7 +2146,10 @@ class KiwiSpecServer:
                 if n > 1 << 20:
                     break
                 body = await reader.readexactly(n) if n else b""
-                status, payload = await self._respond(method, target, body)
+                answer = await self._respond_unless_gone(reader, method, target, body)
+                if answer is None:
+                    break  # the client hung up while it waited
+                status, payload, carry = answer
                 data = json.dumps(payload).encode()
                 head = (
                     f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\n"
@@ -2157,6 +2165,36 @@ class KiwiSpecServer:
         finally:
             self._writers.discard(writer)
             writer.close()
+
+    async def _respond_unless_gone(
+        self, reader: asyncio.StreamReader, method: str, target: str, body: bytes
+    ) -> tuple[int, Any, bytes] | None:
+        """:meth:`_respond`, cancelled if the client hangs up first: a
+        request waiting in the spectrograph's queue whose client has gone
+        (a sequencer that withdrew it, onsky 2026-12-11) leaves the queue
+        instead of starting a job nobody waits for. Returns None then.
+        Bytes the client sent meanwhile (a pipelined request) come back
+        with the answer."""
+        respond = asyncio.ensure_future(self._respond(method, target, body))
+        peek = asyncio.ensure_future(reader.read(1))
+        try:
+            await asyncio.wait([respond, peek], return_when=asyncio.FIRST_COMPLETED)
+            if not respond.done() and peek.done() and not peek.exception() and peek.result():
+                await respond  # more bytes, not a hang-up: answer as usual
+            if respond.done():
+                status, payload = respond.result()
+                if not peek.done():
+                    peek.cancel()
+                    await asyncio.gather(peek, return_exceptions=True)
+                gone = peek.cancelled() or peek.exception() is not None
+                return status, payload, b"" if gone else peek.result()
+            log.info("%s %s: the client hung up; request withdrawn", method, target)
+            return None
+        finally:
+            for t in (respond, peek):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(respond, peek, return_exceptions=True)
 
     async def _respond(self, method: str, target: str, body: bytes) -> tuple[int, Any]:
         k = self.kiwispec

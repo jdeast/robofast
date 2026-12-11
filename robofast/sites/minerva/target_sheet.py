@@ -103,6 +103,8 @@ KINDS = ("targets", "bstars")
 
 #: Legacy's defaults when ``seplimit`` / ``maxobs`` is blank (``mkdict``).
 DEFAULT_SEPLIMIT = 3 * 3600.0
+#: A fauexptime this short on a row with no V is the Sheet's placeholder.
+FAUEXPTIME_PLACEHOLDER = 0.01
 DEFAULT_MAXOBS = 2
 #: ``radeg`` must agree with ``ra`` x 15 to this (arcsec).
 RADEG_TOLERANCE = 1.0
@@ -546,10 +548,17 @@ def _row(cell: Callable[[str], str], spec: ListSpec, n: int) -> dict[str, Any]:
     if exptime <= 0:
         raise _Refused(f"exptime (s) {cell('exptime')}: must be > 0")
     fau = None
+    fau_placeholder = False
     if cell("fauexptime"):
         fau = _number(cell("fauexptime"), "fauexptime (s)")
         if fau <= 0:
             raise _Refused(f"fauexptime (s) {cell('fauexptime')}: must be > 0 or blank")
+        if vmag is None and fau <= FAUEXPTIME_PLACEHOLDER:
+            # Rows with no V carry fauexptime 0.01 (and exptime 60): a
+            # placeholder, not a bright star (onsky 2026-12-11: HIP34392 and
+            # HIP35191 were never found at 0.01 s; at the guider's default
+            # the same rows' stars were).
+            fau, fau_placeholder = None, True
     # Offset guiding: legacy's offsets are the target minus the guide star
     # (arcsec north, east on the sky); robofast's offset_star is the guide
     # star relative to the target.
@@ -582,6 +591,8 @@ def _row(cell: Callable[[str], str], spec: ListSpec, n: int) -> dict[str, Any]:
     note = [f"MINERVA sheet {spec.name}, row {n}"]
     if vmag is not None:
         note.append(f"V = {vmag:g}")
+    if fau_placeholder:
+        note.append(f"fauexptime {cell('fauexptime')} with no V: a placeholder, not used")
     if cell("comment"):
         note.append(cell("comment"))
     config: dict[str, Any] = {

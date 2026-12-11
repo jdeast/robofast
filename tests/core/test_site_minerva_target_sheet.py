@@ -79,6 +79,25 @@ def test_targets_tab_fields():
     load_request_groups(sl.groups)  # valid under the request model
 
 
+def test_regression_20261211_a_placeholder_fauexptime_is_not_used():
+    """onsky 2026-12-11: the Sheet's rows with no V carry fauexptime 0.01 (a
+    placeholder): acquiring at 0.01 s, T1, T2 and T4 found nothing."""
+    rows = table("targets")
+    head = rows[0]
+    v, f = head.index("vmag (Johnson V)"), head.index("fauexptime (sec)")
+    alpha = next(r for r in rows[1:] if r and r[0] == "SYN-ALPHA")
+    alpha[v], alpha[f] = "", "0.01"
+    sl = ms.convert(rows, spec("targets"), "targets.csv")
+    g = next(g for g in sl.groups if g["name"] == "SYN-ALPHA")
+    r = g["requests"][0]
+    assert "acquisition_config" not in r["configurations"][0]
+    assert "fauexptime 0.01 with no V: a placeholder" in r["observation_note"]
+    alpha[v] = "1.2"  # a real bright star keeps its exposure
+    sl = ms.convert(rows, spec("targets"), "targets.csv")
+    g = next(g for g in sl.groups if g["name"] == "SYN-ALPHA")
+    assert g["requests"][0]["configurations"][0]["acquisition_config"] == {"exposure_time": 0.01}
+
+
 def test_bad_rows_are_refused_with_row_and_reason():
     sl = ms.convert(table("targets"), spec("targets"), "targets.csv")
     refused = "\n".join(sl.refused)

@@ -1003,6 +1003,14 @@ NONCRITICAL = dict(noncritical_errors=BROKEN, errors_refresh=0.2, errors_max_age
         (AQAWAN2_ERRORS, ("DUPS_TVS", "SmokeAlarmPower", "PanelFansUnderSpd")),
         ("Success=TRUE, SmokeAlarmPower 2026/11/25,21:21:35", ("SmokeAlarmPower",)),
         ("Success=TRUE\nDUPS_TVS 2026/11/25,21:21:35\n", ("DUPS_TVS",)),
+        # Two replies glued together (Aqawan 1, 2026-12-11 01:31 MST: read as
+        # critical, the shutter as ERROR, the roof closed for 30 min).
+        (
+            "Success=TRUE 2026/12/11,06:27:23, SmokeAlarmPower 2026/12/08,11:35:59Success=TRUE"
+            " 2026/12/11,06:27:24, SmokeAlarmPower 2026/12/08,11:35:59",
+            ("SmokeAlarmPower",),
+        ),
+        ("Success=TRUE, DUPS_TVS 2026/11/25,21:21:35Success=FALSE, Unknown command", None),
         (None, None),
         ("", None),
         ("Success=TRUE 2026/12/05,15:43:22", None),  # Error set, but nothing named

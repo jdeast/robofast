@@ -99,6 +99,12 @@ log = logging.getLogger(__name__)
 STATES = ("idle", "locating", "acquiring", "guiding", "lost", "failed", "stopped")
 
 
+#: Acquisition measures at most SELECT_STARS candidates that are not hot
+#: pixels, from the SELECT_SCAN brightest local maxima.
+SELECT_STARS = 20
+SELECT_SCAN = 400
+
+
 def _hot_pixel(data: np.ndarray, col: int, row: int, bkg: float, fraction: float) -> bool:
     """Whether the brightest pixel near (col, row) holds more than
     ``fraction`` of the background-subtracted 3x3 flux around it."""
@@ -659,15 +665,24 @@ class Guider:
             else:
                 self._why = "target not identified (no plate solution; field ambiguous)"
                 return None
-        cands = find_stars(frame.data, nsigma=5.0, max_stars=20)
+        # Hot pixels are rejected before the candidate count, not after:
+        # a long acquisition frame has dozens of hot pixels brighter than
+        # a faint star's smoothed peak, and they filled all 20 places, so
+        # a clear star 234 px from the fiber went unseen ("no star found",
+        # HIP47741 at 15 s on T4, onsky 2026-12-11).
+        cands = find_stars(frame.data, nsigma=5.0, max_stars=SELECT_SCAN)
         best: tuple[float, Measurement] | None = None
         near_hole = c.fiber_radius * 2 + 6
         bkg = float(np.median(frame.data)) if c.hot_pixel_fraction < 1 else 0.0
+        taken = 0
         for col, row, _peak in cands:
             if c.hot_pixel_fraction < 1 and _hot_pixel(
                 frame.data, int(col), int(row), bkg, c.hot_pixel_fraction
             ):
                 continue
+            taken += 1
+            if taken > SELECT_STARS:
+                break
             x, y = col + frame.roi.x, row + frame.roi.y
             if math.hypot(x - tx, y - ty) < near_hole and self._centroider.name == "annulus":
                 m = self._centroider.measure(frame, (x, y))

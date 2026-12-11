@@ -935,9 +935,11 @@ class FocusingGuider(FakeGuider):
         self.result = result or {"success": True, "method": "vcurve", "focus": 24400.0}
         self.error = error
         self.focus_calls = 0
+        self.focus_kw = []
 
     async def autofocus(self, **kw):
         self.focus_calls += 1
+        self.focus_kw.append(kw)
         self._log("autofocus")
         if self.error:
             raise GuiderError(self.error)
@@ -966,6 +968,31 @@ async def test_regression_20261211_the_fau_is_focused_before_each_spectrum(make_
         assert calls == ["autofocus", "start", "autofocus", "start"]
     assert len(events(rig, "fau_autofocus")) == 4
     assert len(rig.spec.science()) == 2
+
+
+async def test_regression_20261211_each_target_s_fau_exposure_is_used(make_rig, tmp_path):
+    """onsky 2026-12-11: the target's acquisition exposure (legacy
+    fauexptime) never reached the guider, and the FAU autofocus exposed 2 s
+    for a V 10.8 star (0 stars at every point). The guider gets the
+    target's exposure; the autofocus uses it, or is skipped when it is
+    longer than fau_autofocus_max_exptime."""
+    plan = StaticPlan(
+        [
+            spectrum_target("bright", acquisition={"exposure": 0.2}),
+            spectrum_target("faint", acquisition={"exposure": 15.0}),
+            spectrum_target("plain"),
+        ],
+        ["t1", "t2"],
+    )
+    rig = _focus_rig(make_rig, tmp_path, plan)
+    await run_to_end(rig)
+    for g in rig.guiders:
+        starts = rig.timeline.events("start", f"guider.{g.scope}")
+        assert [e.detail.get("exposure") for e in starts] == [0.2, 15.0, None]
+        assert g.focus_kw == [{"target_exptime": 0.2}, {}]  # the faint one skipped
+    skipped = events(rig, "fau_autofocus_skipped")
+    assert len(skipped) == 2 and all("15 s" in e.detail["why"] for e in skipped)
+    assert len(rig.spec.science()) == 3
 
 
 async def test_a_failed_fau_focus_does_not_stop_the_spectrum(make_rig, tmp_path):

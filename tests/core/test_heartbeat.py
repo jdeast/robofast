@@ -50,6 +50,29 @@ async def test_stuck_enclosure_loop_withholds_the_heartbeat(make_rig, monkeypatc
     print(f"stuck enclosure loop: hardware closed {time.monotonic() - t0:.2f} s later")
 
 
+async def test_regression_20261211_the_heartbeat_goes_on_while_the_close_waits_for_the_park(
+    make_rig,
+):
+    # onsky 2026-12-11: at each lease release the routine close waited
+    # (~36 s) for the telescopes to park; the enclosure loop counted as
+    # stuck after heartbeat_max_loop_age and the pings stopped, so the
+    # hardware's own timer could close the roof on telescopes still
+    # parking. The wait is bounded (park_wait): the heartbeat goes on.
+    cfg = dict(HEARTBEAT, park_before_close=True, park_wait=4.0)
+    rig = make_rig(telescopes=2, safety=cfg, heartbeat_timeout=0.4)
+    await rig.start(sequencer=False)
+    lease = await asyncio.wait_for(rig.supervisor.request_open("x"), 5)
+    await asyncio.wait_for(lease.wait_open(), 5)
+    for tel in rig.tels:
+        tel.Unpark()
+        tel._park_time = 1.2  # parks slower than the loop-age limit (0.3 s) + timeout
+    lease.release()
+    await wait_until(rig.dome_closed, 6, what="closed after the park")
+    assert rig.parked()
+    assert rig.dome.watchdog_trips == 0  # the supervisor closed it, not the timer
+    assert not any("heartbeat withheld" in a for a in rig.supervisor.alarms)
+
+
 def test_fake_dome_refuses_to_open_without_heartbeat():
     dome = FakeDome(travel=0.0, heartbeat_timeout=0.05)
     time.sleep(0.1)

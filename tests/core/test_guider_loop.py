@@ -469,6 +469,7 @@ async def test_service_end_to_end(tmp_path):
             assert r.json()["target"] == [322.0, 240.0]
             assert (await http.post("/roi", json={"size": 40})).status_code == 200
             assert (await http.post("/exposure", json={"exposure": 0.02})).status_code == 200
+            assert svc.guider.config.exposure == 0.02 and svc._default_exposure == 0.02
             assert (await http.post("/mode", json={"mode": "bogus"})).status_code == 400
             recs = (await http.get("/telemetry?n=5")).json()["records"]
             assert len(recs) == 5 and {"latency", "ex", "tt_a"} <= set(recs[0])
@@ -480,6 +481,16 @@ async def test_service_end_to_end(tmp_path):
             with pytest.raises(Exception, match="stopped"):
                 remote.started = True
                 await remote.check()
+            # A target's exposure lasts one /start (onsky 2026-12-11): the
+            # next start without one is back at the default (POST /exposure).
+            await remote.start(dec=20.0, exposure=0.03)
+            # Acquired with it too (onsky 2026-12-11: HIP28035 acquired at
+            # the 5 s acq_exposure though its exposure was 15 s).
+            assert svc.guider.config.exposure == svc.guider.config.acq_exposure == 0.03
+            assert await remote.stop("next target")
+            await remote.start(dec=20.0)
+            assert svc.guider.config.exposure == 0.02
+            assert svc.guider.config.acq_exposure == 0.05  # the config's
     finally:
         await remote.stop("teardown")
         await svc.stop()
@@ -854,6 +865,31 @@ def test_regression_20261211_brightest_skips_a_hot_pixel(fraction, picks_star):
     m = g._select(_hot_pixel_frame())
     assert m is not None
     assert (math.hypot(m.x - 666.0, m.y - 1026.0) < 3) is picks_star
+
+
+def test_regression_20261211_many_hot_pixels_do_not_hide_the_star():
+    # onsky 2026-12-11, HIP47741 on T4 at 15 s: 30 hot pixels had brighter
+    # smoothed peaks than the star, filled the 20 candidate places and
+    # were all rejected, so a clear star 234 px from the fiber gave
+    # "no star found" for 180 s.
+    from robofast.guider.base import Frame
+
+    rng = np.random.default_rng(47741)
+    h, w = 1216, 1936
+    img = rng.normal(1460.0, 10.0, (h, w))
+    yy, xx = np.mgrid[0:h, 0:w]
+    img += 290.0 * np.exp(-((xx - 996.0) ** 2 + (yy - 472.0) ** 2) / (2 * 2.0**2))
+    for k in range(40):
+        img[40 + 27 * k, 60 + 41 * k] += 9000.0
+    frame = Frame(img.astype(np.float32), ROI(0, 0, w, h), 15.0, 0.0, 15.0)
+    clock = VirtualClock()
+    g, _ = _rig(
+        clock,
+        config={"target": (879.0, 675.0), "select": "brightest", "max_star_distance": 400.0},
+    )
+    m = g._select(frame)
+    assert m is not None
+    assert math.hypot(m.x - 996.0, m.y - 472.0) < 3
 
 
 async def test_regression_20261211_the_pointing_offset_runs_in_the_guider_not_in_start():

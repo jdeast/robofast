@@ -1016,6 +1016,7 @@ class Autofocus:
         s = cfg.side
         m = self._slope(s)
         near, far = self.offsets()
+        await self._require_travel(start + s * far, start + s * near)
         p_far = await self._point(start + s * far)
         p_near = await self._point(start + s * near)
         for p in (p_far, p_near):
@@ -1089,6 +1090,7 @@ class Autofocus:
             fwhm = cfg.max_seeing / cfg.optics.pixel_scale
             dist = max(cfg.donut_min_ratio * fwhm / scale + cfg.max_start_error, self.offsets()[1])
         x = start + s * dist
+        await self._require_travel(x)
         p = await self._point(x)
         if p.stars < cfg.min_stars:
             raise _Inconsistent(f"{p.stars} stars at {x:.0f}")
@@ -1113,13 +1115,31 @@ class Autofocus:
 
     def _sweep_positions(self, centre: float, n: int, half: float) -> list[float]:
         s = self.config.side
+        if self._limits is not None:
+            # Inside the focuser's travel: the window slides (or shrinks)
+            # rather than send a point past a limit (onsky 2026-12-11: T4's
+            # FAU stops at ~30600, below MAXFOCUS).
+            lo, hi = self._limits
+            if math.isfinite(lo) and math.isfinite(hi) and 2 * half > hi - lo:
+                centre, half = (lo + hi) / 2, (hi - lo) / 2
+            else:
+                centre = min(max(centre, lo + half), hi - half)
         # From the configured side toward the other: every move travels -side.
         return [centre + s * half * (1 - 2 * i / (n - 1)) for i in range(n)]
+
+    async def _require_travel(self, *positions: float) -> None:
+        """A method's fixed points must be inside the focuser's travel; if not,
+        it cannot run here (its fallback, a sweep, fits the travel)."""
+        lo, hi = await self._bounds()
+        for x in positions:
+            if not lo <= round(x) <= hi:
+                raise _Inconsistent(f"{x:.0f} is outside the focuser's travel [{lo:g}, {hi:g}]")
 
     async def _sweep(self, start: float) -> tuple[float, float]:
         cfg = self.config
         half = cfg.sweep_half_width or self.offsets()[1]
         centre = start
+        await self._bounds()  # the positions fit the travel
         res = self._result
         assert res is not None
         last_exc: Exception | None = None
@@ -1164,6 +1184,7 @@ class Autofocus:
     async def _calibrate(self, start: float) -> tuple[float, float]:
         cfg = self.config
         half = cfg.calibration_half_width or 1.2 * self.offsets()[1]
+        await self._bounds()  # the positions fit the travel
         pts = [
             await self._point(x) for x in self._sweep_positions(start, cfg.calibration_points, half)
         ]

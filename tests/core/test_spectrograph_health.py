@@ -189,6 +189,46 @@ async def test_a_busy_spectrograph_requeues_the_spectrum(make_rig, tmp_path):
     assert not events(rig, "spectrograph_error") and not events(rig, "telescope_error")
 
 
+async def test_regression_20261211_a_queued_spectrum_is_withdrawn_when_its_feed_drops(
+    make_rig, tmp_path
+):
+    # onsky 2026-12-11: both telescopes of Aqawan 1's feed dropped out while
+    # its expose request waited behind T4's 1800 s spectrum; the leader
+    # waited on (22 min idle), then started a job only to abort it. Now the
+    # request is withdrawn as soon as nobody feeds it.
+    inner = StaticPlan([spectrum_target()], ["t1", "t2"])
+    rig = rv_rig(make_rig, tmp_path, inner)
+    queued = asyncio.Event()
+    withdrawn = asyncio.Event()
+
+    async def queued_behind_the_other_enclosure(**frame):
+        queued.set()
+        try:
+            await asyncio.sleep(600)  # the other enclosure's long spectrum
+        except asyncio.CancelledError:
+            withdrawn.set()
+            raise
+        raise AssertionError("never handed the spectrograph")
+
+    rig.spec.expose = queued_behind_the_other_enclosure
+    await rig.start()
+    try:
+        await wait_until(queued.is_set, 20, what="expose queued")
+        for g in rig.guiders:
+            g.fail = "acquisition failed: no star found"
+        t0 = asyncio.get_running_loop().time()
+        await wait_until(withdrawn.is_set, 10, what="request withdrawn")
+        assert asyncio.get_running_loop().time() - t0 < 5.0  # not the 600 s queue wait
+        await wait_until(lambda: events(rig, "telescope_error"), 5, what="the spectrum failed")
+        assert any(
+            "while waiting for the spectrograph" in e.detail["error"]
+            for e in events(rig, "telescope_error")
+        )
+        assert not rig.spec.science()
+    finally:
+        await rig.stop()
+
+
 # -- operator holds ---------------------------------------------------------------------
 
 

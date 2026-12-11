@@ -37,11 +37,14 @@ catches its own errors (a device error, a timeout, a refused slew, a bug):
 it aborts its exposure and parks (bounded), then backs off for
 ``error_backoff`` while the others keep observing, and after
 ``max_consecutive_errors`` in a row it gives up for the night (an alarm) and
-the rest carry on. Only when no telescope is left working does the
-generation end, so the lease is released and the enclosure closes; a
-telescope still waiting out a backoff then waits a full ``error_backoff``
-with the enclosure closed before the next lease (so a dead camera cannot
-cycle the enclosure open and shut). The night ends when every telescope has
+the rest carry on. A telescope waiting out its backoff keeps the
+generation going (``backoff_keeps_open``, legacy: the roof stayed open);
+only when no telescope is working or backing off does the generation end,
+so the lease is released and the enclosure closes. A dead camera cannot
+cycle the enclosure open and shut: it gives up. With ``backoff_keeps_open``
+false the generation ends when none is working, and a telescope still
+waiting out a backoff then waits a full ``error_backoff`` with the
+enclosure closed before the next lease. The night ends when every telescope has
 finished its plan or given up.
 
 **What a telescope cannot do is not its error.** An observation that needs
@@ -844,6 +847,12 @@ class SequencerConfig:
     #: the module doc).
     error_backoff: float = 300.0
     max_consecutive_errors: int = 3
+    #: A telescope waiting out its backoff keeps the generation, and so the
+    #: enclosure, open (legacy: the roof stayed open between targets; onsky
+    #: 2026-12-10 the backoff of T1 and T2 together closed Aqawan 1). False:
+    #: when no telescope is left working the enclosure closes, and a
+    #: telescope still backing off waits a full backoff closed.
+    backoff_keeps_open: bool = True
     #: A guider that works but cannot acquire fails the target (it is
     #: skipped, no device recovery); this many different targets failing in
     #: a row count as the telescope's error (onsky1210).
@@ -1020,6 +1029,9 @@ class _Generation:
     rotators: dict[str, Grant] = field(default_factory=dict)
     #: Telescopes that left the generation in the middle of a backoff.
     backing_off: set[str] = field(default_factory=set)
+    #: Telescopes waiting out a backoff that keep the generation going
+    #: (``backoff_keeps_open``): not working, but the generation is not over.
+    waiting: set[str] = field(default_factory=set)
     errors: int = 0
     revoked: bool = False
     #: Spectra being taken, by id.
@@ -1033,9 +1045,16 @@ class _Generation:
     def closed(self) -> bool:
         return self.lease is None
 
+    def leave_working(self, telescope: str) -> None:
+        """Stop working, but stay if waiting out a backoff (``waiting``)."""
+        self.working.discard(telescope)
+        if not self.working and not self.waiting:
+            self.idle.set()
+
     def leave(self, telescope: str) -> None:
         self.working.discard(telescope)
-        if not self.working:
+        self.waiting.discard(telescope)
+        if not self.working and not self.waiting:
             self.idle.set()
 
 
@@ -2531,19 +2550,24 @@ class Sequencer:
         delay = unit.retry_at - time.monotonic()
         if delay <= 0:
             return True
-        state.leave(unit.name)
+        if self.config.backoff_keeps_open and not state.closed:
+            state.waiting.add(unit.name)  # before leaving: the generation goes on
+        state.leave_working(unit.name)
         while True:
             # An escalation ending (robofast/escalation.py) wakes it early.
             await _wait_any([state.idle, unit.rejoin], delay)
             if state.idle.is_set():
+                state.waiting.discard(unit.name)
                 if unit.active:
                     state.backing_off.add(unit.name)
                 return False
             unit.rejoin.clear()
             if not unit.active:
+                state.leave(unit.name)
                 return False
             delay = unit.retry_at - time.monotonic()
             if delay <= 0:
+                state.waiting.discard(unit.name)
                 state.working.add(unit.name)
                 return True
 

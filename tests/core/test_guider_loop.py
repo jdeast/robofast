@@ -1023,3 +1023,71 @@ async def test_regression_20261211_the_pointing_offset_runs_in_the_guider_not_in
     await _guide_for(g, clock, 1.0)
     assert order[0] == "hook" and order.count("hook") == 1
     assert g.pre_acquire is None and order[1] == "frame"
+
+
+def _skypa_cal(good):
+    from dataclasses import replace
+
+    return replace(
+        good,
+        units="arcsec",
+        extra={"ra": 9.5, "dec": 51.7, "ha": -1.2, "lat": 31.68, "parang": -40.0,
+               "rotator": 2.0, "skypa": 109.4, "source": "live"},
+    )  # fmt: skip
+
+
+async def _acquire_with_sample(sample_on: bool):
+    clock = VirtualClock()
+    g, _ = _rig(clock, star=(380.0, 200.0), mount=True, config={"capture_radius": 5.0})
+    live = _skypa_cal(g.mount_cal)
+
+    async def source():
+        return live
+
+    g.mount_cal_source = source
+    g.acq_context = {"port": "fau", "target_radec": [142.5, 51.7], "pointing_offset_altaz": None}
+    if not sample_on:
+        g._take_sample = lambda *a, **kw: None
+    await _guide_for(g, clock, 1.0)
+    await g.stop()
+    return g
+
+
+async def test_every_acquisition_is_a_pointing_sample_that_moves_nothing():
+    # docs/pointing_model.md, "Acquisition samples": the first acquisition
+    # frame's star, target pixel, sky PA and correction, kept in the status.
+    g = await _acquire_with_sample(True)
+    s = g.acq_sample
+    assert s is not None and g.status()["acquisition_sample"] is s
+    assert s["frame_index"] == 0 and s["converged"] and s["iterations"] >= 1
+    assert abs(s["star_px"][0] - 380.0) < 3 and abs(s["star_px"][1] - 200.0) < 3
+    assert s["target_px"] == list(TARGET)
+    off = np.array(TARGET) - np.array(s["star_px"])
+    assert np.allclose(s["offset_px"], off)
+    assert np.allclose(s["correction"], g.mount_cal.to_device(off))
+    assert s["correction_units"] == "arcsec"
+    assert s["sky_pa"]["rotator"] == 2.0 and "source" not in s["sky_pa"]
+    assert s["port"] == "fau" and s["target_radec"] == [142.5, 51.7]
+    assert s["seconds_to_capture"] > 0 and s["roi"] == [160, 120, 320, 240]
+    # Measuring changes no command: the same mount moves without it.
+    plain = await _acquire_with_sample(False)
+    assert plain.acq_sample is None
+    assert np.allclose(np.array(plain.mount.sent), np.array(g.mount.sent))
+
+
+async def test_a_failing_sample_never_fails_the_acquisition():
+    clock = VirtualClock()
+    g, _ = _rig(clock, star=(380.0, 200.0), mount=True, config={"capture_radius": 5.0})
+    calls = []
+
+    async def source():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("rotator read failed")  # only the sample's read
+        return g.mount_cal
+
+    g.mount_cal_source = source
+    g.acq_context = {"bad": object()}
+    await _guide_for(g, clock, 1.0)
+    assert g.state == "guiding" and g.acq_sample is not None
+    await g.stop()

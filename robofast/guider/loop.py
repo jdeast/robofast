@@ -380,6 +380,15 @@ class Guider:
         self.frames = 0
         self.reacquisitions = 0
         self.acquired_at: float | None = None
+        #: The pointing sample of this start (docs/pointing_model.md,
+        #: "Acquisition samples"): the first acquisition frame with a star,
+        #: measured and never applied. ``acq_context`` is what the caller
+        #: knows that the loop does not (target RA/Dec, port, a pointing
+        #: offset), copied into it.
+        self.acq_sample: dict[str, Any] | None = None
+        self.acq_context: dict[str, Any] = {}
+        self._sample_open = False
+        self._acq_started: float | None = None
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._last_publish = -math.inf
@@ -559,6 +568,9 @@ class Guider:
             raise GuiderError(f"{self.fine.name} is not calibrated")
         self._stop.clear()
         self.reacquisitions = 0
+        self.acq_sample = None
+        self._sample_open = True
+        self._acq_started = self.clock.now()
         self._set_state("acquiring", "starting")
         self._task = asyncio.create_task(self._run(), name=f"guider-{self.config.scope}")
 
@@ -812,9 +824,20 @@ class Guider:
                 continue
             off = np.array(c.target) - np.array([m.x, m.y])
             dist = float(np.hypot(*off))
+            refreshed = False
+            if self._sample_open and self.acq_sample is None:
+                # The live sky PA for the sample (read only). Its failure
+                # here fails nothing: the move below reads it again, as before.
+                try:
+                    await self._refresh_mount_cal()
+                    refreshed = True
+                except Exception as exc:
+                    log.warning("guider %s: sample sky PA: %r", c.scope, exc)
+                self._take_sample(i, frame, exposure, m, off)
             if dist <= c.capture_radius:
                 self._ref_flux = None
                 self.acquired_at = self.clock.now()
+                self._close_sample(i)
                 return m
             if prev is not None and dist > 0.8 * prev:
                 # Twice no real progress, or once clearly the wrong way.
@@ -831,16 +854,71 @@ class Guider:
             if self.mount is None or self.mount_cal is None or c.mode != "closed":
                 self.reason = f"star {dist:.1f} px from the target and no calibrated mount"
                 return None
-            if self.mount_cal_source is not None:
-                live = await self.mount_cal_source()
-                if live is not None:
-                    self.mount_cal = live
+            if not refreshed:
+                await self._refresh_mount_cal()
             move = self.mount_cal.to_device(off)
             log.info("acquire %d: star %.1f px away; mount %.2f, %.2f", i, dist, move[0], move[1])
             await self.mount.move_by(float(move[0]), float(move[1]))
             await self.clock.sleep(c.coarse_settle)
         self.reason = self.reason or "did not converge"
         return None
+
+    async def _refresh_mount_cal(self) -> None:
+        if self.mount_cal_source is not None:
+            live = await self.mount_cal_source()
+            if live is not None:
+                self.mount_cal = live
+
+    def _take_sample(
+        self, i: int, frame: Frame, exposure: float, m: Measurement, off: np.ndarray
+    ) -> None:
+        """The pointing sample of this start: where the first acquisition
+        frame put the star, and the correction it called for. Measured
+        only: nothing here moves anything. Never raises."""
+        try:
+            c = self.config
+            cal = self.mount_cal
+            move = None if cal is None else [float(v) for v in cal.to_device(off)]
+            ps = c.plate_scale or (None if cal is None else cal.plate_scale)
+            centre = None
+            if c.acq_roi is None:
+                h, w = frame.data.shape
+                centre = [frame.roi.x + w / 2.0, frame.roi.y + h / 2.0]
+            extra = {} if cal is None else dict(getattr(cal, "extra", None) or {})
+            assert c.target is not None
+            self.acq_sample = {
+                "when": datetime.now(UTC).isoformat(timespec="seconds"),
+                "scope": c.scope,
+                "frame_index": i,
+                "exposure": float(exposure),
+                "star_px": [float(m.x), float(m.y)],
+                "target_px": [float(c.target[0]), float(c.target[1])],
+                "offset_px": [float(off[0]), float(off[1])],
+                "chip_centre_px": centre,
+                "roi": [frame.roi.x, frame.roi.y, frame.roi.width, frame.roi.height],
+                "flux": float(m.flux),
+                "plate_scale": ps,
+                # The mount move that puts the star on the target pixel, in
+                # the calibration's units (arcsec east, north with a live
+                # sky PA): the pointing correction this frame measured.
+                "correction": move,
+                "correction_units": None if cal is None else cal.units,
+                "sky_pa": {k: extra[k] for k in extra if isinstance(extra[k], int | float)} or None,
+                **self.acq_context,
+            }
+        except Exception as exc:  # a sample is never worth a failed acquisition
+            log.warning("guider %s: pointing sample not taken: %r", self.config.scope, exc)
+
+    def _close_sample(self, i: int) -> None:
+        if not self._sample_open:
+            return
+        self._sample_open = False
+        if self.acq_sample is None:
+            return
+        self.acq_sample["converged"] = True
+        self.acq_sample["iterations"] = i
+        if self._acq_started is not None:
+            self.acq_sample["seconds_to_capture"] = round(self.clock.now() - self._acq_started, 2)
 
     async def _guide(self, star: Measurement) -> str | None:
         """Guide until stopped (None) or the star is lost (the reason)."""
@@ -1120,6 +1198,7 @@ class Guider:
             else {"name": self.mount.name, "offset_total": list(self.mount.position)},
             "offloads": 0 if self.offloader is None else self.offloader.count,
             "reacquisitions": self.reacquisitions,
+            "acquisition_sample": self.acq_sample,
             "telemetry": self.summary(),
             "alarms": [asdict(a) for a in self.alarms],
         }

@@ -149,6 +149,12 @@ and optionally:
   Relative to the config file. Default: ``<sequencer name>-night-state.json``
   next to ``status_file`` (none without one); ``false``: each run keeps
   its own (as before 2026-11-30).
+* ``acquisition_samples`` -- a directory for the guider acquisitions'
+  pointing samples (docs/pointing_model.md, "Acquisition samples") of
+  telescopes with no ``pointing`` store (those go to the store's
+  ``samples``): ``<dir>/<telescope>/<port>/samples.jsonl``. Relative to
+  the config file. Default: ``pointing-samples`` next to ``status_file``
+  (none without one); ``false``: not kept.
 
 ``sequencer`` holds :class:`~robofast.sequencer.SequencerConfig` fields.
 ``plan`` is a plan entry (:func:`robofast.plan.plan_from_config`): the
@@ -427,6 +433,25 @@ def load_plan(path: str | Path, names: list[str]) -> PlanProvider:
     return plan_from_config(data, names, base=path.parent)
 
 
+def acquisition_samples_path(config: dict[str, Any], base: Path | None = None) -> Path | None:
+    """Where acquisition samples go (module doc, ``acquisition_samples``)."""
+    entry = config.get("acquisition_samples")
+    if entry is False:
+        return None
+    if entry is None:
+        status = config.get("status_file")
+        if not status:
+            return None
+        path = Path(status).with_name("pointing-samples")
+    elif isinstance(entry, str) and entry:
+        path = Path(entry)
+    else:
+        raise ValueError(f"acquisition_samples: a directory or false, not {entry!r}")
+    if base is not None and not path.is_absolute():
+        path = base / path
+    return path
+
+
 def night_state_path(config: dict[str, Any], base: Path | None = None) -> Path | None:
     """The night state file (module doc, ``night_state``): the config's,
     else ``<sequencer name>-night-state.json`` next to the ``status_file``;
@@ -562,6 +587,7 @@ def build(
         night_rule=night_rule,
         night_state=night_state_path(config, base),
         spectrograph_restart=spectrograph_restart_from_config(config),
+        acquisition_samples=acquisition_samples_path(config, base),
     )
     if triggers is not None:
         triggers.bind(seq.registry)

@@ -19,7 +19,10 @@ import json
 from robofast.safety import SafetyConfig
 from robofast.testing.checks import wait_until
 
-HB = dict(attended_only=None, heartbeat_interval=0.1, heartbeat_timeout=2.0)
+# stale_after 5 s (the rig's 0.6 s is tuned for short tests): this test sleeps
+# 16.5 s of real time, and on a loaded CI runner a weather poll can slip past
+# 0.6 s and revoke the lease for a reason the test is not about (2026-12-11).
+HB = dict(attended_only=None, heartbeat_interval=0.1, heartbeat_timeout=2.0, stale_after=5.0)
 
 
 def _rig(make_rig, **safety):

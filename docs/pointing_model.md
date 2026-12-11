@@ -24,6 +24,55 @@ sidereal time at mid-exposure. Samples come from
 
 Every sample is appended to `<store>/samples/<telescope>/<port>/samples.jsonl`.
 
+### Acquisition samples
+
+Every guider acquisition is also a pointing measurement, for the *fiber*
+(`robofast/acqpointing.py`). They are **recorded, never applied**:
+nothing reads them back into a command.
+
+- The guider (`robofast/guider/loop.py`) keeps the first acquisition
+  frame of each start. It records:
+  - the star and target (fiber) pixels, and the chip centre and frame;
+  - the exposure, flux and plate scale;
+  - the live sky PA (parang, rotator angle, sky PA, the mount's RA, Dec
+    and HA, and the latitude), plus `rotator_offset`;
+  - the port, the target RA/Dec, and the `pointing_offset` that was on;
+  - the mount move it called for (arcsec E/N);
+  - once captured, the iterations and seconds to capture.
+
+  This is `acquisition_sample` in the guider's status.
+- The sequencer emits a timeline event `acquisition_sample`. It then
+  appends a `Sample` with `source = "acquisition"`:
+  - `mount` is the target plus the pointing offset;
+  - `true` is the target minus the move;
+  - so mount − true is the whole correction;
+  - the guider's fields go in `extra`.
+
+  The sample goes to the telescope's pointing store when there is one.
+  Otherwise it goes to `acquisition_samples` (sequencer config; default
+  `pointing-samples/` next to `status_file`), as
+  `<telescope>/<port>/samples.jsonl`. A failure here only logs a warning.
+- `pointmodel build` leaves acquisition samples out unless
+  `--source acquisition` is given.
+
+`python -m robofast.acqpointing fit --latitude LAT --samples FILE...` compares, per
+telescope and port, the rms and leave-one-out rms of:
+
+- a **constant** alt/az offset;
+- a **pixel** offset carried by the sky PA;
+- a **rotating** vector, φ = s_e·elevation + s_r·rotator. Here s_e and
+  s_r are fitted from {−1, 0, +1}, which leaves the sign convention to
+  the data. This is the fiber off the rotator axis;
+- greedy alt-az **TPOINT** terms.
+
+The fit first drops acquisitions that never guided, and outliers beyond
+5 robust σ.
+
+`python -m robofast.acqpointing backfill` rebuilds samples from the
+guider and sequencer logs (`acquire 0: ... mount E, N`, `on_target`, and
+the `pointing_offset` moves). Back-filled samples have no pixels and no
+rotator angle, because the log does not have them.
+
 ## 2. Building a model
 
 `build(samples, mount=..., latitude=...)`:
@@ -187,3 +236,9 @@ sequencer with the frame pipeline (run, model, the next target on the
 axis to < 1 arcsec, headers), the drift alarm reaching the status
 snapshot after an injected 60 arcsec shift, the request type and the
 service config.
+`tests/core/test_acqpointing.py`: the rotating model recovers an injected
+axis offset and sign convention, TPOINT finds a tilted azimuth axis, the
+sample is mount minus true with the pointing offset, the log back-fill.
+`tests/core/test_guider_loop.py` (`acquisition_sample`): the sample changes
+no mount move; `tests/core/test_guider_sequencer.py`: the sample event and
+log, and a failing append never fails an observation.

@@ -1190,6 +1190,7 @@ class Sequencer:
         night_rule: NightRule | None = None,
         night_state: str | Path | None = None,
         spectrograph_restart: SpectrographRestart | None = None,
+        acquisition_samples: str | Path | None = None,
     ) -> None:
         units = list(telescopes)
         if telescope is not None or camera is not None:
@@ -1270,6 +1271,12 @@ class Sequencer:
                 lambda when: (self.night_rule or NightRule()).name(when),
                 lambda: self.clock(),
             )
+        #: Where guider acquisitions are kept as pointing samples when the
+        #: telescope has no pointing model store (docs/pointing_model.md,
+        #: "Acquisition samples"); None: only there.
+        self.acquisition_samples = (
+            None if acquisition_samples is None else pointmodel.SampleLog(acquisition_samples)
+        )
         #: Every spectrum and spectrograph calibration frame taken tonight.
         self.spectrum_records: list[dict[str, Any]] = []
         #: Pointing models built tonight (docs/pointing_model.md).
@@ -3292,6 +3299,7 @@ class Sequencer:
                 unit.acquisition_failed_targets.clear()
                 done = (st or {}).get("acquisition") if isinstance(st, dict) else None
                 self._acquired(unit, done)
+                self._acquisition_sample(unit, obs, port, st)
                 offset = (st or {}).get("offset_guide") if isinstance(st, dict) else None
                 self._event(
                     "guiding",
@@ -3316,6 +3324,43 @@ class Sequencer:
                 )
             run.ra, run.dec = ra, dec
         await handler.run(run)
+
+    def _acquisition_sample(
+        self, unit: TelescopeUnit, obs: Observation, port: str | None, st: Any
+    ) -> None:
+        """Keep the guider's acquisition as a pointing sample
+        (docs/pointing_model.md, "Acquisition samples"): measured, never
+        applied, and never a reason for the observation to fail."""
+        try:
+            d = st.get("acquisition_sample") if isinstance(st, dict) else None
+            if not d:
+                return
+            from robofast.acqpointing import sample_from_guider
+
+            sample = sample_from_guider(d, unit.name, port=port or d.get("port"))
+            sp = d.get("sky_pa") or {}
+            self._event(
+                "acquisition_sample",
+                telescope=unit.name,
+                target=obs.name,
+                port=port or d.get("port"),
+                star_px=d.get("star_px"),
+                target_px=d.get("target_px"),
+                correction=d.get("correction"),
+                rotator=sp.get("rotator"),
+                skypa=sp.get("skypa"),
+                iterations=d.get("iterations"),
+                seconds_to_capture=d.get("seconds_to_capture"),
+            )
+            if sample is None:
+                return
+            log_ = getattr(unit.pointing, "samples", None) if unit.pointing is not None else None
+            if log_ is None:
+                log_ = self.acquisition_samples
+            if log_ is not None:
+                log_.append(sample)
+        except Exception as exc:
+            log.warning("%s: acquisition sample not kept: %r", unit.name, exc)
 
     async def _slew(
         self,

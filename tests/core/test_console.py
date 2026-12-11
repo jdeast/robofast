@@ -368,7 +368,7 @@ async def test_aggregation_from_fake_services(make_console):
     assert s["weather"]["bridge"]["alarms"] == [fault]
     assert (
         "t2 gave up for the night" in texts
-        and texts["t2 gave up for the night"]["level"] == "critical"
+        and texts["t2 gave up for the night"]["level"] == "alarm"  # carries on (JDE 12-11)
     )
     assert "sequencer needs an operator" in texts
     assert "t1 guider: residual_high" in texts

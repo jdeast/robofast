@@ -71,8 +71,8 @@ its default).
 
 | Kind | When |
 |---|---|
-| `raise` | an alarm first seen. While it stays active it is **not sent again** (deduplicated by id) |
-| `escalate` | an alarm at `escalate_level` (default `critical`) or above, **not acknowledged** `escalate_after` seconds (600) after it was raised; again every `escalate_repeat` seconds if set. An acknowledgement on the console stops it |
+| `raise` | an alarm first seen, or, with `raise_after` (default 0), once it has been in every poll that long (a missed status query or one failed poll is never sent). While it stays active it is **not sent again** (deduplicated by id) |
+| `escalate` | an alarm at `escalate_level` (default `critical`) or above, **not acknowledged** `escalate_after` seconds after it was raised (default: off, so no acknowledgement is ever required); again every `escalate_repeat` seconds if set. An acknowledgement on the console stops it |
 | `ack` | an observer acknowledged it on the console (who, when, why) |
 | `clear` | gone for `clear_after` seconds (120); a shorter gap is a flap, not a clear. If it comes back later that is a new episode, sent again |
 | `digest` | once a day at `digest_at` local time (`timezone`, an IANA name; default the host's): every alarm since the last digest, whether acknowledged, escalated, cleared or still active, and each sink's delivery counts (sent, failed, suppressed, dropped) |
@@ -259,8 +259,8 @@ copies. Nothing secret is in the config, the repository or the logs.
   "state": "/var/lib/robofast-notifier/state.json",
   "status_timeout": 3,                       # each status read
   "interval": 10, "poll_timeout": 20,
-  "clear_after": 120,
-  "escalate_after": 600, "escalate_repeat": 1800, "escalate_level": "critical",
+  "clear_after": 120, "raise_after": 120,
+  "escalate_after": null,                    # no acknowledgement required
   "digest_at": "08:00", "timezone": "America/Phoenix",
   "ignore": ["^sequencer not running \\(status snapshot stale\\)$"],
   "sinks": {"email": {...}, "chat": {...}, "page-observer": {...}}
@@ -299,3 +299,18 @@ machine.
   is on the console only.
 * Quiet hours or an on-call rota (who is paged depends on the night); for now
   the command hook's program decides.
+
+## What is critical
+
+`critical` means **a person must act now**, the roof above all (JDE
+2026-12-11: "phone notifications should be reserved only when human
+intervention is required ... like the dome is stuck open. Losing the night
+doesn't count"). It is: the safety supervisor unreachable, its `critical`
+list (an E-stop, automatic fault clearing stopped, an expired operator duty,
+an enclosure found open in a watch-only mode, a close blocked by the park
+interlock, and a close that has not reached CLOSED within
+`close_stuck_critical`, 600 s), and a notifier source that fails. A
+telescope that gave up or lost frames, a dropped-telescope incident, a
+quarantined lease or sequencer and a spectrograph marked down are `alarm`:
+robofast closes or carries on, and the morning report has them. Send phones
+`min_level: critical` with a `raise_after` so a missed query pages nobody.

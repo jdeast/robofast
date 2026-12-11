@@ -184,6 +184,34 @@ async def test_an_active_alarm_is_sent_once_and_cleared_after_clear_after() -> N
     await n.aclose()
 
 
+async def test_regression_20261211_a_missed_status_query_pages_nobody() -> None:
+    """JDE 12-11: "Missing a status query is not an emergency to wake an army
+    over." With raise_after an alarm is raised only once it has been in
+    every poll that long; one that comes and goes never is. Escalation is
+    off unless configured (no acknowledgement needed)."""
+    clock = Clock()
+    sink = FakeSink()
+    n, src = make(clock, worker(sink, clock, on=["raise", "escalate"]), raise_after=120)
+    assert n.settings.escalate_after is None
+    src.set(("could not gather aqawan1's status", "critical"))
+    await poll(n)
+    clock.advance(10)
+    src.set()  # the next query answered
+    await poll(n)
+    clock.advance(200)
+    src.set(("could not gather aqawan1's status", "critical"))
+    await poll(n)
+    assert sink.kinds() == []  # a new blip starts its own count
+    for _ in range(12):
+        clock.advance(10)
+        await poll(n)
+    assert sink.kinds() == ["raise"]  # present 120 s in every poll
+    clock.advance(3600)
+    await poll(n)
+    assert sink.kinds() == ["raise"]  # never escalated
+    await n.aclose()
+
+
 async def test_rate_limit_suppresses_and_summarizes() -> None:
     clock = Clock()
     sink = FakeSink()

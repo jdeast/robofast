@@ -454,7 +454,7 @@ class Aggregator:
             alarm("enclosure", f"enclosure fault: {sup['fault']}")
         if lease is not None and lease.get("quarantined"):
             text = f"lease #{lease.get('id')} ({lease.get('holder')}) quarantined"
-            alarm("lease", text, "critical")
+            alarm("lease", text, "alarm")
         if sup.get("orphaned_for") is not None:
             alarm(
                 "lease",
@@ -565,12 +565,12 @@ class Aggregator:
         if not fresh:
             alarm("sequencer", "sequencer not running (status snapshot stale)", "warning")
         if snap.get("quarantined"):
-            alarm("sequencer", "sequencer quarantined (an operator must clear it)", "critical")
+            alarm("sequencer", "sequencer quarantined (an operator must clear it)", "alarm")
         elif snap.get("needs_operator"):
-            alarm("sequencer", "sequencer needs an operator", "critical")
+            alarm("sequencer", "sequencer needs an operator", "alarm")
         down = (snap.get("spectrograph") or {}).get("down") if fresh else None
         if down:
-            alarm("spectrograph", f"spectrograph marked down (no spectra): {down}", "critical")
+            alarm("spectrograph", f"spectrograph marked down (no spectra): {down}", "alarm")
         values = snap.get("values") if fresh and isinstance(snap.get("values"), dict) else {}
         return {
             "running": fresh,
@@ -605,18 +605,16 @@ class Aggregator:
             "values": {},
         }
         if out["state"] == "gave_up":
-            alarm(tel, f"{tel} gave up for the night", "critical")
+            alarm(tel, f"{tel} gave up for the night", "alarm")
         if out["frames_failed"]:
-            alarm(tel, f"{tel}: frames lost ({out['frames_failed']})", "critical")
+            alarm(tel, f"{tel}: frames lost ({out['frames_failed']})", "alarm")
         for text in s.get("alarms") or []:
             alarm(tel, str(text), "alarm")
         # An escalated incident's one summary (docs/recovery.md): its text is
         # unique to it, so the notifier sends it once.
         for inc in s.get("incidents") or []:
             if isinstance(inc, dict) and inc.get("text"):
-                level = (
-                    inc.get("level") if inc.get("level") in ("alarm", "critical") else "critical"
-                )
+                level = "alarm"  # robofast dropped the telescope and carries on
                 alarm(tel, str(inc["text"]), level, str(inc.get("summary") or ""))
         for key, label in TELESCOPE_VALUES.items():
             v = values.get(f"{tel}.{key}")

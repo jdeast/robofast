@@ -639,3 +639,34 @@ async def test_an_unreadable_read_recloses_each_interval(make_rig):
     rig.dome.status_override = "dome server unreachable"
     await asyncio.sleep(1.3)
     assert 2 <= len(_closes(rig)) - before <= 4
+async def test_regression_20261211_a_roof_stuck_open_is_critical(make_rig):
+    """JDE 12-11: a person is paged only when one must act now, "like the
+    dome is stuck open". A close that has not reached CLOSED within
+    close_stuck_critical is in the supervisor's critical list (the console
+    and notifier raise it as critical); reaching CLOSED clears it."""
+    rig = make_rig(safety=dict(close_stuck_critical=3.0))
+    await rig.start(sequencer=False)
+    await _open(rig)
+    rig.dome.status_override = 3  # shutterClosing, and it never gets there
+    rig.weather.set_safe(False)
+    await wait_until(
+        lambda: any("ENCLOSURE NOT CLOSING" in c for c in rig.supervisor.critical()),
+        10,
+        what="stuck-open critical",
+    )
+    assert rig.timeline.first_event("close_stuck") is not None
+    rig.dome.status_override = None
+    await wait_until(rig.dome_closed, 5, what="closed at last")
+    await wait_until(lambda: not rig.supervisor.critical(), 2, what="critical cleared")
+
+
+async def test_regression_20261211_unreadable_shutter_is_not_a_stuck_roof(make_rig):
+    """A shutter that cannot be read is not known to be stuck: missed status
+    queries never page anyone (JDE 12-11)."""
+    rig = make_rig(safety=dict(close_stuck_critical=1.0))
+    await rig.start(sequencer=False)
+    lease = await _open(rig)
+    rig.dome.status_override = "dome server unreachable"
+    lease.release()
+    await asyncio.sleep(5.0)
+    assert not any("ENCLOSURE NOT CLOSING" in c for c in rig.supervisor.critical())

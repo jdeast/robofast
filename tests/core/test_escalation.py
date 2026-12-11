@@ -353,7 +353,7 @@ def test_an_incident_is_one_console_alarm_with_its_summary():
     texts = [a[1] for a in alarms]
     assert "t1 gave up for the night" in texts
     [mine] = [a for a in alarms if a[1] == inc.text]
-    assert mine[2] == "critical" and "Diagnosis: no power." in mine[3]
+    assert mine[2] == "alarm" and "Diagnosis: no power." in mine[3]
     assert "Outcome: DROPPED" in mine[3]
 
 

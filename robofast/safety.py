@@ -303,6 +303,12 @@ class SafetyConfig:
     lease_ttl: float = 60.0
     #: How long a shutter move may take before it is re-commanded and alarmed.
     shutter_timeout: float = 120.0
+    #: A close that has not reached CLOSED this long after the shutter was
+    #: first read not closed while closing is wanted is a critical alarm (a
+    #: person must go: the roof is stuck open). Reads that fail neither start
+    #: nor stop the clock: a missed status query is not an emergency. None:
+    #: never.
+    close_stuck_critical: float | None = 600.0
     #: Per-command timeout for the dome.
     dome_timeout: float = 5.0
     #: Roll-off roofs: wait for the telescopes to be parked (or park them
@@ -674,6 +680,10 @@ class SafetySupervisor:
         #: When an unreadable shutter, last read CLOSED, was last re-closed
         #: (monotonic; ``unreadable_reclose_interval``).
         self._unreadable_reclose_at: float | None = None
+        #: The first read of a not-CLOSED shutter while closing was wanted
+        #: (``close_stuck_critical``); its critical text once that has lasted.
+        self._close_wanted_since: float | None = None
+        self._close_stuck: str | None = None
         self._opening_since: float | None = None
         self._parked_for_close = False
         #: The park before a close (``park_before_close`` without the
@@ -926,6 +936,7 @@ class SafetySupervisor:
                 self._duty_expired,
                 self._watch_alarm,
                 self._close_blocked_critical,
+                self._close_stuck,
             )
             if c
         ]
@@ -1772,6 +1783,7 @@ class SafetySupervisor:
                 self.timeline.event(self.name, "watching", mode=self.mode, after=self._intervening)
             self._intervening = None
         self._closing_since = None
+        self._close_wanted_since = self._close_stuck = None
         if status is None or status == Shutter.CLOSED:
             self._watch_alarm = None
             return
@@ -1783,6 +1795,25 @@ class SafetySupervisor:
                 + " (whoever opened it must, or switch modes)"
             )
             self._alarm(self._watch_alarm, "critical")
+
+    def _check_close_stuck(self, status: Shutter | None, now: float) -> None:
+        """The roof stuck open: a critical alarm once a wanted close has not
+        reached CLOSED within ``close_stuck_critical`` (an unreadable shutter
+        neither starts nor stops the clock)."""
+        limit = self.config.close_stuck_critical
+        if limit is None or status is None:
+            return
+        if self._close_wanted_since is None:
+            self._close_wanted_since = now
+            return
+        took = now - self._close_wanted_since
+        if took >= limit and self._close_stuck is None:
+            self._close_stuck = (
+                f"ENCLOSURE NOT CLOSING: shutter {Shutter(status).name} {took:.0f} s after"
+                " the close began; someone must close it"
+            )
+            self._alarm(self._close_stuck, "critical")
+            self.timeline.event(self.name, "close_stuck", shutter=Shutter(status).name, took=took)
 
     async def _ensure_closed(self) -> None:
         cfg = self.config
@@ -1807,6 +1838,8 @@ class SafetySupervisor:
             if self._closing_since is not None:
                 self.timeline.event(self.name, "enclosure_closed", took=now - self._closing_since)
             self._closing_since = None
+            self._close_wanted_since = None
+            self._close_stuck = None
             self._park_again()
             self._closed_without_park = None
             self._close_committed = False
@@ -1814,6 +1847,7 @@ class SafetySupervisor:
             self._emergency_close = None
             self._unblock_close("closed")
             return
+        self._check_close_stuck(status, now)
         if self._fault is not None and not self._fault_escalated:
             # The dangerous case: a fault with the enclosure not closed.
             self._fault_escalated = True
@@ -2058,6 +2092,7 @@ class SafetySupervisor:
         cfg = self.config
         self._unblock_close("open wanted again")
         self._closing_since = None
+        self._close_wanted_since = self._close_stuck = None
         lease = self._lease
         assert lease is not None
         status = await self._shutter_status()

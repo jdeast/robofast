@@ -1,9 +1,11 @@
 """The sequencer homes a rotator only on evidence that it lost its position
-(JDE 2026-12-11: the home search is fragile): the guider's learned
-calibration rotation over its alarm threshold on ``rotator_home_after``
-acquisitions in a row; parked first; at most once a night per telescope
-(night state, across runs); no retry; a failure is an alarm and observing
-goes on (docs/guider.md, "Rotation")."""
+(JDE 2026-12-11: the home search is fragile): the guider's sky-PA check
+reports ``evidence`` (several significant acquisitions in a row that
+agree); parked first; at most once a night per telescope (night state,
+across runs); no retry; a failure is an alarm and observing goes on; the
+guider is told so it checks the next acquisition (docs/guider.md,
+"Rotation"). Also: each acquisition's check goes to the spectrum's record
+and FITS keys."""
 
 from __future__ import annotations
 
@@ -25,9 +27,9 @@ NIGHT = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
 
 
 class FakeGuider:
-    def __init__(self, streak: int = 2, theta: float = 45.0) -> None:
+    def __init__(self, streak: int = 3, theta: float = 45.0) -> None:
         self.streak, self.theta = streak, theta
-        self.resets = 0
+        self.resets = 0  # rotator_homed calls
 
     async def start(self, **params):
         return {}
@@ -39,9 +41,14 @@ class FakeGuider:
         return True
 
     async def status(self):
-        return {"rotation": {"theta_deg": self.theta, "over_streak": self.streak}}
+        ev = (
+            {"theta_deg": self.theta, "sigma_deg": 0.5, "acquisitions": self.streak}
+            if self.streak >= 3
+            else None
+        )
+        return {"rotation": {"evidence": ev}}
 
-    async def rotation_reset(self):
+    async def rotator_homed(self):
         self.resets += 1
         self.streak, self.theta = 0, 0.0
         return {}
@@ -110,8 +117,8 @@ def test_rotator_home_is_off_by_default():
     assert SequencerConfig().rotator_home is False
 
 
-async def test_one_acquisition_over_the_threshold_is_not_evidence(rig, tmp_path):
-    g = FakeGuider(streak=1)
+async def test_no_evidence_no_home(rig, tmp_path):
+    g = FakeGuider(streak=2)
     seq = _seq(rig, tmp_path / "ns.json", g)
     tel = FakeTel()
     assert not await seq._rotator_home_if_needed(STATE, seq.units["t4"], tel)
@@ -120,9 +127,9 @@ async def test_one_acquisition_over_the_threshold_is_not_evidence(rig, tmp_path)
 
 async def test_regression_20261211_confirmed_drift_parks_then_homes_once(rig, tmp_path):
     """onsky 2026-12-11: T4's rotator ~42-55 deg off on acquisition after
-    acquisition. Two in a row: park, home the FAU port's rotator, reset the
-    guider's learned rotation."""
-    g = FakeGuider(streak=2, theta=-42.4)
+    acquisition. Evidence (three agreeing in a row): park, home the FAU
+    port's rotator, tell the guider so it verifies the next acquisition."""
+    g = FakeGuider(streak=3, theta=-42.4)
     path = tmp_path / "ns.json"
     seq = _seq(rig, path, g)
     tel = FakeTel(parked=False)
@@ -144,14 +151,14 @@ async def test_regression_20261211_confirmed_drift_parks_then_homes_once(rig, tm
 
 
 async def test_a_failed_home_is_an_alarm_and_not_retried(rig, tmp_path):
-    g = FakeGuider(streak=2)
+    g = FakeGuider(streak=3)
     seq = _seq(rig, tmp_path / "ns.json", g)
     tel = FakeTel(parked=True, fail=True)
     unit = seq.units["t4"]
     assert not await seq._rotator_home_if_needed(STATE, unit, tel)
     assert _ev(seq, "rotator_home_failed")
     assert any("rotator home failed" in a for a in unit.alarms)
-    assert g.resets == 0  # the learned rotation is what it observes with now
+    assert g.resets == 0  # no home happened, nothing to verify
     assert seq.night_state.telescope("t4").rotator_home.startswith("failed")
     tel.calls.clear()
     assert not await seq._rotator_home_if_needed(STATE, unit, tel)
@@ -169,3 +176,20 @@ async def test_a_guider_that_does_not_answer_is_no_evidence(rig, tmp_path):
     tel = FakeTel()
     assert not await seq._rotator_home_if_needed(STATE, seq.units["t4"], tel)
     assert tel.calls == [] and seq.night_state.telescope("t4").rotator_home is None
+
+
+async def test_each_acquisitions_sky_pa_check_goes_to_the_record_and_fits(rig, tmp_path):
+    seq = _seq(rig, tmp_path / "ns.json", FakeGuider())
+    unit = seq.units["t4"]
+    rec = {
+        "theta_deg": 42.1,
+        "theta_vs_config_deg": 42.1,
+        "sigma_deg": 0.8,
+        "skypa_measured_deg": 127.1,
+        "skypa_config_deg": 85.0,
+        "significant": True,
+    }
+    seq._acquired(unit, {"method": "brightest", "stars": 3}, rec)
+    assert unit.acquisition["rotation"] == rec and unit.acquisition["method"] == "brightest"
+    vals = {k: seq.registry.get(f"t4.{k}") for k in ("acq.dpa", "acq.dpa_err", "acq.skypa")}
+    assert [getattr(v, "value", v) for v in vals.values()] == [42.1, 0.8, 127.1]

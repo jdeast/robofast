@@ -841,16 +841,15 @@ class SequencerConfig:
     park_timeout: float = 120.0
     #: Rotator home on evidence (docs/guider.md, "Rotation"; JDE 2026-12-11:
     #: the home search is fragile, so only when it is known to be needed):
-    #: when a telescope's guider reports its learned calibration rotation
-    #: over its alarm threshold on ``rotator_home_after`` acquisitions in a
-    #: row, the telescope is parked between targets and its spectrum port's
+    #: when a telescope's guider reports evidence that the sky PA is off
+    #: (``rotation_evidence_n`` significant acquisitions in a row that
+    #: agree), the telescope is parked between targets and its spectrum port's
     #: rotator homed (the telescope's ``Action RotatorFindHome``; the PWI
     #: server refuses unless parked and ``allow_rotator_home``). At most
     #: once a night per telescope (night state), no retry: a failed home is
-    #: an alarm and observing goes on with the learned rotation. Never at
+    #: an alarm and observing goes on. Never at
     #: startup, never a recovery-ladder rung. Off unless a site turns it on.
     rotator_home: bool = False
-    rotator_home_after: int = 2
     rotator_home_timeout: float = 460.0
     #: Per-device abort policy: "abort" discards the frame, "stop" keeps it.
     abort_policy: str = "abort"
@@ -2188,10 +2187,11 @@ class Sequencer:
         except Exception:
             return False  # no evidence: nothing to do
         rot = (st or {}).get("rotation") or {}
-        streak = int(rot.get("over_streak") or 0)
-        if streak < cfg.rotator_home_after:
+        evidence = rot.get("evidence")
+        if not evidence:
             return False
-        theta = rot.get("theta_deg")
+        theta = evidence.get("theta_deg")
+        streak = evidence.get("acquisitions")
         # Once a night, whatever happens next (a fragile mechanism: no retry).
         unit.rotator_home_done = True
         self._night_rotator_home(unit, f"started {self.clock().isoformat(timespec='seconds')}")
@@ -2229,19 +2229,19 @@ class Sequencer:
             )
             self.alarm(
                 unit.name,
-                f"rotator home failed ({exc}); observing on with the learned rotation"
+                f"rotator home failed ({exc}); observing goes on"
                 f" ({theta} deg); not retried tonight",
             )
             return False
         self._night_rotator_home(unit, f"done {self.clock().isoformat(timespec='seconds')}")
-        reset = getattr(unit.guider, "rotation_reset", None)
-        if reset is not None:
+        told = getattr(unit.guider, "rotator_homed", None)
+        if told is not None:
             try:
-                await asyncio.wait_for(reset(), 15.0)
+                await asyncio.wait_for(told(), 15.0)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.warning("%s: guider rotation reset: %r", unit.name, exc)
+                log.warning("%s: telling the guider of the rotator home: %r", unit.name, exc)
         self._event(
             "rotator_home_done", gen=state.gen, telescope=unit.name, result=out, theta_deg=theta
         )
@@ -3351,7 +3351,10 @@ class Sequencer:
                     self._acquisition_failed(state, unit, obs, exc)
                 unit.acquisition_failed_targets.clear()
                 done = (st or {}).get("acquisition") if isinstance(st, dict) else None
-                self._acquired(unit, done)
+                rot = (
+                    ((st or {}).get("rotation") or {}).get("last") if isinstance(st, dict) else None
+                )
+                self._acquired(unit, done, rot)
                 offset = (st or {}).get("offset_guide") if isinstance(st, dict) else None
                 self._event(
                     "guiding",
@@ -4044,10 +4047,33 @@ class Sequencer:
             ) from exc
         raise ObservationFailed(f"{obs.name}: {exc}") from exc
 
-    def _acquired(self, unit: TelescopeUnit, done: dict[str, Any] | None) -> None:
-        """How the guider identified the target: kept for the spectrum's
-        record and the FITS headers (ACQMETH, ACQSTARS)."""
+    def _acquired(
+        self,
+        unit: TelescopeUnit,
+        done: dict[str, Any] | None,
+        rotation: dict[str, Any] | None = None,
+    ) -> None:
+        """How the guider identified the target, and its acquisition's
+        sky-PA check (docs/guider.md, "Rotation"): kept for the spectrum's
+        record and the FITS headers (ACQMETH, ACQSTARS; ACQDPA, ACQDPAER,
+        ACQSKYPA, ACQPAMIS)."""
         unit.acquisition = done
+        if rotation:
+            unit.acquisition = {**(done or {}), "rotation": rotation}
+            for name, value, kw, comment in (
+                ("acq.dpa", rotation.get("theta_vs_config_deg"), "ACQDPA",
+                 "Acq: measured - configured sky PA (deg)"),
+                ("acq.dpa_err", rotation.get("sigma_deg"), "ACQDPAER",
+                 "Acq: sky PA check uncertainty (deg)"),
+                ("acq.skypa", rotation.get("skypa_measured_deg"), "ACQSKYPA",
+                 "Acq: measured sky PA (deg)"),
+                ("acq.pa_mismatch", bool(rotation.get("significant")), "ACQPAMIS",
+                 "Acq: sky PA significantly off (skypa_mismatch)"),
+            ):  # fmt: skip
+                if value is not None:
+                    self.registry.publish(
+                        f"{unit.name}.{name}", value, max_age=None, keyword=kw, comment=comment
+                    )
         if not done:
             return
         for name, value, kw, comment in (

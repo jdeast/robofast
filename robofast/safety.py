@@ -353,15 +353,23 @@ class SafetyConfig:
     #: While the enclosure should be open, a shutter reporting ``ERROR``
     #: (immediately) or unreadable for this long revokes the lease, closes,
     #: and blocks reopening for ``shutter_error_backoff`` seconds, so a
-    #: broken shutter is not cycled every reopen hold.
-    shutter_unreadable_grace: float = 15.0
+    #: broken shutter is not cycled every reopen hold. ``None`` (the
+    #: default): 15 s without a hardware heartbeat; with one, never for an
+    #: unreadable shutter alone -- an alarm, and the heartbeat is the
+    #: backstop, as in legacy ``domeControl.py``: the PAC closes itself when
+    #: the pings stop (onsky1210: a slow Aqawan 1 PAC closed the roof 16 s
+    #: into an open, then held it shut 30 minutes, on a clear night).
+    shutter_unreadable_grace: float | None = None
     shutter_error_backoff: float = 1800.0
     #: A fault channel that cannot be read for this long counts as faulted
     #: (revokes the lease, closes). Until then no new lease is granted, but
     #: an open enclosure is not cycled for one dropped reply (night1124: a
     #: single PAC STATUS read that came back late cost a spectrum and a roof
     #: cycle). A fault the enclosure *reports* still acts at once.
-    fault_unreadable_grace: float = 15.0
+    #: ``None`` (the default): 15 s without a hardware heartbeat; with one,
+    #: an unreadable fault channel alone never closes (it alarms and blocks
+    #: new leases): as ``shutter_unreadable_grace``.
+    fault_unreadable_grace: float | None = None
     #: The enclosure must not run unattended: no lease (so no opening)
     #: unless an operator is on duty, in every mode (module doc; a floor the
     #: modes cannot lower). ``None``: true exactly when there is no hardware
@@ -419,6 +427,10 @@ class SafetyConfig:
         if self.fault_auto_clear_interval <= 0:
             raise ValueError("fault_auto_clear_interval must be > 0")
         hb, timeout = self.heartbeat_interval, self.heartbeat_timeout
+        for key in ("shutter_unreadable_grace", "fault_unreadable_grace"):
+            v = getattr(self, key)
+            if v is not None and not (isinstance(v, (int, float)) and v >= 0):
+                raise ValueError(f"{key}: seconds >= 0, or null")
         if hb is not None:
             if timeout is None:
                 raise ValueError(
@@ -429,6 +441,13 @@ class SafetyConfig:
                     f"heartbeat_interval {hb:g} s must be > 0 and <= heartbeat_timeout/4"
                     f" ({timeout / 4:g} s): at least 4 pings per device timeout"
                 )
+
+    def unreadable_grace(self, value: float | None) -> float | None:
+        """A ``*_unreadable_grace`` resolved: None = never close for an
+        unreadable channel alone (a hardware heartbeat is the backstop)."""
+        if value is not None:
+            return float(value)
+        return 15.0 if self.heartbeat_interval is None else None
 
     @property
     def unwatched(self) -> bool:
@@ -1395,10 +1414,17 @@ class SafetySupervisor:
             # Within the grace a failed read changes nothing but new grants
             # (_grantable); a reported fault stays reported.
             now = time.monotonic()
+            grace = cfg.unreadable_grace(cfg.fault_unreadable_grace)
             if self._fault_unreadable_since is None:
                 self._fault_unreadable_since = now
-                log.warning("%s: %s; %g s grace", self.name, problem, cfg.fault_unreadable_grace)
-            if now - self._fault_unreadable_since < cfg.fault_unreadable_grace:
+                if grace is None:
+                    self._alarm(
+                        f"{problem}; not closing for that alone (the hardware"
+                        " heartbeat is the backstop); no new lease until it reads"
+                    )
+                else:
+                    log.warning("%s: %s; %g s grace", self.name, problem, grace)
+            if grace is None or now - self._fault_unreadable_since < grace:
                 return
             problem = (
                 f"enclosure faults unreadable for {now - self._fault_unreadable_since:.0f} s"
@@ -2017,9 +2043,15 @@ class SafetySupervisor:
         Either way reopening is blocked for ``shutter_error_backoff``.
         """
         cfg = self.config
+        grace = cfg.unreadable_grace(cfg.shutter_unreadable_grace)
         if self._shutter_bad_since is None:
             self._shutter_bad_since = now
-        if status is None and now - self._shutter_bad_since < cfg.shutter_unreadable_grace:
+            if status is None and grace is None:
+                self._alarm(
+                    "cannot read the shutter while open is wanted; not closing for that"
+                    " alone (the hardware heartbeat is the backstop)"
+                )
+        if status is None and (grace is None or now - self._shutter_bad_since < grace):
             return
         if status is None:
             reason = f"shutter unreadable for {now - self._shutter_bad_since:.0f} s"

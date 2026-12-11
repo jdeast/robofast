@@ -639,6 +639,8 @@ async def test_an_unreadable_read_recloses_each_interval(make_rig):
     rig.dome.status_override = "dome server unreachable"
     await asyncio.sleep(1.3)
     assert 2 <= len(_closes(rig)) - before <= 4
+
+
 async def test_regression_20261211_a_roof_stuck_open_is_critical(make_rig):
     """JDE 12-11: a person is paged only when one must act now, "like the
     dome is stuck open". A close that has not reached CLOSED within

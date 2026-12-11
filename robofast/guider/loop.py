@@ -99,8 +99,8 @@ from robofast.guider.calibration import Calibration
 from robofast.guider.centroid import WindowedCOM, find_stars, make_centroider
 from robofast.guider.controller import Controller, Gains
 from robofast.guider.offload import Offloader
-from robofast.transient import is_transient
 from robofast.guider.rotation import RotationMonitor
+from robofast.transient import is_transient
 
 log = logging.getLogger(__name__)
 

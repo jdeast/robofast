@@ -1,0 +1,519 @@
+"""Fiber-focus and fiber-position sweeps on one telescope (JDE 2026-12-11).
+
+For a telescope that an operator already holds in a manual session (the
+console's **Manual control**: ``take``, ``slew`` to a bright star,
+``guide_start``) and that is guiding: step the FAU focuser away from the
+guider's best focus (``POST /focus_offset`` on the guider), or the guide
+setpoint away from the fiber pixel (``POST /fiber_offset``), take one
+KiwiSpec spectrum fed by that telescope alone at each point, and log every
+point to a JSONL file. The spectra's flux against the offset says where
+the fiber's focus and centre are, relative to the guide camera's; the
+results go into the guider config's ``autofocus.fiber_focus_offset`` and
+``guide.fiber_offset`` (docs/guider.md, "Fiber offsets").
+
+Every sweep interleaves the zero point with the offsets (0, a, 0, b, 0,
+...), so each offset point has a baseline on both sides and slow changes
+of seeing, transparency and wind cancel. It ends at zero offset whatever
+happens (an error, Ctrl-C).
+
+A **wind gate**: the sweep does not start while the sustained wind is
+over ``--max-wind`` (mph, default 20), and pauses before each point while
+it is (for up to ``--wind-wait`` s, then it stops). The wind is read from
+the weather server's ObservingConditions (``windspeed``, ``windgust``;
+m/s) and logged with each point. An unreadable wind counts as too windy
+unless ``--allow-unknown-wind``.
+
+The sweep moves only what the guider and the spectrograph service own:
+the FAU focuser (within its configured travel), the guide setpoint (at
+most :data:`~robofast.guider.loop.MAX_FIBER_OFFSET` px), and spectra
+through the KiwiSpec service's queue (it waits its turn behind any
+other client). It never slews, and it does not take or release the manual
+session.
+
+Run it (docs/fiber_sweep.md)::
+
+    python -m robofast.guider.fiber_sweep focus --telescope T1 \\
+        --guider http://127.0.0.1:8141 --kiwispec http://127.0.0.1:8130 \\
+        --weather 127.0.0.1:11111 --log fibfoc_t1.jsonl
+
+``--dry-run`` runs the same sweep against in-process fakes (no network,
+seconds instead of exposures), for rehearsing the arguments and the log.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import math
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("robofast.fiber_sweep")
+
+#: The focus sweep (um at the focuser), interleaved with the zero point.
+FOCUS_UM = (0, 600, 0, 900, 0, 300, 0, 1200, 0)
+#: The xy sweep's amplitudes (arcsec); each makes 0, +x, 0, -x, 0, +y, 0, -y, 0.
+XY_ARCSEC = (0.5, 1.0)
+MPH = 0.44704  # m/s
+
+
+def focus_points(offsets_um: list[float], um_per_step: float) -> list[dict[str, Any]]:
+    """The focus sweep's points: offsets in um, as focuser steps."""
+    if um_per_step <= 0:
+        raise ValueError("um_per_step must be positive")
+    return [
+        {"sweep": "focus", "offset_um": float(u), "offset_steps": round(u / um_per_step)}
+        for u in offsets_um
+    ]
+
+
+def xy_points(amplitudes: list[float], plate_scale: float) -> list[dict[str, Any]]:
+    """The xy sweep's points (arcsec on the sky -> FAU px): for each
+    amplitude a: 0, +x, 0, -x, 0, +y, 0, -y, 0 (no zero repeated between
+    amplitudes)."""
+    if plate_scale <= 0:
+        raise ValueError("plate_scale must be positive")
+    pts: list[tuple[float, float]] = [(0.0, 0.0)]
+    for a in amplitudes:
+        for d in ((a, 0.0), (-a, 0.0), (0.0, a), (0.0, -a)):
+            pts += [d, (0.0, 0.0)]
+    return [
+        {
+            "sweep": "xy",
+            "dx_arcsec": dx,
+            "dy_arcsec": dy,
+            "dx_px": round(dx / plate_scale, 4),
+            "dy_px": round(dy / plate_scale, 4),
+        }
+        for dx, dy in pts
+    ]
+
+
+def object_name(p: dict[str, Any]) -> str:
+    """The spectrum's object name: ``fibfoc+0600`` (um), ``fibxy+050-000``
+    (hundredths of an arcsec). Only ``[A-Za-z0-9_+-]``, so the raw file
+    keeps it as it is."""
+    if p["sweep"] == "focus":
+        return f"fibfoc{round(p['offset_um']):+05d}"
+    return f"fibxy{round(p['dx_arcsec'] * 100):+04d}{round(p['dy_arcsec'] * 100):+04d}"
+
+
+# -- the services ------------------------------------------------------------------------
+
+
+class Weather:
+    """The weather server's ObservingConditions wind (read only)."""
+
+    def __init__(self, address: str, number: int = 0, timeout: float = 5.0) -> None:
+        self.base = f"http://{address}/api/v1/observingconditions/{number}"
+        self.timeout = timeout
+
+    async def wind(self) -> dict[str, float | None]:
+        import httpx
+
+        out: dict[str, float | None] = {}
+        async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as c:
+            for member in ("windspeed", "windgust"):
+                try:
+                    r = await c.get(f"{self.base}/{member}", params={"ClientID": 1})
+                    d = r.json()
+                    ok = r.status_code == 200 and not d.get("ErrorNumber")
+                    out[member] = float(d["Value"]) if ok else None
+                except Exception as exc:
+                    log.warning("weather %s: %r", member, exc)
+                    out[member] = None
+        return out
+
+
+class Sweep:
+    def __init__(self, args: argparse.Namespace, guider: Any, spec: Any, weather: Any) -> None:
+        self.args, self.guider, self.spec, self.weather = args, guider, spec, weather
+        self.log_path = Path(args.log)
+        self.sleep = asyncio.sleep
+        self.now = time.monotonic
+
+    def virtual_time(self) -> None:
+        """The dry run's clock: every wait passes at once, and is counted."""
+        t = [0.0]
+
+        async def sleep(s: float) -> None:
+            t[0] += max(float(s), 0.0)
+            await asyncio.sleep(0)
+
+        self.sleep, self.now = sleep, lambda: t[0]
+
+    # -- logging --
+
+    def write(self, row: dict[str, Any]) -> None:
+        row = {"time": datetime.now(UTC).isoformat(timespec="milliseconds"), **row}
+        with self.log_path.open("a") as f:
+            f.write(json.dumps(row, default=str) + "\n")
+        log.info("%s", json.dumps(row, default=str)[:400])
+
+    # -- the gates --
+
+    async def wind(self) -> tuple[bool, dict[str, Any]]:
+        """(calm enough, the reading in mph)."""
+        w = await self.weather.wind()
+        speed, gust = w.get("windspeed"), w.get("windgust")
+        rec = {
+            "wind_mph": None if speed is None else round(speed / MPH, 1),
+            "gust_mph": None if gust is None else round(gust / MPH, 1),
+        }
+        if speed is None:
+            return bool(self.args.allow_unknown_wind), rec
+        return speed / MPH <= self.args.max_wind, rec
+
+    async def wait_for_calm(self) -> dict[str, Any]:
+        t0 = self.now()
+        while True:
+            calm, rec = await self.wind()
+            if calm:
+                return rec
+            waited = self.now() - t0
+            if waited >= self.args.wind_wait:
+                raise SweepStopped(
+                    f"wind {rec['wind_mph']} mph over {self.args.max_wind} mph for {waited:.0f} s"
+                )
+            self.write({"event": "wind_pause", **rec, "max_wind_mph": self.args.max_wind})
+            await self.sleep(self.args.wind_poll)
+
+    async def guiding(self) -> dict[str, Any]:
+        """The guider's status once it is guiding (bounded)."""
+        t0 = self.now()
+        while True:
+            st = await self.guider.status()
+            if st.get("state") == "guiding":
+                return st
+            if self.now() - t0 >= self.args.guide_wait:
+                raise SweepStopped(f"guider {st.get('state')}: {st.get('reason')}")
+            await self.sleep(1.0)
+
+    # -- one point --
+
+    async def move(self, p: dict[str, Any]) -> dict[str, Any]:
+        if p["sweep"] == "focus":
+            return await self.guider.focus_offset(p["offset_steps"])
+        return await self.guider.fiber_offset(p["dx_px"], p["dy_px"])
+
+    async def expose(self, p: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
+        """One spectrum fed by this telescope; the guider sampled while it
+        exposes. Returns the job's result and the guide statistics."""
+        a, tel = self.args, self.args.telescope
+        ff = st.get("fiber_focus") or {}
+        fib = st.get("fiber_nominal") or st.get("target") or [None, None]
+        off = st.get("fiber_offset") or [None, None]
+        snap = {
+            "object": object_name(p),
+            "guide_state": st.get("state"),
+            "fiber_x": fib[0],
+            "fiber_y": fib[1],
+            "fiber_dx": off[0],
+            "fiber_dy": off[1],
+            "defocus_mm": ff.get("fiber_focus_offset_mm"),
+            "fiber_focus_offset": ff.get("fiber_focus_offset"),
+        }
+        frame = {
+            "kind": "science",
+            "exptime": a.exptime,
+            "object": object_name(p),
+            "telescopes": [tel],
+            "header": {"telescopes": {tel: {k: v for k, v in snap.items() if v is not None}}},
+        }
+        if a.iodine is not None:
+            frame["iodine"] = a.iodine
+        job = await self.spec.expose(**frame)
+        samples: list[dict[str, Any]] = []
+        t0 = self.now()
+        while True:
+            view = await self.spec.job(job["id"], wait=min(5.0, a.exptime))
+            try:
+                gs = await self.guider.status()
+                samples.append({"state": gs.get("state"), **(gs.get("telemetry") or {})})
+            except Exception as exc:
+                samples.append({"error": repr(exc)})
+            if view.get("state") in ("done", "failed", "aborted"):
+                break
+            await self.sleep(0.0)
+            if self.now() - t0 > a.exptime + a.job_timeout:
+                await self.spec.abort(f"fiber sweep: not finished in {a.exptime + a.job_timeout} s")
+                raise SweepStopped(f"spectrum job {job['id']} overran")
+        if view.get("state") != "done":
+            raise SweepStopped(f"spectrum job {job['id']} {view.get('state')}: {view.get('error')}")
+        res = (view.get("results") or [{}])[-1]
+        return {"job": job["id"], "result": res, "guide": _guide_stats(samples)}
+
+    # -- the sweep --
+
+    async def run(self, points: list[dict[str, Any]]) -> int:
+        a = self.args
+        calm, rec = await self.wind()
+        self.write({"event": "start", "points": len(points), "args": _args(a), **rec})
+        if not calm:
+            self.write({"event": "refused", "why": "wind", **rec, "max_wind_mph": a.max_wind})
+            return 3
+        done = 0
+        try:
+            for i, p in enumerate(points):
+                wind = await self.wait_for_calm()
+                moved = await self.move(p)
+                await self.sleep(a.settle)
+                st = await self.guiding()
+                out = await self.expose(p, st)
+                res = out["result"]
+                self.write(
+                    {
+                        "event": "point",
+                        "index": i,
+                        **p,
+                        "object": object_name(p),
+                        "focuser_position": moved.get("focuser_position"),
+                        "fiber_focus_clamped": moved.get("fiber_focus_clamped"),
+                        "setpoint": moved.get("target"),
+                        "fiber_nominal": moved.get("fiber_nominal", st.get("fiber_nominal")),
+                        "plate_scale": st.get("plate_scale"),
+                        **wind,
+                        "guide": out["guide"],
+                        "frame": res.get("file"),
+                        "exptime": res.get("exptime"),
+                        "fau_counts": res.get("fau_counts"),
+                        "expmeter_counts": res.get("expmeter_counts"),
+                        "test": res.get("test"),
+                        "job": out["job"],
+                    }
+                )
+                done += 1
+        except SweepStopped as exc:
+            self.write({"event": "stopped", "why": str(exc), "done": done})
+            return 2
+        finally:
+            await self.zero(points)
+        self.write({"event": "end", "done": done})
+        return 0
+
+    async def zero(self, points: list[dict[str, Any]]) -> None:
+        """Back to zero offset (shielded: also on Ctrl-C)."""
+        sweep = points[0]["sweep"] if points else None
+        try:
+            if sweep == "focus":
+                r = await asyncio.shield(self.guider.focus_offset(0))
+            else:
+                r = await asyncio.shield(self.guider.fiber_offset(0.0, 0.0))
+            self.write({"event": "zeroed", "sweep": sweep, **_pick(r)})
+        except BaseException as exc:
+            self.write({"event": "zero_failed", "sweep": sweep, "error": repr(exc)})
+            log.error("could not return to zero offset: %r: do it by hand", exc)
+
+
+class SweepStopped(Exception):
+    pass
+
+
+def _pick(r: dict[str, Any]) -> dict[str, Any]:
+    keys = ("focuser_position", "fiber_focus_offset", "fiber_offset", "target")
+    return {k: r.get(k) for k in keys if k in r}
+
+
+def _args(a: argparse.Namespace) -> dict[str, Any]:
+    return {k: v for k, v in vars(a).items() if k not in ("func",)}
+
+
+def _guide_stats(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    """Means over the exposure of the guider's window statistics."""
+    out: dict[str, Any] = {"samples": len(samples)}
+    states = [s.get("state") for s in samples]
+    out["all_guiding"] = bool(samples) and all(s == "guiding" for s in states)
+    for k in ("residual_rms", "residual_rms_arcsec", "flux", "fwhm", "fwhm_arcsec"):
+        v = [
+            float(s[k])
+            for s in samples
+            if isinstance(s.get(k), int | float) and math.isfinite(float(s[k]))
+        ]
+        out[k] = round(sum(v) / len(v), 4) if v else None
+    return out
+
+
+# -- the dry run's fakes -----------------------------------------------------------------
+
+
+class FakeGuider:
+    """A guider guiding on a star; the focus offset and the setpoint move
+    instantly, the flux falls with either (for a log that looks like one)."""
+
+    def __init__(self, best: float = 24400.0, max_step: float = 60000.0) -> None:
+        self.best, self.max_step = best, max_step
+        self.position, self.offset = best, (0.0, 0.0)
+        self.fiber = [949.3, 618.8]
+        self.calls: list[tuple[str, Any]] = []
+
+    async def status(self) -> dict[str, Any]:
+        d = abs(self.position - self.best) / 1000.0 + math.hypot(*self.offset) / 4.0
+        return {
+            "state": "guiding",
+            "fiber_nominal": self.fiber,
+            "fiber_offset": list(self.offset),
+            "target": [self.fiber[0] + self.offset[0], self.fiber[1] + self.offset[1]],
+            "plate_scale": 0.265,
+            "fiber_focus": {
+                "fiber_focus_best": self.best,
+                "fiber_focus_offset": self.position - self.best,
+                "fiber_focus_offset_mm": (self.position - self.best) / 1000.0,
+                "focuser_position": self.position,
+            },
+            "telemetry": {
+                "residual_rms": 0.15,
+                "residual_rms_arcsec": 0.04,
+                "flux": 5.0e4 / (1.0 + d * d),
+                "fwhm": 4.0 + 3.0 * d,
+            },
+        }
+
+    async def focus_offset(self, offset: float) -> dict[str, Any]:
+        self.calls.append(("focus_offset", offset))
+        target = min(max(self.best + offset, 0.0), self.max_step)
+        self.position = target
+        return {
+            "fiber_focus_best": self.best,
+            "fiber_focus_offset": offset,
+            "fiber_focus_offset_mm": offset / 1000.0,
+            "fiber_focus_clamped": target != self.best + offset,
+            "focuser_position": round(target),
+            "base": "autofocus",
+        }
+
+    async def fiber_offset(self, dx: float, dy: float) -> dict[str, Any]:
+        self.calls.append(("fiber_offset", (dx, dy)))
+        self.offset = (dx, dy)
+        return {
+            "fiber_nominal": self.fiber,
+            "fiber_offset": [dx, dy],
+            "target": [self.fiber[0] + dx, self.fiber[1] + dy],
+        }
+
+
+class FakeKiwiSpec:
+    """A spectrograph that finishes each frame at once (a test frame)."""
+
+    def __init__(self) -> None:
+        self.frames: list[dict[str, Any]] = []
+
+    async def expose(self, **frame: Any) -> dict[str, Any]:
+        self.frames.append(frame)
+        return {"id": len(self.frames), "state": "queued"}
+
+    async def job(self, job_id: int, wait: float = 0.0) -> dict[str, Any]:
+        f = self.frames[job_id - 1]
+        name = f"n20261211.{f['object']}.test.{job_id:04d}.fits"
+        res = {"file": name, "exptime": f["exptime"], "test": True, "fau_counts": None}
+        return {"id": job_id, "state": "done", "results": [res]}
+
+    async def abort(self, reason: str) -> dict[str, Any]:
+        return {"ended": True}
+
+
+class FakeWeather:
+    def __init__(self, mph: list[float | None] | float | None = 8.0) -> None:
+        self.mph = mph if isinstance(mph, list) else [mph]
+        self.reads = 0
+
+    async def wind(self) -> dict[str, float | None]:
+        v = self.mph[min(self.reads, len(self.mph) - 1)]
+        self.reads += 1
+        if v is None:
+            return {"windspeed": None, "windgust": None}
+        return {"windspeed": v * MPH, "windgust": 1.5 * v * MPH}
+
+
+# -- the command line --------------------------------------------------------------------
+
+
+def _floats(s: str) -> list[float]:
+    return [float(v) for v in s.split(",") if v.strip()]
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python -m robofast.guider.fiber_sweep",
+        description="Fiber-focus or fiber-position sweep on one guiding telescope.",
+    )
+    p.add_argument("sweep", choices=("focus", "xy"))
+    p.add_argument("--telescope", required=True, help="as the KiwiSpec service names it (T1)")
+    p.add_argument("--guider", help="the telescope's guider service URL")
+    p.add_argument("--kiwispec", help="the KiwiSpec service URL")
+    p.add_argument("--weather", help="the weather server (host:port, Alpaca)")
+    p.add_argument("--log", required=True, help="JSONL log (appended)")
+    p.add_argument("--exptime", type=float, default=60.0, help="s per spectrum (60)")
+    p.add_argument("--iodine", default="out", help="in, out or none (service default)")
+    p.add_argument(
+        "--offsets-um",
+        type=_floats,
+        default=list(FOCUS_UM),
+        help="focus offsets in um (default 0,600,0,900,0,300,0,1200,0)",
+    )
+    p.add_argument(
+        "--um-per-step", type=float, default=1.0, help="focuser um per step (MINERVA 1.0)"
+    )
+    p.add_argument(
+        "--xy-arcsec",
+        type=_floats,
+        default=list(XY_ARCSEC),
+        help="xy amplitudes in arcsec (default 0.5,1.0)",
+    )
+    p.add_argument("--plate-scale", type=float, help="FAU arcsec/px (default: the guider's)")
+    p.add_argument("--settle", type=float, default=10.0, help="s after each move (10)")
+    p.add_argument("--max-wind", type=float, default=20.0, help="sustained wind limit, mph (20)")
+    p.add_argument("--wind-wait", type=float, default=900.0, help="s to wait for calm (900)")
+    p.add_argument("--wind-poll", type=float, default=30.0, help="s between wind reads (30)")
+    p.add_argument("--allow-unknown-wind", action="store_true")
+    p.add_argument("--guide-wait", type=float, default=120.0, help="s to wait for guiding")
+    p.add_argument("--job-timeout", type=float, default=300.0, help="s past exptime per frame")
+    p.add_argument("--queue-wait", type=float, default=900.0, help="s in the KiwiSpec queue")
+    p.add_argument(
+        "--dry-run", action="store_true", help="against in-process fakes; nothing is contacted"
+    )
+    p.add_argument("--dry-wind", type=float, default=8.0, help="the dry run's wind, mph")
+    return p
+
+
+async def amain(argv: list[str] | None = None, fakes: tuple[Any, Any, Any] | None = None) -> int:
+    a = parser().parse_args(argv)
+    if a.iodine == "none":
+        a.iodine = None
+    if a.dry_run or fakes is not None:
+        guider, spec, weather = fakes or (FakeGuider(), FakeKiwiSpec(), FakeWeather(a.dry_wind))
+    else:
+        if not (a.guider and a.kiwispec and a.weather):
+            raise SystemExit("--guider, --kiwispec and --weather are required (or --dry-run)")
+        from robofast.devices.kiwispec_service import KiwiSpecRemote
+        from robofast.guider.service import GuiderRemote
+
+        guider = GuiderRemote(a.guider, scope=a.telescope, timeout=10.0)
+        spec = KiwiSpecRemote(
+            a.kiwispec, client=f"fiber_sweep/{a.telescope}", queue_wait=a.queue_wait
+        )
+        weather = Weather(a.weather)
+    if a.sweep == "focus":
+        points = focus_points(a.offsets_um, a.um_per_step)
+    else:
+        scale = a.plate_scale or (await guider.status()).get("plate_scale")
+        if not scale:
+            raise SystemExit("no plate scale: give --plate-scale (MINERVA FAU 0.265)")
+        points = xy_points(a.xy_arcsec, float(scale))
+    sweep = Sweep(a, guider, spec, weather)
+    if a.dry_run or fakes is not None:
+        sweep.virtual_time()
+    return await sweep.run(points)
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    return asyncio.run(amain(argv))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

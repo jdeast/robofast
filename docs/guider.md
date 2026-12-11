@@ -407,6 +407,36 @@ On T4's FAU (2026-12-11, HR 179, 2 s exposures, started 900 steps out):
 calibrate (17 points) 24397 +- 38 in 279 s; vcurve 24436 +- 153 in 75 s
 (3 exposures); donut 24273 +- 287 in 62 s (2 exposures).
 
+### Fiber offsets
+
+The guide camera's best focus and the fiber pixel need not be where the
+fiber takes the most light. Two settings correct for that (JDE
+2026-12-11); both default to zero, which changes nothing:
+
+- **`autofocus.fiber_focus_offset`** (focuser steps; at MINERVA's
+  `um_per_step` 1.0, um): after every successful FAU autofocus the focuser
+  goes to best focus plus the offset, clamped to the focuser's travel
+  (`min_position`, `max_position`, else `MaxStep`) with a warning. The
+  FocusStore and the temperature model keep the guider's best focus.
+  `POST /focus_offset {"offset": steps}` moves to the last best focus plus
+  `offset` (not cumulative; from the position now if this service has not
+  focused yet). `docs/autofocus.md`, "Fiber focus offset".
+- **`guide.fiber_offset`** `[dx, dy]` (FAU pixels, at most 50 each): the
+  guide setpoint is the fiber pixel (the configured `target`, the located
+  fiber, or `POST /start`'s `target`) plus the offset; offset guiding
+  measures its setpoint from that point. `POST /fiber_offset {"dx",
+  "dy"}` changes it, also while guiding (the setpoint moves, the
+  controller keeps its state). `POST /target` still sets the raw setpoint.
+
+Recorded: `GET /status` has `fiber_nominal`, `fiber_offset`, `plate_scale`
+and `fiber_focus` (best focus, offset in steps and mm, focuser position,
+whether it was clamped); the sequencer's `fau_autofocus` event has the
+offset and the focuser position; the spectrum sidecar's `guide.<tel>` has
+`fiber_nominal`, `fiber_offset` and `fiber_focus`; the KiwiSpec header has
+`XFIBERn`/`YFIBERn` (the fiber pixel), `XFIBOFFn`/`YFIBOFFn` (the offset)
+and `DEFOCUSn` (the focus offset, mm). To measure them on the sky:
+`docs/fiber_sweep.md`.
+
 ## Offloading
 
 The `Offloader` watches the tip/tilt's mean position over `window` seconds
@@ -487,7 +517,8 @@ built-in `robofast.devices` plug-in. In short:
 - `POST /start` (`target`, `mode`, `exposure`, `dec`; `offset_guide` to
   guide on an offset star: `docs/offset_guiding.md`), `/stop`, `/mode`
   (`closed`, or `open`: measure only, for commissioning), `/target` (moves
-  the setpoint, keeps the controller's state), `/gains`, `/roi`,
+  the setpoint, keeps the controller's state), `/fiber_offset` and
+  `/focus_offset` ("Fiber offsets"), `/gains`, `/roi`,
   `/exposure`, `/locate`, `/calibrate`;
 - `POST /reconnect`: stop guiding if it is, close the guide camera and open
   it again (state `idle`; 503 if it does not open): the recovery ladder's

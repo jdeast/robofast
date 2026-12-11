@@ -1106,3 +1106,56 @@ async def test_a_guider_without_autofocus_is_asked_once(make_rig, tmp_path):
     await run_to_end(rig)
     assert all(g.focus_calls == 1 for g in rig.guiders)
     assert len(rig.spec.science()) == 2
+
+
+class OffsetGuider(FocusingGuider):
+    """A guider with a fiber focus offset and a fiber offset (JDE 2026-12-11)."""
+
+    def __init__(self, timeline, scope):
+        super().__init__(
+            timeline,
+            scope,
+            result={
+                "success": True,
+                "method": "vcurve",
+                "focus": 24400.0,
+                "fiber_focus_offset": 300.0,
+                "fiber_focus_clamped": False,
+                "focuser_position": 24700,
+            },
+        )
+
+    async def status(self):
+        st = await super().status()
+        st["target"] = [950.0, 615.5]
+        st["fiber_nominal"] = [949.0, 617.0]
+        st["fiber_offset"] = [1.0, -1.5]
+        st["fiber_focus"] = {
+            "fiber_focus_best": 24400.0,
+            "fiber_focus_offset": 300.0,
+            "fiber_focus_offset_mm": 0.3,
+            "fiber_focus_clamped": False,
+            "focuser_position": 24700,
+        }
+        return st
+
+
+async def test_the_fiber_offsets_reach_the_event_the_header_and_the_sidecar(make_rig, tmp_path):
+    plan = StaticPlan([spectrum_target()], ["t1", "t2"])
+    rig = rv_rig(make_rig, tmp_path, plan)
+    for name in ("t1", "t2"):
+        rig.sequencer.units[name].guider = OffsetGuider(rig.timeline, name)
+    await run_to_end(rig)
+    for e in events(rig, "fau_autofocus"):
+        assert e.detail["focus"] == 24400.0 and e.detail["fiber_focus_offset"] == 300.0
+        assert e.detail["focuser_position"] == 24700
+    [frame] = rig.spec.science()
+    for snap in frame["header"]["telescopes"].values():
+        # XFIBER is the fiber pixel, not the setpoint; the offset beside it.
+        assert (snap["fiber_x"], snap["fiber_y"]) == (949.0, 617.0)
+        assert (snap["fiber_dx"], snap["fiber_dy"]) == (1.0, -1.5)
+        assert snap["defocus_mm"] == 0.3 and snap["fiber_focus_offset"] == 300.0
+    [rec] = rig.sequencer.spectrum_records
+    g = rec["guide"]["t1"]
+    assert g["fiber_offset"] == [1.0, -1.5] and g["fiber_nominal"] == [949.0, 617.0]
+    assert g["fiber_focus"]["focuser_position"] == 24700

@@ -54,6 +54,9 @@ ROBOFAST_ONLY = {
     "ENCTOUT",
     *(f"TARGEPO{n}" for n in range(1, 5)),
     *(f"ROTOFF{n}" for n in range(1, 5)),
+    # The star's offset from the fiber pixel (the guider's fiber_offset).
+    *(f"XFIBOFF{n}" for n in range(1, 5)),
+    *(f"YFIBOFF{n}" for n in range(1, 5)),
 }
 
 
@@ -262,6 +265,24 @@ def test_faustat_states():
         assert json.loads(KiwiSpec._header(r))["FAUSTAT1"][0] == want
     r = full_result(feeding=("T1",), snaps={"T1": snap(guide_state=None)})
     assert json.loads(KiwiSpec._header(r))["FAUSTAT1"][0] == "UNKNOWN"
+
+
+def test_fiber_offsets_and_defocus_per_telescope():
+    """The fiber pixel (XFIBER), the star's offset from it (XFIBOFF) and the
+    FAU fiber focus offset (DEFOCUS, mm); UNKNOWN when the guider gave none."""
+    snaps = {
+        "T1": snap(fiber_dx=0.5, fiber_dy=-1.25, defocus_mm=0.3, fiber_focus_offset=300.0),
+        "T2": snap(),
+    }
+    r = full_result(feeding=("T1", "T2"), snaps=snaps)
+    h = json.loads(KiwiSpec._header(r, kh.HeaderConfig()))
+    assert h["XFIBER1"][0] == 295.0574 and h["YFIBER1"][0] == 222.8139
+    assert h["XFIBOFF1"][0] == 0.5 and h["YFIBOFF1"][0] == -1.25
+    assert h["DEFOCUS1"] == [0.3, "Intentional defocus (mm)"]
+    assert h["XFIBOFF2"][0] == "UNKNOWN" and h["DEFOCUS2"][0] == "UNKNOWN"
+    r = full_result(feeding=("T1",), snaps={"T1": snap(defocus_mm=0.0, fiber_dx=0.0)})
+    h = json.loads(KiwiSpec._header(r, kh.HeaderConfig()))
+    assert h["DEFOCUS1"][0] == 0.0 and h["XFIBOFF1"][0] == 0.0
 
 
 def test_fluxmid_per_telescope():

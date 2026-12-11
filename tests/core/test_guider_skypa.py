@@ -134,3 +134,57 @@ def test_pointing_offset_is_sent_in_moves_within_max_offset(monkeypatch):
     assert len(moves) == 6 and all(abs(e) <= 60 and abs(n) <= 60 for e, n in moves)
     assert sum(e for e, _ in moves) == pytest.approx(313.9, abs=5)
     assert sum(n for _, n in moves) == pytest.approx(212.2, abs=5)
+
+
+def test_the_guider_focuses_with_its_own_camera(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import robofast.alpaca_client as ac
+    import robofast.autofocus as afmod
+    from robofast.guider import service as svc
+
+    class Dev:
+        def __init__(self, address, kind, number):
+            self.where = (address, kind, number)
+
+        async def connect(self, timeout):
+            pass
+
+    seen = {}
+
+    class AF:
+        def __init__(self, tel, cfg, focuser, *, exposer, store, key, event):
+            seen.update(tel=tel, exptime=cfg.exptime, key=key, focuser=focuser.dev.where)
+            self.exposer = exposer
+
+        async def run(self, method, start=None):
+            frame = await self.exposer(2.0)
+            seen.update(method=method, shape=frame.shape)
+            return afmod.AutofocusResult("t4", method, success=True, focus=24400.0)
+
+    monkeypatch.setattr(ac, "AlpacaDevice", Dev)
+    monkeypatch.setattr(afmod, "Autofocus", AF)
+
+    class Cam:
+        async def expose(self, t, roi, gain):
+            return SimpleNamespace(data=np.zeros((1216, 1936)))
+
+    s = svc.GuiderService.__new__(svc.GuiderService)
+    s.config = SimpleNamespace(
+        autofocus={
+            "focuser": "127.0.0.1:11124/0",
+            "store": str(tmp_path / "f.json"),
+            "exptime": 3,
+            "config": {"optics": {"f_ratio": 6.5, "pixel_size": 5.86, "pixel_scale": 0.265}},
+        },
+        scope="t4",
+        port="fau",
+    )
+    s._af_focuser = None
+    s.guider = SimpleNamespace(
+        camera=Cam(), _acq_roi=lambda: None, config=SimpleNamespace(gain=None)
+    )
+    out = asyncio.run(s.autofocus({}))
+    assert out["success"] and out["focus"] == 24400.0 and out["method"] == "vcurve"
+    assert seen["focuser"] == ("127.0.0.1:11124", "focuser", 0) and seen["key"] == "t4/fau/-"
+    assert seen["exptime"] == 3.0 and seen["shape"] == (1216, 1936)

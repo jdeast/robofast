@@ -924,3 +924,61 @@ async def test_a_cloudy_guider_loses_its_star_then_fails_and_cannot_acquire():
     g.set_clouds(False)
     await g.start()
     assert g.guiding and g.started_at is not None
+
+
+# -- FAU autofocus before a spectrum (legacy acquireFocusGuide) ---------------------
+
+
+class FocusingGuider(FakeGuider):
+    def __init__(self, timeline, scope, *, result=None, error=None):
+        super().__init__(timeline, scope)
+        self.result = result or {"success": True, "method": "vcurve", "focus": 24400.0}
+        self.error = error
+        self.focus_calls = 0
+
+    async def autofocus(self, **kw):
+        self.focus_calls += 1
+        self._log("autofocus")
+        if self.error:
+            raise GuiderError(self.error)
+        return self.result
+
+
+def _focus_rig(make_rig, tmp_path, plan, **guider_kw):
+    rig = rv_rig(make_rig, tmp_path, plan)
+    rig.guiders = []
+    for name in ("t1", "t2"):
+        g = FocusingGuider(rig.timeline, name, **guider_kw)
+        rig.sequencer.units[name].guider = g
+        rig.guiders.append(g)
+    return rig
+
+
+async def test_regression_20261211_the_fau_is_focused_before_each_spectrum(make_rig, tmp_path):
+    # onsky 2026-12-10/11: robofast never focused the FAU; T4 sat ~900
+    # steps from its focus (legacy focused before every spectrum).
+    plan = StaticPlan([spectrum_target("a"), spectrum_target("b")], ["t1", "t2"])
+    rig = _focus_rig(make_rig, tmp_path, plan)
+    await run_to_end(rig)
+    for g in rig.guiders:
+        assert g.focus_calls == 2
+        calls = [c for c in g.calls if c in ("autofocus", "start")]
+        assert calls == ["autofocus", "start", "autofocus", "start"]
+    assert len(events(rig, "fau_autofocus")) == 4
+    assert len(rig.spec.science()) == 2
+
+
+async def test_a_failed_fau_focus_does_not_stop_the_spectrum(make_rig, tmp_path):
+    plan = StaticPlan([spectrum_target()], ["t1", "t2"])
+    rig = _focus_rig(make_rig, tmp_path, plan, error="guider t1 POST /autofocus: 503 no star")
+    await run_to_end(rig)
+    assert len(events(rig, "fau_autofocus_failed")) == 2
+    assert len(rig.spec.science()) == 1
+
+
+async def test_a_guider_without_autofocus_is_asked_once(make_rig, tmp_path):
+    plan = StaticPlan([spectrum_target("a"), spectrum_target("b")], ["t1", "t2"])
+    rig = _focus_rig(make_rig, tmp_path, plan, error="guider POST /autofocus: 409 no autofocus config")
+    await run_to_end(rig)
+    assert all(g.focus_calls == 1 for g in rig.guiders)
+    assert len(rig.spec.science()) == 2

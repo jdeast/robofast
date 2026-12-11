@@ -117,6 +117,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import time
 import logging
 import math
 import signal
@@ -223,6 +224,13 @@ class GuiderServiceConfig:
     #: server (default mount.address), "refresh"?: s (default 30)}``.
     #: Replaces any stored mount calibration.
     sky_pa: dict[str, Any] | None = None
+    #: Autofocus with this camera (``POST /autofocus``; legacy focused the
+    #: FAU before every spectrum, rv_control.acquireFocusGuide):
+    #: ``{"focuser": "host:port/n" (the Alpaca focuser of this port),
+    #: "store": FocusStore path (calibrations, last focus), "method":
+    #: default "vcurve", "exptime": s (default 2), "config": the
+    #: :class:`~robofast.autofocus.AutofocusConfig` fields}``.
+    autofocus: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> GuiderServiceConfig:
@@ -426,6 +434,7 @@ class GuiderService:
         self._server: asyncio.Server | None = None
         self._writers: set[asyncio.StreamWriter] = set()
         self._busy: str | None = None
+        self._af_focuser: Any = None
         self.sky_pa: Any = None
         self._sky_pa_task: asyncio.Task[None] | None = None
 
@@ -786,6 +795,14 @@ class GuiderService:
                 async with self._hold("locate"):
                     x, y = await g.locate_fiber()
                 return 200, {"target": [x, y]}
+            if parts == ["autofocus"]:
+                self._refuse_if_busy()
+                if g.running:
+                    raise _HTTPError(409, "stop guiding before focusing")
+                if not self.config.autofocus:
+                    raise _HTTPError(409, "no autofocus config")
+                async with self._hold("autofocus"):
+                    return 200, await self.autofocus(args)
             if parts == ["calibrate"]:
                 self._refuse_if_busy()
                 if g.running:
@@ -802,6 +819,63 @@ class GuiderService:
             return 503, {"error": f"{type(exc).__name__}: {exc}"}
         except (ValueError, TypeError, KeyError) as exc:
             return 400, {"error": f"bad request: {exc!r}"}
+
+    async def autofocus(self, args: dict[str, Any]) -> dict[str, Any]:
+        """One autofocus run with this camera (config ``autofocus``):
+        ``method`` (vcurve, donut, sweep or calibrate), ``exptime``,
+        ``start``. Returns the result (the focuser left at the new focus, or
+        back where it started on failure)."""
+        from dataclasses import asdict
+
+        from robofast.alpaca_client import AlpacaDevice
+        from robofast.autofocus import Autofocus, AutofocusConfig, FocusStore
+        from robofast.config import device_address
+
+        spec = dict(self.config.autofocus or {})
+        g = self.guider
+        if self._af_focuser is None:
+            address, number = device_address(str(spec["focuser"]))
+            dev = AlpacaDevice(address, "focuser", number)
+            await dev.connect(timeout=30)
+            self._af_focuser = dev
+        exptime = float(args.get("exptime") or spec.get("exptime", 2.0))
+        cfg = AutofocusConfig.from_dict({**spec.get("config", {}), "exptime": exptime})
+        roi, gain = g._acq_roi(), g.config.gain
+
+        async def expose(t: float) -> np.ndarray:
+            return (await g.camera.expose(t, roi, gain)).data
+
+        events: list[dict[str, Any]] = []
+
+        def event(what: str, **detail: Any) -> None:
+            events.append({"what": what, **detail})
+            log.info("autofocus %s %s", what, json.dumps(detail, default=str)[:300])
+
+        method = str(args.get("method") or spec.get("method", "vcurve"))
+        af = Autofocus(
+            self.config.scope,
+            cfg,
+            _Timeouts(self._af_focuser, 30.0),
+            exposer=expose,
+            store=FocusStore(spec.get("store")),
+            key=FocusStore.key(self.config.scope, self.config.port, None),
+            event=event,
+        )
+        start = args.get("start")
+        start = None if start is None else float(start)
+        t0 = time.monotonic()
+        if method == "calibrate":
+            res = await af.calibrate(start=start)
+        else:
+            res = await af.run(method, start=start)
+        out = {
+            k: v
+            for k, v in asdict(res).items()
+            if k in ("telescope", "method", "success", "focus", "focus_err", "hfd_at_focus",
+                     "seeing", "exposures", "message", "fallbacks", "start")
+        }
+        out["wall"] = round(time.monotonic() - t0, 1)
+        return out
 
     def _point_sky(self, ra: float, dec: float) -> None:
         """The simulated sky's star field around the target (``sim.sky``).
@@ -1092,6 +1166,22 @@ class GuiderTimeout(GuiderError):
     retries status reads before giving up."""
 
 
+class _Timeouts:
+    """An AlpacaDevice with a default timeout, as the Grant Autofocus wants."""
+
+    def __init__(self, dev: Any, timeout: float) -> None:
+        self.dev, self.timeout = dev, timeout
+
+    async def get(self, member: str, **kw: Any) -> Any:
+        return await self.dev.get(member, timeout=kw.pop("timeout", self.timeout), **kw)
+
+    async def set(self, member: str, value: Any, **kw: Any) -> None:
+        await self.dev.set(member, value, timeout=kw.pop("timeout", self.timeout))
+
+    async def call(self, member: str, *args: Any, **kw: Any) -> Any:
+        return await self.dev.call(member, *args, timeout=kw.pop("timeout", self.timeout))
+
+
 class GuiderRemote:
     """The service's API, for the sequencer (its ``guider`` hook).
 
@@ -1162,6 +1252,15 @@ class GuiderRemote:
 
     async def status(self) -> dict[str, Any]:
         return await self._call("GET", "/status")
+
+    async def autofocus(
+        self, *, method: str | None = None, exptime: float | None = None, timeout: float = 900.0
+    ) -> dict[str, Any]:
+        """Focus with the guide camera (the service's ``autofocus``); the
+        result. Raises :class:`GuiderError` if the service cannot (409 "no
+        autofocus config": not configured)."""
+        body = {k: v for k, v in (("method", method), ("exptime", exptime)) if v is not None}
+        return await self._call("POST", "/autofocus", body, timeout=timeout)
 
     async def start(self, **params: Any) -> dict[str, Any]:
         await self._call("POST", "/start", params)

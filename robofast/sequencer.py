@@ -435,7 +435,7 @@ from robofast.cooling import (
     is_cooling_fault,
 )
 from robofast.escalation import DEFAULT_SAFE, AgentResult, Incident, fault_signature, run_agent
-from robofast.guider.base import AcquisitionFailed
+from robofast.guider.base import AcquisitionFailed, GuiderError
 from robofast.imagebytes import ImageArray, fits_order
 from robofast.imaging import FrameWriteFailed, Imaging, PendingFrame
 from robofast.instruments import SpectrographBusy, SpectrographError, SpectrographFault
@@ -723,6 +723,8 @@ class TelescopeUnit:
     autofocus: AutofocusSetup | None = None
     consecutive_errors: int = field(default=0, init=False)
     #: Targets whose acquisition failed since the last one that succeeded.
+    #: The guider said it has no autofocus config (fau_autofocus skipped).
+    fau_autofocus_unconfigured: bool = False
     acquisition_failed_targets: set[str] = field(default_factory=set, init=False)
     #: The observation it last reported ``unsupported`` (cleared by any other
     #: outcome): the same one again counts as an error (module doc).
@@ -846,6 +848,12 @@ class SequencerConfig:
     #: skipped, no device recovery); this many different targets failing in
     #: a row count as the telescope's error (onsky1210).
     max_acquisition_failures: int = 3
+    #: Before guiding a spectrum, focus with the guide camera (the guider's
+    #: ``autofocus``; legacy rv_control.acquireFocusGuide focused the FAU
+    #: before every spectrum). A guider without an autofocus config is
+    #: skipped (once noted); a failed focus is alarmed and the spectrum goes on
+    #: at the focus it had.
+    fau_autofocus: bool = True
     #: Bound on one call to the plan provider's ``next_observation``.
     plan_timeout: float = 30.0
     #: At startup, how often to re-check a predecessor's lease or retry its
@@ -3226,6 +3234,8 @@ class Sequencer:
                     extra["pointing_sigma"] = sigma
                 if obs.guide_offset is not None:
                     extra["offset_guide"] = obs.guide_offset
+                if obs.spectrum:
+                    await self._fau_autofocus(state, unit, obs)
                 try:
                     st = await unit.guider.start(
                         dec=dec,
@@ -3867,6 +3877,37 @@ class Sequencer:
         if built is None or not math.isfinite(built.cv_rms):
             return None
         return float(built.cv_rms)
+
+    async def _fau_autofocus(self, state: _Generation, unit: TelescopeUnit, obs: Any) -> None:
+        """Focus with the guide camera before a spectrum (``fau_autofocus``);
+        never fails the observation (module doc of the setting)."""
+        focus = getattr(unit.guider, "autofocus", None)
+        if not self.config.fau_autofocus or focus is None or unit.fau_autofocus_unconfigured:
+            return
+        try:
+            res = await focus()
+        except GuiderError as exc:
+            if "no autofocus config" in str(exc):
+                unit.fau_autofocus_unconfigured = True
+                self._event("fau_autofocus_unconfigured", telescope=unit.name)
+                return
+            self._event(
+                "fau_autofocus_failed",
+                gen=state.gen,
+                telescope=unit.name,
+                target=obs.name,
+                error=str(exc)[:300],
+                level="warning",
+            )
+            return
+        self._event(
+            "fau_autofocus",
+            gen=state.gen,
+            telescope=unit.name,
+            target=obs.name,
+            level="info" if res.get("success") else "warning",
+            **{k: res.get(k) for k in ("success", "method", "focus", "focus_err", "seeing", "wall", "message")},
+        )
 
     def _acquisition_failed(
         self, state: _Generation, unit: TelescopeUnit, obs: Observation, exc: Exception

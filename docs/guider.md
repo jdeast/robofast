@@ -294,6 +294,23 @@ disk never delays the loop; rows that cannot be written are kept
 shows it (`guide_log`). At MINERVA's FAU rate (seconds per frame) a night
 is a few MB; a fast tip/tilt loop at 100 Hz writes ~50 MB a night.
 
+### Focusing the guide camera before a spectrum
+
+Legacy focused the FAU before every spectrum (`rv_control.acquireFocusGuide`:
+autofocus, then `fauguide`). With an `autofocus` section in the guider's
+config (`focuser`, the Alpaca focuser of this port; `store`, a FocusStore
+file; `method`, default `vcurve`; `exptime`; `config`, the
+`AutofocusConfig` fields with the FAU's `optics` and `min_stars: 1`, since
+the FAU sees the target star alone), `POST /autofocus` focuses with the
+guide camera, and the sequencer (`fau_autofocus`, on by default) calls it
+after the slew and before every guided spectrum's acquisition. A failed
+focus is alarmed (`fau_autofocus_failed`) and the spectrum goes on at the
+focus it had; a guider without the section is noted once and skipped.
+
+On T4's FAU (2026-12-11, HR 179, 2 s exposures, started 900 steps out):
+calibrate (17 points) 24397 +- 38 in 279 s; vcurve 24436 +- 153 in 75 s
+(3 exposures); donut 24273 +- 287 in 62 s (2 exposures).
+
 ## Offloading
 
 The `Offloader` watches the tip/tilt's mean position over `window` seconds

@@ -10,6 +10,7 @@ star's displacement after one move tells the rotation exactly."""
 
 from __future__ import annotations
 
+import json
 import math
 
 import numpy as np
@@ -229,3 +230,89 @@ async def test_regression_20261211_the_acquire_timeout_says_where_the_acquisitio
     remote._call, remote.status, remote.stop = call, status, stop
     with pytest.raises(AcquisitionFailed, match=r"acquiring: step 4: star 60\.8 px"):
         await remote.start()
+
+
+# -- the learned rotation persisted (the automatic calibrateRotator) ----------------
+
+
+def _learn(g, theta_deg: float) -> None:
+    """One accepted estimate of ``theta_deg`` (as a coarse move would give)."""
+    a = math.radians(theta_deg)
+    p = np.array([40.0, 0.0])
+    q = 40.0 * np.array([math.cos(a), math.sin(a)])
+    assert g._learn_rotation(p, q)
+
+
+async def _service(tmp_path, **kw):
+    from robofast.guider.service import GuiderService
+    from tests.core.test_guider_loop import _service_config
+
+    return await GuiderService(_service_config(tmp_path, **kw)).start()
+
+
+async def test_the_learned_rotation_survives_a_guider_restart(tmp_path):
+    svc = await _service(tmp_path, sky_pa={"rotator_offset": 102.88})
+    try:
+        _learn(svc.guider, 42.0)
+        path = svc.rotation_path()
+        assert path is not None and path.exists()
+        rec = json.loads(path.read_text())
+        assert abs(rec["theta_deg"] - 42.0) < 1e-6 and rec["estimates"] == 1
+    finally:
+        await svc.stop()
+    svc2 = await _service(tmp_path, sky_pa={"rotator_offset": 102.88})
+    try:
+        g = svc2.guider
+        assert abs(g.rotation_deg - 42.0) < 1e-6 and g.rotation_estimates == 1
+        rot = svc2.status()["rotation"]
+        assert rot["rotator_offset_config"] == 102.88
+        assert rot["rotator_offset_learned"] == round((102.88 + 42.0) % 360.0, 2)
+        assert rot["age_days"] is not None and rot["age_days"] < 0.01
+        # Moves and mount guiding start from it at once.
+        plain = Calibration("mount", "fau", [[2.0, 0.0], [0.0, 2.0]])
+        assert not np.allclose(g._corrected(plain).m, plain.m)
+    finally:
+        await svc2.stop()
+
+
+async def test_a_rotator_home_resets_the_learned_rotation(tmp_path):
+    import httpx
+
+    svc = await _service(tmp_path)
+    try:
+        _learn(svc.guider, -50.0)
+        assert svc.rotation_path().exists()
+        async with httpx.AsyncClient(base_url=svc.url, trust_env=False, timeout=10) as http:
+            r = await http.post("/rotation/reset", json={})
+            assert r.status_code == 200, r.text
+            assert r.json()["rotation"]["estimates"] == 0
+        assert not svc.rotation_path().exists()
+    finally:
+        await svc.stop()
+    svc2 = await _service(tmp_path)
+    try:
+        assert svc2.guider.rotation_estimates == 0 and svc2.guider.rotation_deg == 0.0
+    finally:
+        await svc2.stop()
+
+
+async def test_an_old_learned_rotation_is_not_used(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    svc = await _service(tmp_path)
+    path = svc.rotation_path()
+    await svc.stop()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = (datetime.now(UTC) - timedelta(days=8)).isoformat(timespec="seconds")
+    path.write_text(json.dumps({"theta_deg": 30.0, "scale": 1.0, "estimates": 3, "utc": old}))
+    svc2 = await _service(tmp_path)  # default: 7 days
+    try:
+        assert svc2.guider.rotation_estimates == 0
+    finally:
+        await svc2.stop()
+    svc3 = await _service(tmp_path, rotation_max_age_days=10.0)
+    try:
+        assert svc3.guider.rotation_estimates == 3
+        assert abs(svc3.guider.rotation_deg - 30.0) < 1e-6
+    finally:
+        await svc3.stop()

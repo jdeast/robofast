@@ -61,7 +61,7 @@ async def test_a_rotator_home_that_never_ends_is_stopped_and_fails(make):  # noq
 
 
 async def test_rotator_home_is_pwi2_only(make):  # noqa: F811
-    sim, server = make("pwi4", allow_rotator_home=True)
+    _sim, server = make("pwi4", allow_rotator_home=True)
     tel = await _parked(server)
     with pytest.raises(Exception, match="not on pwi4"):
         await tel.call("Action", "RotatorFindHome", "fau", timeout=T)

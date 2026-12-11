@@ -121,12 +121,15 @@ import contextlib
 import json
 import logging
 import math
+import os
+import re
 import signal
 import sys
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -226,6 +229,12 @@ class GuiderServiceConfig:
     #: server (default mount.address), "refresh"?: s (default 30)}``.
     #: Replaces any stored mount calibration.
     sky_pa: dict[str, Any] | None = None
+    #: The learned calibration rotation (docs/guider.md, "Rotation") is kept
+    #: in ``<calibration_dir>/rotation__<port>.json`` and taken up at the next
+    #: start, unless older than this many days (the automatic version of
+    #: legacy's cdk700.calibrateRotator, whose rotator offset lived only in
+    #: memory). A rotator home or a measured mount calibration resets it.
+    rotation_max_age_days: float = 7.0
     #: Autofocus with this camera (``POST /autofocus``; legacy focused the
     #: FAU before every spectrum, rv_control.acquireFocusGuide):
     #: ``{"focuser": "host:port/n" (the Alpaca focuser of this port),
@@ -515,6 +524,88 @@ class GuiderService:
     def url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
+    # -- the learned rotation, persisted ---------------------------------------------
+
+    def rotation_path(self) -> Path | None:
+        d = self.config.calibration_dir
+        if not d:
+            return None
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", self.config.port or "default")
+        return Path(d) / f"rotation__{safe}.json"
+
+    def _save_rotation(self) -> None:
+        path = self.rotation_path()
+        if path is None:
+            return
+        g = self.guider
+        if g.rotation_estimates == 0:  # reset: nothing learned to keep
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "scope": self.config.scope,
+            "port": self.config.port,
+            "theta_deg": g.rotation_deg,
+            "scale": g.rotation_scale,
+            "estimates": g.rotation_estimates,
+            "utc": g.rotation_utc,
+            "rotator_offset_config": self._rotator_offset_config(),
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rec, indent=1))
+        os.replace(tmp, path)
+
+    def _load_rotation(self) -> None:
+        path = self.rotation_path()
+        if path is None or not path.exists():
+            return
+        try:
+            rec = json.loads(path.read_text())
+            when = datetime.fromisoformat(rec["utc"])
+            age = (datetime.now(UTC) - when).total_seconds() / 86400.0
+        except Exception as exc:
+            log.warning("learned rotation %s unreadable (%r): not used", path, exc)
+            return
+        if age > self.config.rotation_max_age_days:
+            log.info("learned rotation %s is %.1f days old: not used", path, age)
+            return
+        self.guider.load_rotation(rec["theta_deg"], rec["scale"], rec["estimates"], rec["utc"])
+        log.info(
+            "learned rotation %+.2f deg, scale %.3f (%d estimates, %.1f days old) from %s",
+            rec["theta_deg"],
+            rec["scale"],
+            rec["estimates"],
+            age,
+            path,
+        )
+
+    def _rotator_offset_config(self) -> float | None:
+        sp = self.config.sky_pa or {}
+        v = sp.get("rotator_offset")
+        return None if v is None else float(v)
+
+    def rotation_report(self) -> dict[str, Any]:
+        """The guider's rotation status, with the configured rotator offset
+        and the one the learned rotation implies (live sky PA: a pixel-space
+        rotation theta is the sky PA's error, so offset + theta), and age."""
+        g = self.guider
+        out = g.rotation_status()
+        cfg_off = self._rotator_offset_config()
+        out["rotator_offset_config"] = cfg_off
+        out["rotator_offset_learned"] = (
+            None
+            if cfg_off is None or g.rotation_estimates == 0
+            else round((cfg_off + g.rotation_deg) % 360.0, 2)
+        )
+        age = None
+        if g.rotation_utc:
+            with contextlib.suppress(ValueError):
+                when = datetime.fromisoformat(g.rotation_utc)
+                age = round((datetime.now(UTC) - when).total_seconds() / 86400.0, 3)
+        out["age_days"] = age
+        out["max_age_days"] = self.config.rotation_max_age_days
+        return out
+
     async def start(self) -> GuiderService:
         p = self.parts
         await p.camera.open()
@@ -522,6 +613,8 @@ class GuiderService:
             if dev is not None:
                 await dev.open()
         await self._start_sky_pa()
+        self._load_rotation()
+        self.guider.on_rotation = self._save_rotation
         self._server = await asyncio.start_server(self._connection, self.host, self.port)
         self.port = self._server.sockets[0].getsockname()[1]
         if self.flux_reporter is not None:
@@ -706,6 +799,7 @@ class GuiderService:
         s["scope"] = self.config.scope
         s["port"] = self.config.port
         s["busy"] = self._busy
+        s["rotation"] = self.rotation_report()
         if self._sky is not None:
             s["sim_sky"] = self.sim_sky
         s["flux_report"] = None if self.flux_reporter is None else self.flux_reporter.status()
@@ -806,7 +900,7 @@ class GuiderService:
             if parts == ["rotation", "reset"]:
                 # After a rotator home: the drift it corrected is gone.
                 g.reset_rotation()
-                return 200, {"rotation": g.rotation_status()}
+                return 200, {"rotation": self.rotation_report()}
             if parts == ["roi"]:
                 g.set_roi_size(int(args["size"]))
                 return 200, {"roi_size": g.config.roi_size}

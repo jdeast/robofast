@@ -425,6 +425,10 @@ class Guider:
         #: Acquisitions in a row that learned and ended with the correction
         #: over ``rotation_alarm``: the evidence for a rotator home.
         self.rotation_over_streak = 0
+        #: When the correction was last learned (UTC, ISO; persisted by the
+        #: service), and a callback after every change (learned or reset).
+        self.rotation_utc: str | None = None
+        self.on_rotation: Callable[[], None] | None = None
         self.progress = ""
 
     # -- configuration --------------------------------------------------------------
@@ -457,6 +461,7 @@ class Guider:
             "estimates": self.rotation_estimates,
             "at": self.rotation_at,
             "over_streak": self.rotation_over_streak,
+            "utc": self.rotation_utc,
             "alarm_deg": self.config.rotation_alarm,
             "learn": self.config.rotation_learn,
         }
@@ -468,6 +473,22 @@ class Guider:
         self.rotation_at = None
         self._rot_rejected = 0
         self.rotation_over_streak = 0
+        self.rotation_utc = None
+        self._rotation_changed()
+
+    def load_rotation(self, theta_deg: float, scale: float, estimates: int, utc: str) -> None:
+        """Start from a correction learned before (the service's file)."""
+        a = math.radians(theta_deg)
+        self._rot = complex(scale * math.cos(a), scale * math.sin(a))
+        self.rotation_estimates = int(estimates)
+        self.rotation_utc = utc
+
+    def _rotation_changed(self) -> None:
+        if self.on_rotation is not None:
+            try:
+                self.on_rotation()
+            except Exception:  # persisting must not stop an acquisition
+                log.exception("guider %s: saving the learned rotation", self.config.scope)
 
     def _corrected(self, cal: Calibration | None) -> Calibration | None:
         """``cal`` with the learned correction on top: the star moves by
@@ -504,6 +525,8 @@ class Guider:
         self._rot = r * self._rot
         self.rotation_estimates += 1
         self.rotation_at = self.clock.now()
+        self.rotation_utc = datetime.now(UTC).isoformat(timespec="seconds")
+        self._rotation_changed()
         theta = self.rotation_deg
         if abs(theta) > c.rotation_alarm:
             self.alarm(

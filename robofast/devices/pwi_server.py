@@ -54,6 +54,10 @@ Actions (telescope)
 * ``MotorsEnable`` / ``MotorsDisable``: enable / disable both axes.
   **Enabling is never implicit**: nothing here enables motors, homes or
   moves on its own, and connecting (Alpaca or PWI) never does.
+* ``RotatorFindHome`` [port]: home that port's rotator (default the M3's):
+  PWI2 ``derotatestop`` then ``findhome``, waiting up to
+  ``rotator_home_timeout``. Only with ``allow_rotator_home`` and only while
+  parked (the sequencer's ``rotator_home``, on evidence: docs/guider.md).
 * ``FindHome``: ``"both"`` (default), ``"0"`` (azimuth) or ``"1"``
   (altitude; one axis needs PWI4 4.1.7+), with ``allow_find_home`` only.
 * ``Stop``: mount stop, accepted even while not connected.

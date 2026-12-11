@@ -14,8 +14,8 @@ import pytest
 
 from robofast import SequencerConfig, Timeline
 from robofast.clock import NightRule
-from robofast.plan import CalibrationPlan
 from robofast.owner import DeviceError
+from robofast.plan import CalibrationPlan
 from robofast.sequencer import Sequencer, TelescopeUnit
 
 from .conftest import FAST_SEQ

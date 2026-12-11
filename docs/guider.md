@@ -229,6 +229,33 @@ rotation: calibrate per port, and recalibrate if the rotator angle changes.
    its reported position, the live sky PA (legacy's formula, right in
    itself) was 42-55 deg off by morning, and every acquisition spiralled
    until it timed out; one move now tells the rotation.
+
+   The learned rotation is kept per telescope and port in
+   `<calibration_dir>/rotation__<port>.json` and taken up at the next
+   start, so a night starts from the last measured value rather than the
+   configured `sky_pa.rotator_offset`; one older than
+   `rotation_max_age_days` (default 7) is ignored. `GET /status`
+   `rotation` shows both: `rotator_offset_config`, `rotator_offset_learned`
+   (with a live sky PA, a pixel-space rotation theta is the sky PA's error,
+   so the learned offset is the configured one + theta), `age_days`,
+   `estimates`. This is the automatic version of legacy's
+   `cdk700.calibrateRotator`, which jogged the mount in RA, measured the
+   star's motion and set `rotatoroffset[port] = skypa - parang + rotpos`,
+   in memory only.
+
+   **Rotator home on evidence** (JDE 2026-12-11; the home search is
+   fragile): with the sequencer's `rotator_home` (default off) and the PWI
+   server's `allow_rotator_home` (default off), a telescope whose guider
+   reports the rotation over `rotation_alarm` on `rotator_home_after` (2)
+   acquisitions in a row (status `rotation.over_streak`) is parked between
+   targets and its spectrum port's rotator homed (`Action
+   RotatorFindHome`: PWI2 `rotatorN derotatestop`, then `findhome`; only
+   while parked; bounded by `rotator_home_timeout`). At most once a night
+   per telescope (night state `rotator_home`, across sequencer runs), never
+   retried, never at startup, never a recovery-ladder rung. After a home
+   the guider's learned rotation is reset (`POST /rotation/reset`, which
+   also removes the file). A failed home is an alarm; observing goes on
+   with the learned rotation.
 3. **Guide**: the fine loop in a `roi_size` window around the target. The
    annulus centroider learns the seeing FWHM from stars measured clear of
    the hole during acquisition (or takes `guide.fwhm`).

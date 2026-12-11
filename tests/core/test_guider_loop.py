@@ -333,6 +333,115 @@ async def test_a_tiptilt_failure_fails_the_guider():
     assert [a.kind for a in g.alarms] == ["device_error"]
 
 
+def _blip(obj, method: str, until: list[float], clock, make_exc) -> None:
+    """``obj.method`` raises ``make_exc()`` while ``clock.now() < until[0]``."""
+    orig = getattr(obj, method)
+
+    async def wrapped(*a, **kw):
+        if clock.now() < until[0]:
+            raise make_exc()
+        return await orig(*a, **kw)
+
+    setattr(obj, method, wrapped)
+
+
+def _mount_timeout():
+    """As T2's mount offset failed on 2026-12-11 (tiptilt.MountOffset)."""
+    from robofast.guider.base import TipTiltError
+
+    try:
+        raise TimeoutError
+    except TimeoutError as exc:
+        try:
+            raise TipTiltError("mount: TimeoutError: ") from exc
+        except TipTiltError as e:
+            return e
+
+
+def _camera_timeout():
+    """As T4's camera failed on 2026-12-11."""
+    from robofast.owner import DeviceTimeout
+
+    return DeviceTimeout("camera/1@127.0.0.1:7154 GET ImageReady: no answer within 10.0 s")
+
+
+async def _states_during(g: Guider, clock, seconds: float) -> set[str]:
+    seen = set()
+    t0 = clock.now()
+    while clock.now() < t0 + seconds:
+        seen.add(g.state)
+        await clock.sleep(0.25)
+    return seen
+
+
+@pytest.mark.parametrize("device", ["camera", "tiptilt"])
+async def test_a_device_blip_shorter_than_the_grace_is_ridden_through(device):
+    """MINERVA 2026-12-11 04:54 MST: a ~30 s network blip timed out T4's
+    camera (ImageReady) and T2's mount offset; both guiders failed at once
+    and dropped their telescopes from their spectra. A transient error now
+    leaves the loop guiding, retried for ``device_grace``."""
+    clock = VirtualClock()
+    g, _ = _rig(clock, jitter=_seeing(rms=0.1, shake=()))
+    await _guide_for(g, clock, 1.0)
+    until = [clock.now() + 20.0]
+    if device == "camera":
+        _blip(g.camera, "expose", until, clock, _camera_timeout)
+    else:
+        _blip(g.tiptilt, "move_by", until, clock, _mount_timeout)
+    frames = g.frames
+    assert await _states_during(g, clock, 25.0) == {"guiding"}, g.reason
+    assert g.state == "guiding"
+    assert g.frames > frames + 10  # guiding again after the blip
+    kinds = [a.kind for a in g.alarms]
+    assert "device_blip" in kinds and "device_error" not in kinds
+    await g.stop()
+
+
+async def test_a_device_outage_longer_than_the_grace_fails_the_guider():
+    clock = VirtualClock()
+    g, _ = _rig(clock, config={"device_grace": 30.0})
+    await _guide_for(g, clock, 0.5)
+    t0 = clock.now()
+    _blip(g.camera, "expose", [t0 + 1e9], clock, _camera_timeout)
+    await g.wait_state(("failed",), 60)
+    assert 30.0 <= clock.now() - t0 <= 30.0 + 2 * g.config.device_retry + 1
+    assert "ImageReady" in g.reason
+    assert [a.kind for a in g.alarms] == ["device_blip", "device_error"]
+
+
+async def test_a_camera_that_answers_does_not_hide_a_mount_that_does_not():
+    """The outage ends only on a whole guide step (frame and correction)."""
+    clock = VirtualClock()
+    g, _ = _rig(clock, config={"device_grace": 20.0})
+    await _guide_for(g, clock, 0.5)
+    t0 = clock.now()
+    _blip(g.tiptilt, "move_by", [t0 + 1e9], clock, _mount_timeout)
+    await g.wait_state(("failed",), 60)
+    assert clock.now() - t0 <= 20.0 + 2 * g.config.device_retry + 1
+    assert "mount: TimeoutError" in g.reason
+
+
+async def test_a_transient_error_while_acquiring_is_retried():
+    clock = VirtualClock()
+    g, _ = _rig(clock)
+    _blip(g.camera, "expose", [clock.now() + 10.0], clock, _camera_timeout)
+    g.start()
+    await g.wait_state(("guiding", "failed"), 60)
+    assert g.state == "guiding", g.reason
+    assert "device_error" not in [a.kind for a in g.alarms]
+    await g.stop()
+
+
+async def test_device_grace_zero_fails_at_once():
+    clock = VirtualClock()
+    g, _ = _rig(clock, config={"device_grace": 0})
+    await _guide_for(g, clock, 0.5)
+    t0 = clock.now()
+    _blip(g.camera, "expose", [t0 + 20.0], clock, _camera_timeout)
+    await g.wait_state(("failed",), 5)
+    assert clock.now() - t0 < 1.0
+
+
 async def test_start_refused_without_target_or_calibration():
     clock = VirtualClock()
     g, _ = _rig(clock, config={"target": None})

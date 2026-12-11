@@ -216,7 +216,12 @@ safe and backs off as after any error; a dropped leader keeps running the
 exposures and its error is handled once the spectrum ends): the spectrum
 goes on with the rest and its record says who dropped and why. If every
 telescope drops out, the spectrograph job is aborted and the observation
-fails. Only the leader's report changes the plan's request; a member's
+fails. A check that fails *transiently* (a read that times out, a device
+server's 0x502, a transport error: :mod:`robofast.transient`) is ridden
+through for ``spectrum_grace`` (60 s) from the first such failure
+(``spectrum_blip`` and ``spectrum_blip_over`` events) before the telescope
+drops out: a network blip of a few seconds must not cost a 30 min
+spectrum (MINERVA 2026-12-11). Only the leader's report changes the plan's request; a member's
 report only ends its part.
 
 Each spectrum's metadata -- the telescopes, each one's guide statistics,
@@ -454,6 +459,7 @@ from robofast.safety import LeaseRevoked, OpenLease, RecoveryRefused, SafetySupe
 from robofast.skyflats import FlatConfig
 from robofast.spectra import SpectrumRecorder
 from robofast.timeline import Timeline
+from robofast.transient import is_transient
 
 __all__ = [
     "AllowAllSlews",
@@ -886,6 +892,14 @@ class SequencerConfig:
     #: before it parks anyway.
     spectrum_ready_timeout: float = 300.0
     spectrum_check_interval: float = 2.0
+    #: During a spectrum, a feeding telescope's check that fails with a
+    #: *transient* error (a guider or mount read that times out, a device
+    #: server's 0x502, a transport error: robofast.transient) is tolerated
+    #: for this long from the first before the telescope drops out (module
+    #: doc, "Spectra"); a definite failure (not tracking, a failed guider)
+    #: still drops it at once. MINERVA 2026-12-11 04:54 MST: one Tracking
+    #: read timed out in a ~30 s network blip and dropped T1. 0: off.
+    spectrum_grace: float = 60.0
     spectrum_poll: float = 2.0
     spectrum_margin: float = 180.0
     #: Bound on the per-telescope header snapshot read as each spectrum
@@ -4872,6 +4886,7 @@ class Sequencer:
         cfg = self.config
         guider = unit.guider
         assert guider is not None
+        blip_since: float | None = None  # spectrum_grace: transient failures since
         try:
             while True:
                 tick = session.tick
@@ -4891,8 +4906,37 @@ class Sequencer:
                     return
                 if tick.is_set():
                     continue  # a change: look again before the periodic check
-                await guider.check()
-                if not await tel.get("Tracking"):
+                try:
+                    await guider.check()
+                    tracking = await tel.get("Tracking")
+                except Exception as exc:
+                    now = time.monotonic()
+                    if cfg.spectrum_grace <= 0 or not is_transient(exc):
+                        raise
+                    if blip_since is None:
+                        blip_since = now
+                        self._event(
+                            "spectrum_blip",
+                            gen=state.gen,
+                            telescope=unit.name,
+                            spectrum=session.id,
+                            error=repr(exc),
+                            grace=cfg.spectrum_grace,
+                            level="warning",
+                        )
+                    if now - blip_since > cfg.spectrum_grace:
+                        raise
+                    continue
+                if blip_since is not None:
+                    self._event(
+                        "spectrum_blip_over",
+                        gen=state.gen,
+                        telescope=unit.name,
+                        spectrum=session.id,
+                        seconds=round(time.monotonic() - blip_since, 1),
+                    )
+                    blip_since = None
+                if not tracking:
                     raise DeviceError(f"{unit.name} stopped tracking")
         except asyncio.CancelledError:
             session.drop(unit.name, "cancelled")

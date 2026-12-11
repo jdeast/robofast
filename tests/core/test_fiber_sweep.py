@@ -1,4 +1,4 @@
-"""The fiber sweeps' tool (robofast.guider.fiber_sweep) against its fakes:
+"""The fiber sweeps' tool (robofast.sites.minerva.fiber_sweep) against its fakes:
 the interleaved points, the JSONL log, the wind gate, and the return to
 zero offset whatever happens."""
 
@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from robofast.guider import fiber_sweep as fs
+from robofast.sites.minerva import fiber_sweep as fs
 
 
 def rows(path) -> list[dict]:

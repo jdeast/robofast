@@ -469,3 +469,19 @@ def test_theory():
         f_ratio=8.0, pixel_size=10.0, pixel_scale=1.0, um_per_step=0.5, focal_plane_factor=-20
     )
     assert secondary.donut_slope == pytest.approx(10 / 80)
+
+
+async def test_regression_20261211_a_focuser_slow_to_start_is_waited_for(calibrated):
+    # T4's PWI2 focuser read IsMoving False for ~1.5 s after Move; the
+    # sweep's first point failed "focuser at 23500, commanded 30789".
+    rig = Rig(scene(2.0), position=TRUE_FOCUS, start_delay=1.0, speed=2000.0)
+    af = rig.autofocus(store=calibrated)
+    await af.move(TRUE_FOCUS + 500)
+    assert rig.focuser.Position == TRUE_FOCUS + 500
+
+
+async def test_a_focuser_that_never_starts_fails_after_the_grace(calibrated):
+    rig = Rig(scene(2.0), position=TRUE_FOCUS, start_delay=60.0)
+    af = rig.autofocus(config(move_start_grace=0.5), store=calibrated)
+    with pytest.raises(FocuserError, match="commanded"):
+        await af.move(TRUE_FOCUS + 500)

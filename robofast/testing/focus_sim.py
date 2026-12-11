@@ -45,8 +45,12 @@ class SimFocuser(FakeDevice):
         backlash: float = 0.0,
         step_size: float = 1.0,
         temperature: float = 10.0,
+        start_delay: float = 0.0,
     ) -> None:
         super().__init__()
+        #: A move starts this long after Move: until then IsMoving is False
+        #: and Position unchanged (PWI2's lag, onsky 2026-12-11).
+        self.start_delay = start_delay
         self.Absolute = True
         self.MaxStep = max_step
         self.MaxIncrement = max_step
@@ -70,6 +74,8 @@ class SimFocuser(FakeDevice):
         now = self._now()
         if now >= self._t1:
             return self._to
+        if now <= self._t0:
+            return self._from
         f = (now - self._t0) / max(self._t1 - self._t0, 1e-9)
         return self._from + f * (self._to - self._from)
 
@@ -79,7 +85,7 @@ class SimFocuser(FakeDevice):
 
     @property
     def IsMoving(self) -> bool:
-        return self.stuck or self._now() < self._t1
+        return self.stuck or self._t0 < self._now() < self._t1
 
     @property
     def Position(self) -> int:
@@ -104,10 +110,10 @@ class SimFocuser(FakeDevice):
         start = self._mech()
         target = position + self.arrival_error
         self._from, self._to = start, float(target)
-        self._t0 = self._now()
+        self._t0 = self._now() + self.start_delay
         self._t1 = self._t0 + abs(target - start) / self.speed
         self.moves.append(position)
-        if self._t1 <= self._t0:
+        if self._t1 <= self._t0 and not self.start_delay:
             self._play(self._to)
 
     def Halt(self) -> None:

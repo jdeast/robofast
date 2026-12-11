@@ -208,6 +208,7 @@ TELESCOPE_ACTIONS = (
     "MotorsEnable",
     "MotorsDisable",
     "FindHome",
+    "RotatorFindHome",
     "Stop",
     "Status",
 )
@@ -375,6 +376,14 @@ class PWIConfig:
     #: homing drives the axes to their home sensors, which on a mount whose
     #: home sensor or its direction setting changed can mean the wrong way.
     allow_find_home: bool = False
+    #: The RotatorFindHome Action (PWI2 ``rotatorN findhome``, derotation
+    #: stopped first) is refused unless true. The rotator's home search is
+    #: fragile (MINERVA, JDE 2026-12-11): robofast runs it only on evidence
+    #: that the rotator lost its position (docs/guider.md, "Rotation"), only
+    #: parked, and it waits at most ``rotator_home_timeout`` seconds (legacy
+    #: cdk700.rotatorHomeAndWait: 400 s).
+    allow_rotator_home: bool = False
+    rotator_home_timeout: float = 400.0
     #: Where PWI4 reports the mount (deg) at the end of a home. A home robofast
     #: commanded that ends within ``home_tolerance`` of it is recorded in
     #: ``home_record`` (default ``$ROBOFAST_DATA_DIR/pwi-homed/<name>.json``),
@@ -1612,6 +1621,56 @@ class PWIMount:
         self._watch_latched = True  # homing may cross the limits
         await self._send(lambda: self.pwi.find_home(axis), f"find home {axis}")
 
+    async def rotator_find_home(self, parameters: str) -> str:
+        """Home one port's rotator (the M3 port's by default) and wait for
+        it: derotation off, PWI2's home search, until the rotator no longer
+        reads finding home and has stopped. Only with ``allow_rotator_home``
+        and only while parked; never sent by anything but this Action."""
+        cfg = self.config
+        if not cfg.allow_rotator_home:
+            raise AlpacaException(
+                NOT_IMPLEMENTED,
+                "RotatorFindHome is disabled (allow_rotator_home is false in the config)",
+            )
+        if not await self.at_park():
+            raise AlpacaException(INVALID_OPERATION, "RotatorFindHome: park the telescope first")
+        st = await self.status(0)
+        if st.backend != "pwi2":
+            raise AlpacaException(NOT_IMPLEMENTED, f"RotatorFindHome: not on {st.backend}")
+        if st.finding_home:
+            raise AlpacaException(INVALID_OPERATION, "RotatorFindHome: the mount is homing")
+        port = self._port(parameters) if (parameters or "").strip() else st.m3_port
+        if port not in (1, 2):
+            raise AlpacaException(INVALID_OPERATION, "RotatorFindHome: the M3 is between ports")
+        rot = f"rotator{port}"
+        log.warning("ROTATOR FIND HOME: %s (derotation off first)", rot)
+        await self._send(lambda: self.pwi.rotator_derotate_stop(port), f"{rot} derotatestop")
+        await self._send(lambda: self.pwi.rotator_find_home(port), f"{rot} findhome")
+        t0 = time.monotonic()
+        seen = False
+        while True:
+            await asyncio.sleep(1.0)
+            st = await self.status(0)
+            homing = _truthy(st.raw.get(f"{rot}.finding_home"))
+            moving = _truthy(st.raw.get(f"{rot}.moving"))
+            seen = seen or homing
+            # PWI may take a moment to report the search; a home that never
+            # showed and has stopped after 5 s is done too (already home).
+            if not homing and not moving and (seen or time.monotonic() - t0 > 5.0):
+                pos = st.raw.get(f"{rot}.position")
+                log.warning("ROTATOR FIND HOME: %s done at %s deg", rot, pos)
+                return json.dumps(
+                    {"port": port, "position": pos, "seconds": round(time.monotonic() - t0, 1)}
+                )
+            if time.monotonic() - t0 > cfg.rotator_home_timeout:
+                with contextlib.suppress(PWIError):
+                    await self._send(lambda: self.pwi.rotator_stop(port), f"{rot} stop")
+                raise AlpacaException(
+                    PWI_TIMEOUT,
+                    f"RotatorFindHome: {rot} still homing after {cfg.rotator_home_timeout:.0f} s"
+                    " (stopped)",
+                )
+
     async def mount_connect(self) -> None:
         await self._send(self.pwi.mount_connect, "mount connect")
         with contextlib.suppress(PWIError):
@@ -2609,6 +2668,16 @@ class PWIServer(ThreadingHTTPServer):
             axis = None if p == "both" else int(p)
             self._call(lambda: t.find_home(axis), "FindHome")
             return ""
+        if key == "rotatorfindhome":
+            timeout = self.config.rotator_home_timeout + 30.0
+            fut = asyncio.run_coroutine_threadsafe(t.rotator_find_home(parameters), self._loop)
+            try:
+                return fut.result(timeout)
+            except concurrent.futures.TimeoutError:
+                fut.cancel()
+                raise AlpacaException(PWI_TIMEOUT, "RotatorFindHome: timed out") from None
+            except PWIError as exc:
+                raise AlpacaException(DRIVER_ERROR, str(exc)) from None
         if key == "status":
             return json.dumps(self._call(t.report, "Status"))
         raise AlpacaException(ACTION_NOT_IMPLEMENTED, f"action {name!r} is not supported")

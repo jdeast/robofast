@@ -796,6 +796,8 @@ class TelescopeUnit:
     #: Why its camera is disabled for the night (a cooler that cannot reach
     #: its setpoint, module doc), or None: no more exposures on it.
     camera_disabled: str | None = field(default=None, init=False)
+    #: This run homed (or tried to home) its rotator: not again tonight.
+    rotator_home_done: bool = field(default=False, init=False)
     #: The incident being escalated (an agent working on one of its devices,
     #: robofast/escalation.py): out of the plan until it ends.
     escalation: Incident | None = field(default=None, init=False)
@@ -837,6 +839,19 @@ class SequencerConfig:
     #: How long a cancelled observing task gets to finish before quarantine.
     cancel_ack_timeout: float = 10.0
     park_timeout: float = 120.0
+    #: Rotator home on evidence (docs/guider.md, "Rotation"; JDE 2026-12-11:
+    #: the home search is fragile, so only when it is known to be needed):
+    #: when a telescope's guider reports its learned calibration rotation
+    #: over its alarm threshold on ``rotator_home_after`` acquisitions in a
+    #: row, the telescope is parked between targets and its spectrum port's
+    #: rotator homed (the telescope's ``Action RotatorFindHome``; the PWI
+    #: server refuses unless parked and ``allow_rotator_home``). At most
+    #: once a night per telescope (night state), no retry: a failed home is
+    #: an alarm and observing goes on with the learned rotation. Never at
+    #: startup, never a recovery-ladder rung. Off unless a site turns it on.
+    rotator_home: bool = False
+    rotator_home_after: int = 2
+    rotator_home_timeout: float = 460.0
     #: Per-device abort policy: "abort" discards the frame, "stop" keeps it.
     abort_policy: str = "abort"
     #: After a telescope's error, wait this long before its next try; give up
@@ -2029,6 +2044,8 @@ class Sequencer:
                 # plan's answer (a ToO is already queued there).
                 unit.preempt_policy = None
                 unit.wake.clear()
+                if self.config.rotator_home:
+                    await self._rotator_home_if_needed(state, unit, tel)
                 if not unit.capabilities_told:
                     await self._tell_capabilities(state, unit, tel)
                 try:
@@ -2149,6 +2166,93 @@ class Sequencer:
             unit.idle = unit.exposing = False
             unit.attempt = None
             state.leave(unit.name)
+
+    async def _rotator_home_if_needed(
+        self, state: _Generation, unit: TelescopeUnit, tel: Grant
+    ) -> bool:
+        """Home ``unit``'s rotator if its guider has confirmed that the
+        rotator lost its position (``rotator_home``); True if a home ran.
+        Never raises (but for cancellation and a revoked grant)."""
+        cfg = self.config
+        status = getattr(unit.guider, "status", None)
+        if unit.rotator_home_done or status is None:
+            return False
+        ns = self.night_state
+        if ns is not None and ns.telescope(unit.name).rotator_home is not None:
+            unit.rotator_home_done = True
+            return False
+        try:
+            st = await asyncio.wait_for(status(), 15.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False  # no evidence: nothing to do
+        rot = (st or {}).get("rotation") or {}
+        streak = int(rot.get("over_streak") or 0)
+        if streak < cfg.rotator_home_after:
+            return False
+        theta = rot.get("theta_deg")
+        # Once a night, whatever happens next (a fragile mechanism: no retry).
+        unit.rotator_home_done = True
+        self._night_rotator_home(unit, f"started {self.clock().isoformat(timespec='seconds')}")
+        self._event(
+            "rotator_home_start",
+            gen=state.gen,
+            telescope=unit.name,
+            theta_deg=theta,
+            acquisitions=streak,
+            port=unit.spectrum_port,
+            level="warning",
+        )
+        try:
+            if not await tel.get("AtPark"):
+                await tel.call("Park", timeout=cfg.park_timeout)
+                await self._wait_for(lambda: tel.get("AtPark"), bool, cfg.park_timeout)
+            out = await tel.call(
+                "Action",
+                "RotatorFindHome",
+                unit.spectrum_port or "",
+                timeout=cfg.rotator_home_timeout,
+            )
+        except (LeaseRevoked, GrantRevoked):
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._night_rotator_home(unit, f"failed: {exc!r}"[:500])
+            self._event(
+                "rotator_home_failed",
+                gen=state.gen,
+                telescope=unit.name,
+                error=repr(exc),
+                level="alarm",
+            )
+            self.alarm(
+                unit.name,
+                f"rotator home failed ({exc}); observing on with the learned rotation"
+                f" ({theta} deg); not retried tonight",
+            )
+            return False
+        self._night_rotator_home(unit, f"done {self.clock().isoformat(timespec='seconds')}")
+        reset = getattr(unit.guider, "rotation_reset", None)
+        if reset is not None:
+            try:
+                await asyncio.wait_for(reset(), 15.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("%s: guider rotation reset: %r", unit.name, exc)
+        self._event(
+            "rotator_home_done", gen=state.gen, telescope=unit.name, result=out, theta_deg=theta
+        )
+        return True
+
+    def _night_rotator_home(self, unit: TelescopeUnit, what: str) -> None:
+        ns = self.night_state
+        if ns is None:
+            return
+        ns.telescope(unit.name).rotator_home = what
+        ns.save()
 
     def _spectrograph_refuses(self, unit: TelescopeUnit, obs: Observation) -> bool:
         """``obs`` needs the spectrograph and it is marked down (a member of

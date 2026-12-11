@@ -44,6 +44,8 @@ calibrated) or 503 (a device failed).
   setpoint without resetting the controller), ``POST /gains`` ``{"kp",
   "ki", "kd", "deadband", "i_max", "max_step", "max_rate"}`` (any subset),
   ``POST /roi`` ``{"size"}``, ``POST /exposure`` ``{"exposure", "gain"?}``.
+* ``POST /rotation/reset`` -- forget the learned calibration rotation
+  (docs/guider.md, "Rotation"): the sequencer's after a rotator home.
 * ``POST /locate`` -- find the fiber with the backlight; it becomes the
   target. 409 while guiding.
 * ``POST /reconnect`` -- stop guiding (if it is), close the guide camera and
@@ -801,6 +803,10 @@ class GuiderService:
             if parts == ["gains"]:
                 g.set_gains({k: (None if v is None else float(v)) for k, v in args.items()})
                 return 200, {"gains": g.controller.gains.as_json()}
+            if parts == ["rotation", "reset"]:
+                # After a rotator home: the drift it corrected is gone.
+                g.reset_rotation()
+                return 200, {"rotation": g.rotation_status()}
             if parts == ["roi"]:
                 g.set_roi_size(int(args["size"]))
                 return 200, {"roi_size": g.config.roi_size}
@@ -1358,6 +1364,11 @@ class GuiderRemote:
         if self.registry is not None:
             self._poll = asyncio.create_task(self._poll_loop(), name=f"guider-poll-{self.scope}")
         return st
+
+    async def rotation_reset(self) -> dict[str, Any]:
+        """Forget the guider's learned calibration rotation (after a
+        rotator home: docs/guider.md, "Rotation")."""
+        return await self._call("POST", "/rotation/reset", {})
 
     async def reconnect(self) -> dict[str, Any]:
         """Close and open the guide camera again (``POST /reconnect``; the

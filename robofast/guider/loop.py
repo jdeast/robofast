@@ -422,6 +422,9 @@ class Guider:
         self.rotation_estimates = 0
         self.rotation_at: float | None = None
         self._rot_rejected = 0
+        #: Acquisitions in a row that learned and ended with the correction
+        #: over ``rotation_alarm``: the evidence for a rotator home.
+        self.rotation_over_streak = 0
         self.progress = ""
 
     # -- configuration --------------------------------------------------------------
@@ -453,6 +456,8 @@ class Guider:
             "scale": round(self.rotation_scale, 4),
             "estimates": self.rotation_estimates,
             "at": self.rotation_at,
+            "over_streak": self.rotation_over_streak,
+            "alarm_deg": self.config.rotation_alarm,
             "learn": self.config.rotation_learn,
         }
 
@@ -462,6 +467,7 @@ class Guider:
         self.rotation_estimates = 0
         self.rotation_at = None
         self._rot_rejected = 0
+        self.rotation_over_streak = 0
 
     def _corrected(self, cal: Calibration | None) -> Calibration | None:
         """``cal`` with the learned correction on top: the star moves by
@@ -803,6 +809,18 @@ class Guider:
         return None if best is None else best[1]
 
     async def _acquire(self) -> Measurement | None:
+        """One acquisition attempt; counts the rotation evidence after it."""
+        before = self.rotation_estimates
+        try:
+            return await self._acquire_steps()
+        finally:
+            if self.rotation_estimates > before:  # learned this time
+                if abs(self.rotation_deg) > self.config.rotation_alarm:
+                    self.rotation_over_streak += 1
+                else:
+                    self.rotation_over_streak = 0
+
+    async def _acquire_steps(self) -> Measurement | None:
         c = self.config
         assert c.target is not None
         self._set_state("acquiring")

@@ -867,6 +867,31 @@ def test_regression_20261211_brightest_skips_a_hot_pixel(fraction, picks_star):
     assert (math.hypot(m.x - 666.0, m.y - 1026.0) < 3) is picks_star
 
 
+def test_regression_20261211_many_hot_pixels_do_not_hide_the_star():
+    # onsky 2026-12-11, HIP47741 on T4 at 15 s: 30 hot pixels had brighter
+    # smoothed peaks than the star, filled the 20 candidate places and
+    # were all rejected, so a clear star 234 px from the fiber gave
+    # "no star found" for 180 s.
+    from robofast.guider.base import Frame
+
+    rng = np.random.default_rng(47741)
+    h, w = 1216, 1936
+    img = rng.normal(1460.0, 10.0, (h, w))
+    yy, xx = np.mgrid[0:h, 0:w]
+    img += 290.0 * np.exp(-((xx - 996.0) ** 2 + (yy - 472.0) ** 2) / (2 * 2.0**2))
+    for k in range(40):
+        img[40 + 27 * k, 60 + 41 * k] += 9000.0
+    frame = Frame(img.astype(np.float32), ROI(0, 0, w, h), 15.0, 0.0, 15.0)
+    clock = VirtualClock()
+    g, _ = _rig(
+        clock,
+        config={"target": (879.0, 675.0), "select": "brightest", "max_star_distance": 400.0},
+    )
+    m = g._select(frame)
+    assert m is not None
+    assert math.hypot(m.x - 996.0, m.y - 472.0) < 3
+
+
 async def test_regression_20261211_the_pointing_offset_runs_in_the_guider_not_in_start():
     # onsky 2026-12-11: the pointing offset's mount moves ran inside POST
     # /start and outlasted the client's timeout (GuiderTimeout). Now a

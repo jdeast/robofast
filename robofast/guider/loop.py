@@ -93,6 +93,7 @@ from robofast.guider.calibration import Calibration
 from robofast.guider.centroid import WindowedCOM, find_stars, make_centroider
 from robofast.guider.controller import Controller, Gains
 from robofast.guider.offload import Offloader
+from robofast.transient import is_transient
 
 log = logging.getLogger(__name__)
 
@@ -164,6 +165,15 @@ class GuideConfig:
     lost_frames: int = 10
     lost_flux_fraction: float = 0.2
     max_reacquire: int = 3
+    #: Ride-through (MINERVA 2026-12-11 04:54 MST: a ~30 s network blip
+    #: failed all three guiders, and with them a 23 min spectrum): a
+    #: transient device error (a timeout or transport error, robofast.
+    #: transient) on the camera, tip/tilt or mount is retried every
+    #: ``device_retry`` s, the state left as it was, for up to
+    #: ``device_grace`` s from the first; then the loop fails as before. A
+    #: definite error still fails at once. 0: off.
+    device_grace: float = 60.0
+    device_retry: float = 2.0
     #: Telemetry window (frames), alarm threshold on the residual rms
     #: (pixels), and the tip/tilt range fraction that raises a limit alarm.
     window: int = 200
@@ -390,6 +400,9 @@ class Guider:
         #: Where the last acquisition frame put the target (None: unsolved).
         self.identified: tuple[float, float] | None = None
         self._why = ""
+        #: Since when (guider clock) transient device errors are being
+        #: ridden through (GuideConfig.device_grace); None: none.
+        self._outage_since: float | None = None
         #: Offset guiding (:meth:`set_offset`): the setpoint model, the
         #: fiber pixel it is measured from, clock time -> UTC, the last
         #: solution and when the setpoint is next recomputed.
@@ -619,7 +632,13 @@ class Guider:
                     log.warning("guider %s: before acquiring: %r", self.config.scope, exc)
             attempts = 0
             while not self._stop.is_set():
-                star = await self._acquire()
+                try:
+                    star = await self._acquire()
+                except Exception as exc:
+                    if await self._ride_through(exc):
+                        continue  # acquire again, the attempt not counted
+                    raise
+                self._device_ok()
                 if self._stop.is_set():
                     return
                 if star is None:
@@ -645,6 +664,45 @@ class Guider:
             log.exception("guider %s", self.config.scope)
             self.alarm("device_error", f"{type(exc).__name__}: {exc}")
             self._set_state("failed", f"{type(exc).__name__}: {exc}")
+
+    async def _ride_through(self, exc: BaseException) -> bool:
+        """Whether to ride through ``exc`` (GuideConfig.device_grace): a
+        transient device error within the grace waits ``device_retry`` and
+        says True (try again); anything else, or the grace spent, False."""
+        c = self.config
+        if self._stop.is_set() or c.device_grace <= 0 or not is_transient(exc):
+            return False
+        now = self.clock.now()
+        if self._outage_since is None:
+            self._outage_since = now
+            log.warning(
+                "guider %s: %s: %s; riding through for up to %.0f s",
+                self.config.scope,
+                self.state,
+                f"{type(exc).__name__}: {exc}",
+                c.device_grace,
+            )
+            self.alarm("device_blip", f"{type(exc).__name__}: {exc}")
+        elif now - self._outage_since > c.device_grace:
+            log.warning(
+                "guider %s: device errors for %.0f s (grace %.0f s)",
+                self.config.scope,
+                now - self._outage_since,
+                c.device_grace,
+            )
+            return False
+        await self.clock.sleep(c.device_retry)
+        return not self._stop.is_set()
+
+    def _device_ok(self) -> None:
+        """The devices answer again (after :meth:`_ride_through`)."""
+        if self._outage_since is not None:
+            log.warning(
+                "guider %s: devices answer again after %.1f s",
+                self.config.scope,
+                self.clock.now() - self._outage_since,
+            )
+            self._outage_since = None
 
     def _select(self, frame: Frame, hint: tuple[float, float] | None = None) -> Measurement | None:
         c = self.config
@@ -799,42 +857,56 @@ class Guider:
         fine, cal = self.fine, self.fine_cal
         assert fine is not None
         while not self._stop.is_set():
-            if self.offset is not None:
-                self._update_offset()  # proper motion, refraction, field rotation
-            frame = await self.camera.expose(c.exposure, self._roi, c.gain)
-            self.frames += 1
-            m = self._centroider.measure(frame, guess)
-            why = self._check(m)
-            if why is not None:
-                bad += 1
-                self._record(frame, m, None, math.nan, valid=False)
-                if bad >= c.lost_frames:
-                    return why
-                continue
-            bad = 0
-            guess = (m.x, m.y)
-            dt = frame.t_end - last_t if last_t is not None else c.exposure
-            last_t = frame.t_end
-            u = np.zeros(2)
-            latency = processing = math.nan
-            cal = self.fine_cal  # the mount's may be refreshed (field rotation)
-            if c.mode == "closed" and cal is not None:
-                u = self.controller.update((m.x, m.y), dt)
-                d = cal.to_device(u)
-                res = await fine.move_by(float(d[0]), float(d[1]))
-                latency = res.t_sent - frame.t_end
-                if frame.t_ready is not None:
-                    processing = res.t_sent - frame.t_ready
-                if res.at_limit:
-                    clipped_pix = cal.to_pixels(res.clipped)
-                    self.controller.saturated((np.sign(clipped_pix[0]), np.sign(clipped_pix[1])))
-                    self.alarm("tiptilt_limit", f"{fine.name} at its range limit")
-                if self.offloader is not None and fine is self.tiptilt:
-                    self.offloader.record()
-                    await self.offloader.maybe_offload()
-            self._record(frame, m, u, latency, processing=processing)
-            self._check_alarms()
-            self._publish()
+            try:
+                if self.offset is not None:
+                    self._update_offset()  # proper motion, refraction, field rotation
+                frame = await self.camera.expose(c.exposure, self._roi, c.gain)
+                self.frames += 1
+                m = self._centroider.measure(frame, guess)
+                why = self._check(m)
+                if why is not None:
+                    bad += 1
+                    self._record(frame, m, None, math.nan, valid=False)
+                    self._device_ok()  # the camera answered; nothing else was due
+                    if bad >= c.lost_frames:
+                        return why
+                    continue
+                bad = 0
+                guess = (m.x, m.y)
+                dt = frame.t_end - last_t if last_t is not None else c.exposure
+                last_t = frame.t_end
+                u = np.zeros(2)
+                latency = processing = math.nan
+                cal = self.fine_cal  # the mount's may be refreshed (field rotation)
+                if c.mode == "closed" and cal is not None:
+                    u = self.controller.update((m.x, m.y), dt)
+                    d = cal.to_device(u)
+                    res = await fine.move_by(float(d[0]), float(d[1]))
+                    latency = res.t_sent - frame.t_end
+                    if frame.t_ready is not None:
+                        processing = res.t_sent - frame.t_ready
+                    if res.at_limit:
+                        clipped_pix = cal.to_pixels(res.clipped)
+                        self.controller.saturated(
+                            (np.sign(clipped_pix[0]), np.sign(clipped_pix[1]))
+                        )
+                        self.alarm("tiptilt_limit", f"{fine.name} at its range limit")
+                    if self.offloader is not None and fine is self.tiptilt:
+                        self.offloader.record()
+                        await self.offloader.maybe_offload()
+                self._record(frame, m, u, latency, processing=processing)
+                self._check_alarms()
+                self._publish()
+                # Only a whole step (frame and move) ends an outage: a camera
+                # that answers must not hide a mount that does not.
+                self._device_ok()
+            except Exception as exc:
+                # A camera, tip/tilt or mount that stops answering for a
+                # moment (GuideConfig.device_grace): try the frame again.
+                if await self._ride_through(exc):
+                    last_t = None  # no controller step across the outage
+                    continue
+                raise
         return None
 
     def _check(self, m: Measurement) -> str | None:

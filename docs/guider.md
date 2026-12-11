@@ -416,8 +416,24 @@ headers of the frames taken meanwhile (stale values are marked as such).
 
 **Alarms**: `star_lost`, `tiptilt_limit`, `residual_high`
 (`residual_alarm` px rms), `offset_high` (`offset_alarm` arcsec, above),
-`acquisition_failed`, `not_converging`,
+`acquisition_failed`, `not_converging`, `device_blip` (a transient
+device error being ridden through, below),
 `device_error`; repeats within `alarm_repeat` seconds are counted.
+
+**Riding through a blip** (`device_grace`, default 60 s; `device_retry`,
+2 s; 0 turns it off). A camera, tip/tilt or mount that stops answering for
+a moment no longer fails the loop: a *transient* error (a timeout or a
+transport error, or a device server's 0x502 "my device timed out":
+`robofast.transient`) raises `device_blip`, leaves the state as it was
+(`guiding`, or `acquiring`) and retries the frame (or the acquisition)
+every `device_retry` s; a star lost meanwhile is reacquired as usual. Only
+once the errors have lasted `device_grace` s does the loop fail
+(`device_error`, `failed`), and a definite error (a driver fault, a
+refusal) still fails it at once. An outage ends only on a whole guide step
+(frame and correction), so a camera that answers does not hide a mount
+that does not. MINERVA 2026-12-11 04:54 MST: a ~30 s network blip timed
+out T2's mount offset and T4's camera `ImageReady`, failed both guiders and
+dropped both telescopes from their spectra (T4's 23 minutes into 30).
 
 **Redis (optional, off by default)**: `"redis": {"host", "port",
 "channel"}` publishes each telemetry summary in tres-guider's

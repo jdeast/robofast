@@ -823,6 +823,8 @@ async def test_regression_20261211_live_mount_calibration_is_asked_before_each_m
     await _guide_for(g, clock, 1.0)
     assert asked and g.state == "guiding"
     assert "not_converging" not in [a.kind for a in g.alarms]
+
+
 def _hot_pixel_frame():
     """A full ASI174 frame: a faint star (FWHM ~4.7 px) and one hot pixel
     that integrates brighter (T2's FAU, onsky 2026-12-11)."""
@@ -859,7 +861,7 @@ async def test_regression_20261211_the_pointing_offset_runs_in_the_guider_not_in
     # /start and outlasted the client's timeout (GuiderTimeout). Now a
     # one-shot hook of the run, before its first acquisition frame.
     clock = VirtualClock()
-    g, world = _rig(clock, star=(380.0, 200.0), mount=True, config={"capture_radius": 5.0})
+    g, _world = _rig(clock, star=(380.0, 200.0), mount=True, config={"capture_radius": 5.0})
     order = []
     real_expose = g.camera.expose
 

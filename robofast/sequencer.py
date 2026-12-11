@@ -3906,7 +3906,10 @@ class Sequencer:
             telescope=unit.name,
             target=obs.name,
             level="info" if res.get("success") else "warning",
-            **{k: res.get(k) for k in ("success", "method", "focus", "focus_err", "seeing", "wall", "message")},
+            **{
+                k: res.get(k)
+                for k in ("success", "method", "focus", "focus_err", "seeing", "wall", "message")
+            },
         )
 
     def _acquisition_failed(
@@ -3932,8 +3935,8 @@ class Sequencer:
         if n >= most:
             unit.acquisition_failed_targets.clear()
             raise DeviceError(
-                f"{unit.name}: acquisitions of {n} targets in a row failed (last {obs.name}: {exc});"
-                " the telescope's pointing or view?"
+                f"{unit.name}: acquisitions of {n} targets in a row failed"
+                f" (last {obs.name}: {exc}); the telescope's pointing or view?"
             ) from exc
         raise ObservationFailed(f"{obs.name}: {exc}") from exc
 

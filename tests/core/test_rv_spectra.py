@@ -978,7 +978,9 @@ async def test_a_failed_fau_focus_does_not_stop_the_spectrum(make_rig, tmp_path)
 
 async def test_a_guider_without_autofocus_is_asked_once(make_rig, tmp_path):
     plan = StaticPlan([spectrum_target("a"), spectrum_target("b")], ["t1", "t2"])
-    rig = _focus_rig(make_rig, tmp_path, plan, error="guider POST /autofocus: 409 no autofocus config")
+    rig = _focus_rig(
+        make_rig, tmp_path, plan, error="guider POST /autofocus: 409 no autofocus config"
+    )
     await run_to_end(rig)
     assert all(g.focus_calls == 1 for g in rig.guiders)
     assert len(rig.spec.science()) == 2

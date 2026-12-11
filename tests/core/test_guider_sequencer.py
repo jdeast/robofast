@@ -214,7 +214,9 @@ def test_configuration_offset_guiding_round_trips():
             )
 
 
-async def test_regression_20261211_a_failed_acquisition_fails_the_target_not_the_telescope(make_rig):
+async def test_regression_20261211_a_failed_acquisition_fails_the_target_not_the_telescope(
+    make_rig,
+):
     # onsky1210: HIP9724 was outside T4's FAU field. Each try ran the guider
     # recovery ladder (reconnect, then restart the camera) and counted
     # towards giving T4 up for the night. Now the target fails (the plan

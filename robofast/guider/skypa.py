@@ -112,7 +112,13 @@ class LiveSkyPA:
         par = parangle(ha, dec, lat)
         skypa = (par + self.rotator_offset - rot) % 360.0
         return {
-            "ra": ra, "dec": dec, "ha": ha, "lat": lat, "parang": par, "rotator": rot, "skypa": skypa,
+            "ra": ra,
+            "dec": dec,
+            "ha": ha,
+            "lat": lat,
+            "parang": par,
+            "rotator": rot,
+            "skypa": skypa,
         }
 
     async def calibration(self) -> Calibration | None:

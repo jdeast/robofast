@@ -555,6 +555,37 @@ class GuiderService:
 
         self._sky_pa_task = asyncio.create_task(keep())
 
+    async def _apply_pointing_offset(self) -> None:
+        """``sky_pa.pointing_offset`` ([altitude, azimuth on the sky], arcsec):
+        a known constant pointing error of this port, put on the mount as an
+        east/north offset before the acquisition's first frame, in moves no
+        larger than the mount's ``max_offset`` (onsky 2026-12-11: T2's FAU
+        pointed ~6' off with its PWI2 model loaded, re-homed or not)."""
+        sp = self.config.sky_pa or {}
+        po = sp.get("pointing_offset")
+        g = self.guider
+        if not po or self.sky_pa is None or g.mount is None:
+            return
+        from robofast.guider.skypa import altaz_offset_to_en
+
+        try:
+            v = await self.sky_pa.read()
+        except Exception as exc:  # the mount unreadable: acquire without it
+            log.warning("pointing_offset: telescope unreadable (%r); not applied", exc)
+            return
+        east, north = altaz_offset_to_en(
+            v["ha"], v["dec"], v["lat"], float(po[0]), float(po[1])
+        )
+        step = float(getattr(g.mount, "max_offset", 0) or 0) or max(abs(east), abs(north), 1.0)
+        n = max(1, math.ceil(max(abs(east), abs(north)) / step))
+        log.info(
+            "pointing_offset alt %+.0f\" az %+.0f\": mount %+.1f\" E %+.1f\" N in %d move(s)",
+            float(po[0]), float(po[1]), east, north, n,
+        )
+        for _ in range(n):
+            await g.mount.move_by(east / n, north / n)
+        await asyncio.sleep(float(sp.get("pointing_offset_settle", 3.0)))
+
     async def reconnect_camera(self) -> None:
         """Stop guiding, close the camera and open it again (``POST
         /reconnect``); raises :class:`GuiderError` if it does not open."""
@@ -714,6 +745,7 @@ class GuiderService:
                 if "dec" in args and g.mount is not None:
                     g.mount.dec_deg = float(args["dec"])
                 g.clear_offset()
+                await self._apply_pointing_offset()
                 if self._sky is not None and args.get("target_radec") is not None:
                     ra, dec = (float(v) for v in args["target_radec"])
                     await asyncio.to_thread(self._point_sky, ra, dec)

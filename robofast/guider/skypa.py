@@ -41,6 +41,24 @@ def parangle(ha_hours: float, dec_deg: float, lat_deg: float) -> float:
     )
 
 
+def altaz_offset_to_en(
+    ha_hours: float, dec_deg: float, lat_deg: float, dalt: float, daz_sky: float
+) -> tuple[float, float]:
+    """A pointing correction in alt/az (arcsec: altitude, azimuth on the
+    sky) as a mount offset (arcsec east, north) at hour angle ``ha_hours``,
+    declination ``dec_deg``: where the mount must point instead, so the star
+    lands on the fiber. A constant alt/az error (a pointing model off by a
+    fixed amount) is the same correction at every target."""
+    from robofast.pointing import altaz_to_hadec, hadec_to_altaz
+
+    az, alt = (float(v) for v in hadec_to_altaz(ha_hours * 15.0, dec_deg, lat_deg))
+    alt2 = alt + dalt / 3600.0
+    az2 = az + daz_sky / 3600.0 / max(math.cos(math.radians(alt)), 1e-3)
+    ha2, dec2 = (float(v) for v in altaz_to_hadec(az2, alt2, lat_deg))
+    dha = (ha2 - ha_hours * 15.0 + 180.0) % 360.0 - 180.0
+    return -dha * 3600.0 * math.cos(math.radians(dec_deg)), (dec2 - dec_deg) * 3600.0
+
+
 def sky_pa_matrix(skypa_deg: float, plate_scale: float) -> np.ndarray:
     """Pixels the star moves per arcsec (east, north) of mount move."""
     p = math.radians(skypa_deg)
@@ -93,7 +111,9 @@ class LiveSkyPA:
         ha = (lst - ra + 12.0) % 24.0 - 12.0
         par = parangle(ha, dec, lat)
         skypa = (par + self.rotator_offset - rot) % 360.0
-        return {"ra": ra, "dec": dec, "ha": ha, "parang": par, "rotator": rot, "skypa": skypa}
+        return {
+            "ra": ra, "dec": dec, "ha": ha, "lat": lat, "parang": par, "rotator": rot, "skypa": skypa,
+        }
 
     async def calibration(self) -> Calibration | None:
         """The calibration of the moment (None if the mount or rotator

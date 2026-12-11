@@ -8,8 +8,10 @@ acquisition spiralled out. Legacy's formula reproduces both nights' facts.
 from __future__ import annotations
 
 import asyncio
+import math
 
 import numpy as np
+import pytest
 
 from robofast.guider.skypa import LiveSkyPA, parangle, sky_pa_matrix
 
@@ -79,3 +81,56 @@ def test_the_service_config_takes_sky_pa() -> None:
 
     cfg = GuiderServiceConfig.from_dict({"sky_pa": {"rotator_offset": 102.88, "refresh": 30}})
     assert cfg.sky_pa == {"rotator_offset": 102.88, "refresh": 30}
+
+
+def test_regression_20261211_t2_pointing_offset_as_a_mount_offset():
+    # T2 on Capella, 2026-12-11 05:05 UTC (HA -2.28 h, Dec +46.03, lat
+    # 31.68): the guider had to move the mount 313.9" E, 212.2" N to put
+    # the star on the fiber, i.e. alt -361.4", az (on the sky) -113.1".
+    from robofast.guider.skypa import altaz_offset_to_en
+
+    east, north = altaz_offset_to_en(-2.2834, 46.028, 31.680407, -361.4, -113.1)
+    assert abs(east - 313.9) < 5 and abs(north - 212.2) < 5
+
+
+def test_pointing_offset_round_trip_and_zero():
+    from robofast.guider.skypa import altaz_offset_to_en
+    from robofast.pointing import hadec_to_altaz
+
+    assert altaz_offset_to_en(1.0, 20.0, 31.68, 0.0, 0.0) == pytest.approx((0.0, 0.0), abs=1e-6)
+    ha, dec, lat = 2.5, -10.0, 31.68
+    east, north = altaz_offset_to_en(ha, dec, lat, 120.0, -60.0)
+    dha = -east / 3600.0 / math.cos(math.radians(dec))
+    az0, alt0 = (float(v) for v in hadec_to_altaz(ha * 15.0, dec, lat))
+    az1, alt1 = (float(v) for v in hadec_to_altaz(ha * 15.0 + dha, dec + north / 3600.0, lat))
+    assert (alt1 - alt0) * 3600 == pytest.approx(120.0, abs=0.5)
+    assert (az1 - az0) * 3600 * math.cos(math.radians(alt0)) == pytest.approx(-60.0, abs=0.5)
+
+
+def test_pointing_offset_is_sent_in_moves_within_max_offset(monkeypatch):
+    from types import SimpleNamespace
+
+    from robofast.guider import service as svc
+
+    moves = []
+
+    class Mount:
+        max_offset = 60.0
+
+        async def move_by(self, e, n):
+            moves.append((e, n))
+
+    class Sky:
+        async def read(self):
+            return {"ha": -2.2834, "dec": 46.028, "lat": 31.680407}
+
+    s = svc.GuiderService.__new__(svc.GuiderService)
+    s.config = SimpleNamespace(
+        sky_pa={"pointing_offset": [-361.4, -113.1], "pointing_offset_settle": 0}
+    )
+    s.sky_pa = Sky()
+    s.guider = SimpleNamespace(mount=Mount())
+    asyncio.run(s._apply_pointing_offset())
+    assert len(moves) == 6 and all(abs(e) <= 60 and abs(n) <= 60 for e, n in moves)
+    assert sum(e for e, _ in moves) == pytest.approx(313.9, abs=5)
+    assert sum(n for _, n in moves) == pytest.approx(212.2, abs=5)

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 
-from robofast.guider.base import GuiderError
+from robofast.guider.base import AcquisitionFailed, GuiderError
 from robofast.plan import StaticPlan
 from robofast.request_model import Configuration
 from robofast.testing.checks import wait_until
@@ -16,9 +16,10 @@ class FakeGuider:
     """Records calls into the rig's timeline (so their order against the
     telescope's commands can be checked)."""
 
-    def __init__(self, timeline, *, fail_start=None, fail_check_after=None):
+    def __init__(self, timeline, *, fail_start=None, fail_check_after=None, fail_cls=GuiderError):
         self.timeline = timeline
         self.fail_start = fail_start
+        self.fail_cls = fail_cls
         self.fail_check_after = fail_check_after
         self.calls: list[tuple[str, object]] = []
         self.guiding = False
@@ -31,7 +32,7 @@ class FakeGuider:
     async def start(self, **params):
         self._log("start", **params)
         if self.fail_start:
-            raise GuiderError(self.fail_start)
+            raise self.fail_cls(self.fail_start)
         self.guiding = True
 
     async def check(self):
@@ -211,3 +212,58 @@ def test_configuration_offset_guiding_round_trips():
             Configuration.from_dict(
                 {**base, "guiding_config": {"mode": "ON", "extra_params": extra}}, "c"
             )
+
+
+async def test_regression_20261211_a_failed_acquisition_fails_the_target_not_the_telescope(make_rig):
+    # onsky1210: HIP9724 was outside T4's FAU field. Each try ran the guider
+    # recovery ladder (reconnect, then restart the camera) and counted
+    # towards giving T4 up for the night. Now the target fails (the plan
+    # retries or skips it, as legacy fauguide's skiponfail); the telescope
+    # carries on: no recovery, no error backoff, no give-up count.
+    plan = StaticPlan([{"name": "x", "exptime": 0.1, "count": 1, "guide": True}], ["t1"])
+    rig = make_rig(plan=plan, seq=dict(max_consecutive_errors=1))
+    g = rig.sequencer.units["t1"].guider = FakeGuider(
+        rig.timeline,
+        fail_start="guider t4: not guiding after 180.0 s (acquiring: )",
+        fail_cls=AcquisitionFailed,
+    )
+    real_start = g.start
+
+    async def once(**params):
+        try:
+            await real_start(**params)
+        finally:
+            g.fail_start = None  # the next try finds the star
+
+    g.start = once
+    await _run(rig)
+    assert not _events(rig, "telescope_error") and not _events(rig, "recovery_start")
+    assert _events(rig, "acquisition_failed")[0].detail["in_a_row"] == 1
+    assert plan.history == [("t1", "x", "failed", 0), ("t1", "x", "complete", 1)]
+
+
+async def test_acquisitions_failing_in_a_row_become_the_telescopes_error(make_rig):
+    class SkipFailed(StaticPlan):  # as the dispatcher: a failed target is not retried at once
+        def report(self, telescope, obs, outcome, frames, files=None):
+            super().report(telescope, obs, outcome, frames, files)
+            if outcome == "failed":
+                self.queues[telescope].popleft()
+
+    obs = [{"name": f"x{i}", "exptime": 0.1, "count": 1, "guide": True} for i in range(3)]
+    plan = SkipFailed(obs, ["t1"])
+    rig = make_rig(plan=plan, seq=dict(max_consecutive_errors=1, max_acquisition_failures=2))
+    rig.sequencer.units["t1"].guider = FakeGuider(
+        rig.timeline, fail_start="no star found", fail_cls=AcquisitionFailed
+    )
+    await _run(rig)
+    errors = _events(rig, "telescope_error")
+    assert len(errors) == 1 and "of 2 targets in a row" in errors[0].detail["error"]
+
+
+async def test_the_guider_client_tells_a_failed_acquisition_from_a_broken_guider():
+    from robofast.guider.service import acquisition_reason
+
+    assert acquisition_reason("acquisition failed: no star found")
+    assert acquisition_reason("not converging")
+    assert not acquisition_reason("camera did not reopen")
+    assert not acquisition_reason(None)

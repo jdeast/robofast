@@ -36,6 +36,17 @@ class GuiderError(Exception):
     """A guider part failed (camera, centroider, device)."""
 
 
+class AcquisitionFailed(GuiderError):
+    """The guider answered and works, but did not get the star onto the
+    fiber: none found, the wrong star, not converging, or out of time.
+    That is the target's failure (pointing, clouds, a faint star), not the
+    guider's: the sequencer skips the target instead of running the device
+    recovery ladder (onsky1210: HIP9724 was outside the FAU field; each
+    try reconnected, then restarted, the guider camera, and the third
+    would have given T4 up for the night). Legacy ``fauguide`` skipped it
+    too (``skiponfail``)."""
+
+
 class HardwareNotAllowed(GuiderError, hwgate.HardwareNotAllowed):
     """A real (non-simulated) device backend was configured without both
     ``allow_hardware: true`` in the config and ``--hardware``."""

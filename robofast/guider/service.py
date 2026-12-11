@@ -135,6 +135,7 @@ from robofast.guider import calibration as calib
 from robofast.guider import hardware as hw
 from robofast.guider.base import (
     ROI,
+    AcquisitionFailed,
     Camera,
     Clock,
     Frame,
@@ -1034,6 +1035,25 @@ def _json_default(o: Any) -> Any:
 # -- the client the sequencer uses ------------------------------------------------------
 
 
+#: Reasons the guider loop gives when it ran but could not acquire
+#: (robofast.guider.loop): the target's failure, not the guider's.
+ACQUISITION_REASONS = (
+    "no star",
+    "not converging",
+    "did not converge",
+    "acquisition failed",
+    "acquisition timed out",
+    "px from the target",
+    "wrong star",
+)
+
+
+def acquisition_reason(reason: Any) -> bool:
+    """The guider's failure reason says it ran but could not acquire."""
+    text = str(reason or "").lower()
+    return any(r in text for r in ACQUISITION_REASONS)
+
+
 class GuiderTimeout(GuiderError):
     """The guider service did not answer in time (a transport timeout,
     not a refusal): transient while it is busy, so :class:`GuiderRemote`
@@ -1137,10 +1157,12 @@ class GuiderRemote:
                 break
             if st["state"] in ("failed", "stopped", "idle"):
                 await self.stop("acquisition failed")
-                raise GuiderError(f"guider {self.scope}: {st['state']}: {st.get('reason')}")
+                cls = AcquisitionFailed if acquisition_reason(st.get("reason")) else GuiderError
+                raise cls(f"guider {self.scope}: {st['state']}: {st.get('reason')}")
             if asyncio.get_running_loop().time() > deadline:
                 await self.stop("acquisition timed out")
-                raise GuiderError(
+                cls = AcquisitionFailed if st["state"] == "acquiring" else GuiderError
+                raise cls(
                     f"guider {self.scope}: not guiding after {self.acquire_timeout} s"
                     f" ({st['state']}: {st.get('reason')})"
                 )

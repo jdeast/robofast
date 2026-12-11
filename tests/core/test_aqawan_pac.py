@@ -264,6 +264,45 @@ async def test_close_preempts_a_routine_exchange(make_sim):
         await status
 
 
+async def test_regression_20261211_the_heartbeat_goes_before_routine_traffic(make_sim):
+    # onsky 2026-12-11: on Aqawan 1's slower PAC the heartbeat waited
+    # behind the routine CLEAR_FAULTS and the supervisor's reads, timed out
+    # unsent, and the PAC's heartbeat timer closed a shutter. Now it goes
+    # before every command still waiting (the one in flight finishes).
+    sim = make_sim(slow_delay=0.5, heartbeat_timeout=None)
+    c = client(sim, command_timeout=6.0, resend_after=2.0)
+    sim.set_mode("slow")
+    done: list[str] = []
+
+    async def run(cmd: str) -> None:
+        await c.command(cmd)
+        done.append(cmd)
+
+    inflight = asyncio.create_task(run("STATUS"))
+    await asyncio.sleep(0.1)
+    waiting = [
+        asyncio.create_task(run(cmd)) for cmd in ("GET_ERRORS", "CLEAR_FAULTS", "GET_FAULTS")
+    ]
+    await asyncio.sleep(0.05)
+    await run("HEARTBEAT")
+    await asyncio.gather(inflight, *waiting)
+    assert done[:2] == ["STATUS", "HEARTBEAT"]
+    assert sorted(done[2:]) == ["CLEAR_FAULTS", "GET_ERRORS", "GET_FAULTS"]
+
+
+async def test_the_heartbeat_pre_empts_nothing(make_sim):
+    sim = make_sim(slow_delay=0.6, heartbeat_timeout=None)
+    c = client(sim, command_timeout=4.0, resend_after=2.0)
+    sim.set_mode("slow")
+    opening = asyncio.create_task(c.command("STATUS"))
+    await asyncio.sleep(0.2)
+    beat = asyncio.create_task(c.command("HEARTBEAT"))
+    await asyncio.sleep(0.05)
+    sim.set_mode("ok")
+    assert await opening  # the STATUS in flight is not pre-empted
+    assert check_success("HEARTBEAT", await beat)
+
+
 # -- pure functions ---------------------------------------------------------------
 
 

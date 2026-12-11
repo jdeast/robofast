@@ -469,6 +469,7 @@ async def test_service_end_to_end(tmp_path):
             assert r.json()["target"] == [322.0, 240.0]
             assert (await http.post("/roi", json={"size": 40})).status_code == 200
             assert (await http.post("/exposure", json={"exposure": 0.02})).status_code == 200
+            assert svc.guider.config.exposure == 0.02 and svc._default_exposure == 0.02
             assert (await http.post("/mode", json={"mode": "bogus"})).status_code == 400
             recs = (await http.get("/telemetry?n=5")).json()["records"]
             assert len(recs) == 5 and {"latency", "ex", "tt_a"} <= set(recs[0])
@@ -480,6 +481,13 @@ async def test_service_end_to_end(tmp_path):
             with pytest.raises(Exception, match="stopped"):
                 remote.started = True
                 await remote.check()
+            # A target's exposure lasts one /start (onsky 2026-12-11): the
+            # next start without one is back at the default (POST /exposure).
+            await remote.start(dec=20.0, exposure=0.03)
+            assert svc.guider.config.exposure == 0.03
+            assert await remote.stop("next target")
+            await remote.start(dec=20.0)
+            assert svc.guider.config.exposure == 0.02
     finally:
         await remote.stop("teardown")
         await svc.stop()

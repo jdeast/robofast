@@ -438,6 +438,9 @@ class GuiderService:
         #: Where the mount pointed (RA hours, Dec deg) right after the last
         #: pointing offset: the offset is not put on twice at one pointing.
         self._offset_at: tuple[float, float] | None = None
+        #: The exposure a /start without one uses: the config's, or the last
+        #: set by POST /exposure. A target's own exposure lasts one /start.
+        self._default_exposure = self.guider.config.exposure
         self.sky_pa: Any = None
         self._sky_pa_task: asyncio.Task[None] | None = None
 
@@ -772,8 +775,13 @@ class GuiderService:
                     g.set_target(x, y)
                 if "mode" in args:
                     g.set_mode(str(args["mode"]))
-                if "exposure" in args:
-                    g.config.exposure = _positive(args["exposure"], 60.0)
+                # The target's exposure (acquisition_config.exposure_time),
+                # else the default: never the previous target's.
+                g.config.exposure = (
+                    _positive(args["exposure"], 60.0)
+                    if args.get("exposure") is not None
+                    else self._default_exposure
+                )
                 if "dec" in args and g.mount is not None:
                     g.mount.dec_deg = float(args["dec"])
                 g.clear_offset()
@@ -806,6 +814,7 @@ class GuiderService:
                 return 200, {"roi_size": g.config.roi_size}
             if parts == ["exposure"]:
                 g.config.exposure = _positive(args["exposure"], 60.0)
+                self._default_exposure = g.config.exposure
                 if "gain" in args:
                     g.config.gain = None if args["gain"] is None else float(args["gain"])
                 return 200, {"exposure": g.config.exposure, "gain": g.config.gain}

@@ -863,6 +863,10 @@ class SequencerConfig:
     #: skipped (once noted); a failed focus is alarmed and the spectrum goes on
     #: at the focus it had.
     fau_autofocus: bool = True
+    #: The FAU autofocus exposes as the target's acquisition does
+    #: (``acquisition_config.exposure_time``); a target needing longer than
+    #: this is too faint to focus on quickly: skipped, the focus kept.
+    fau_autofocus_max_exptime: float = 5.0
     #: Bound on one call to the plan provider's ``next_observation``.
     plan_timeout: float = 30.0
     #: At startup, how often to re-check a predecessor's lease or retry its
@@ -3258,6 +3262,8 @@ class Sequencer:
                     extra["pointing_sigma"] = sigma
                 if obs.guide_offset is not None:
                     extra["offset_guide"] = obs.guide_offset
+                if acq.get("exposure") is not None:
+                    extra["exposure"] = float(acq["exposure"])
                 if obs.spectrum:
                     await self._fau_autofocus(state, unit, obs)
                 try:
@@ -3908,8 +3914,20 @@ class Sequencer:
         focus = getattr(unit.guider, "autofocus", None)
         if not self.config.fau_autofocus or focus is None or unit.fau_autofocus_unconfigured:
             return
+        exptime = ((obs.spectrum or {}).get("acquisition") or {}).get("exposure")
+        limit = self.config.fau_autofocus_max_exptime
+        if exptime is not None and exptime > limit:
+            # onsky 2026-12-11: V = 10.8 (15 s) at 2 s: 0 stars at every point.
+            self._event(
+                "fau_autofocus_skipped",
+                gen=state.gen,
+                telescope=unit.name,
+                target=obs.name,
+                why=f"acquisition exposure {exptime:g} s > {limit:g} s",
+            )
+            return
         try:
-            res = await focus()
+            res = await focus() if exptime is None else await focus(exptime=float(exptime))
         except GuiderError as exc:
             if "no autofocus config" in str(exc):
                 unit.fau_autofocus_unconfigured = True

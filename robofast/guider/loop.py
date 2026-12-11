@@ -334,6 +334,9 @@ class Guider:
         #: of the moment (alt-az field rotation: robofast.guider.skypa),
         #: asked before every acquisition move.
         self.mount_cal_source: Any = None
+        #: Awaited once at the start of the next run, before its first
+        #: acquisition frame (the service's pointing offset), then cleared.
+        self.pre_acquire: Any = None
         self.offloader = offloader
         self.backlight = backlight
         self.clock = clock or RealClock()
@@ -602,6 +605,12 @@ class Guider:
         try:
             if self.tiptilt is not None and self.config.mode == "closed":
                 await self.tiptilt.home()
+            hook, self.pre_acquire = self.pre_acquire, None
+            if hook is not None:
+                try:
+                    await hook()
+                except Exception as exc:  # acquire without it
+                    log.warning("guider %s: before acquiring: %r", self.config.scope, exc)
             attempts = 0
             while not self._stop.is_set():
                 star = await self._acquire()

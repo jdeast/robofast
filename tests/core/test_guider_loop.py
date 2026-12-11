@@ -852,3 +852,27 @@ def test_regression_20261211_brightest_skips_a_hot_pixel(fraction, picks_star):
     m = g._select(_hot_pixel_frame())
     assert m is not None
     assert (math.hypot(m.x - 666.0, m.y - 1026.0) < 3) is picks_star
+
+
+async def test_regression_20261211_the_pointing_offset_runs_in_the_guider_not_in_start():
+    # onsky 2026-12-11: the pointing offset's mount moves ran inside POST
+    # /start and outlasted the client's timeout (GuiderTimeout). Now a
+    # one-shot hook of the run, before its first acquisition frame.
+    clock = VirtualClock()
+    g, world = _rig(clock, star=(380.0, 200.0), mount=True, config={"capture_radius": 5.0})
+    order = []
+    real_expose = g.camera.expose
+
+    async def expose(*a, **kw):
+        order.append("frame")
+        return await real_expose(*a, **kw)
+
+    async def hook():
+        order.append("hook")
+        await clock.sleep(5.0)  # slow moves: start() must not wait for them
+
+    g.camera.expose = expose
+    g.pre_acquire = hook
+    await _guide_for(g, clock, 1.0)
+    assert order[0] == "hook" and order.count("hook") == 1
+    assert g.pre_acquire is None and order[1] == "frame"

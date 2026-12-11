@@ -754,7 +754,10 @@ class GuiderService:
                 if "dec" in args and g.mount is not None:
                     g.mount.dec_deg = float(args["dec"])
                 g.clear_offset()
-                await self._apply_pointing_offset()
+                if (self.config.sky_pa or {}).get("pointing_offset"):
+                    # In the run, not here: the moves outlast the client's
+                    # /start timeout (onsky 2026-12-11).
+                    g.pre_acquire = self._apply_pointing_offset
                 if self._sky is not None and args.get("target_radec") is not None:
                     ra, dec = (float(v) for v in args["target_radec"])
                     await asyncio.to_thread(self._point_sky, ra, dec)

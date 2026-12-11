@@ -927,7 +927,11 @@ class SafetySupervisor:
 
     def critical(self) -> list[str]:
         """Conditions that need an operator now (the console raises them as
-        critical alarms until they are gone)."""
+        critical alarms until they are gone). None while the shutter was last
+        read CLOSED: an E-stop or a stopped fault clear with the roof closed
+        can wait for the morning (JDE 12-11)."""
+        if self.shutter == Shutter.CLOSED:
+            return []
         return [
             c
             for c in (

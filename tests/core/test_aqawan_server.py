@@ -751,9 +751,10 @@ async def test_supervisor_fault_while_closed_only_alarms(make_rig):
         await asyncio.sleep(1.0)  # many enclosure passes
         fault_alarms = [a for a in s.sup.alarms if a.startswith("enclosure reports Fault")]
         assert len(fault_alarms) == 1, s.sup.alarms  # once, not every poll
-        # An E-stop: also one critical alarm (it is never cleared automatically).
+        # An E-stop: one alarm (it is never cleared automatically), but with
+        # the roof closed it pages nobody (JDE 12-11): not in critical().
         assert sum(a.startswith("E-STOP") for a in s.sup.alarms) == 1
-        assert s.sup.critical() and s.sup.critical()[0].startswith("E-STOP")
+        assert s.sup._estop and s.sup.critical() == []
         assert not any("NOT CLOSED" in a for a in s.sup.alarms)
         assert close_commands(rig.sim) == 0 and rig.sim.closed()
         assert s.sup.status()["fault"] == s.sup.fault and not s.sup.open_allowed()
@@ -889,10 +890,12 @@ async def test_auto_clear_once_closed_then_a_recurrence_needs_an_operator(make_r
         assert any(a.startswith("automatic fault clear #1") for a in s.sup.alarms)
         assert s.timeline.events("fault_auto_clear")
         assert s.sup.critical() == [] and s.sup.status()["fault_auto_clear"]["clears"] == 1
-        # It recurs within the interval: no second clear; a critical alarm.
+        # It recurs within the interval: no second clear; a critical alarm,
+        # kept out of critical() while the roof is closed (JDE 12-11).
         rig.sim.set_fault("Motor overload")
-        await wait_until(lambda: s.sup.critical(), 5, what="automatic clearing stopped")
-        assert "is back" in s.sup.critical()[0] and "operator" in s.sup.critical()[0]
+        await wait_until(lambda: s.sup._auto_clear_stopped, 5, what="automatic clearing stopped")
+        stopped = s.sup._auto_clear_stopped
+        assert "is back" in stopped and "operator" in stopped and s.sup.critical() == []
         assert s.timeline.events("fault_auto_clear_stopped")
         alarm = next(e for e in s.timeline.events("alarm") if "stopped" in e.detail["msg"])
         assert alarm.detail["level"] == "critical"
@@ -904,7 +907,7 @@ async def test_auto_clear_once_closed_then_a_recurrence_needs_an_operator(make_r
         # An operator clears; automatic clearing starts again.
         await s.sup.clear_faults("jde", "checked the motor")
         await wait_until(lambda: s.sup.fault is None, 3, what="operator clear")
-        assert s.sup.critical() == []
+        assert s.sup._auto_clear_stopped is None
         rig.sim.set_fault("Motor overload")
         await wait_until(lambda: clears(rig.sim) == 3, 5, what="automatic clear #2")
         assert any(a.startswith("automatic fault clear #2") for a in s.sup.alarms)

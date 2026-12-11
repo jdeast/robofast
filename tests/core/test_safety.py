@@ -670,3 +670,16 @@ async def test_regression_20261211_unreadable_shutter_is_not_a_stuck_roof(make_r
     lease.release()
     await asyncio.sleep(5.0)
     assert not any("ENCLOSURE NOT CLOSING" in c for c in rig.supervisor.critical())
+
+
+async def test_regression_20261211_operator_conditions_page_only_with_the_roof_not_closed(make_rig):
+    """JDE 12-11: "An estop while closed is not an emergency." The
+    supervisor's critical list is empty while the shutter was last read
+    CLOSED, and back once it is not."""
+    rig = make_rig()
+    await rig.start(sequencer=False)
+    await wait_until(lambda: rig.supervisor.shutter == 1, 2, what="closed read")
+    rig.supervisor._estop = "E-STOP reported by the enclosure (test)"
+    assert rig.supervisor.critical() == []
+    rig.supervisor.shutter = 0  # open
+    assert rig.supervisor.critical() == ["E-STOP reported by the enclosure (test)"]

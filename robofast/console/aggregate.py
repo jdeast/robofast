@@ -324,6 +324,8 @@ class Aggregator:
         self.timeout = timeout
         self.record_lines = record_lines
         self.timeline_entries = timeline_entries
+        #: Each enclosure's shutter as its supervisor last reported it.
+        self._last_shutter: dict[str, str | None] = {}
 
     async def _get(self, url: str) -> Any:
         """GET ``url`` as JSON; raises on any failure."""
@@ -404,7 +406,9 @@ class Aggregator:
                 }
             )
 
-        enclosure = self._enclosure_view(sup, sup_err, alarm)
+        if sup_err is None and isinstance(sup, dict):
+            self._last_shutter[enc.name] = sup.get("shutter")
+        enclosure = self._enclosure_view(sup, sup_err, alarm, self._last_shutter.get(enc.name))
         weather = self._weather_view(wx, wx_err, sup, enc.weather_url is not None, alarm)
         seq, values = self._sequencer_view(enc, alarm)
         holds_doc = read_holds(enc.control_dir) if enc.control_dir is not None else None
@@ -441,9 +445,16 @@ class Aggregator:
     # -- the parts --------------------------------------------------------------------
 
     @staticmethod
-    def _enclosure_view(sup: Any, err: str | None, alarm: Any) -> dict[str, Any]:
+    def _enclosure_view(
+        sup: Any, err: str | None, alarm: Any, last_shutter: str | None = None
+    ) -> dict[str, Any]:
         if err is not None or not isinstance(sup, dict):
-            alarm("supervisor", f"safety supervisor unreachable ({err})", "critical")
+            # Critical only when the roof was last seen not closed: nobody is
+            # then watching an open roof (the enclosure's hardware heartbeat
+            # should close it). Unreachable with the roof closed waits.
+            level = "alarm" if last_shutter == "CLOSED" else "critical"
+            text = f"safety supervisor unreachable (shutter last seen {last_shutter or 'never'})"
+            alarm("supervisor", text, level, str(err))
             return {"reachable": False}
         lease = sup.get("lease") if isinstance(sup.get("lease"), dict) else None
         for text in sup.get("alarms") or []:

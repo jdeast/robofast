@@ -295,7 +295,10 @@ class SafetyConfig:
     #: A restart keeps the continuous-safe time it had (the supervisor's
     #: ``safe_since_file``) when its last safe reading is at most this old;
     #: a longer gap starts the hold again. Legacy started with no hold.
-    safe_since_restore_gap: float = 120.0
+    #: None (the default): off, every start holds. Opt-in per site, so
+    #: supervisors sharing a default mode file (tests, CI workers) cannot
+    #: inherit each other's safe time.
+    safe_since_restore_gap: float | None = None
     #: A lease not renewed for this long is revoked and the enclosure closed.
     lease_ttl: float = 60.0
     #: How long a shutter move may take before it is re-commanded and alarmed.
@@ -393,7 +396,7 @@ class SafetyConfig:
     duty_grace: float = 300.0
 
     def __post_init__(self) -> None:
-        if not self.safe_since_restore_gap >= 0:
+        if self.safe_since_restore_gap is not None and not self.safe_since_restore_gap >= 0:
             raise ValueError("safe_since_restore_gap: seconds, >= 0")
         for key in ("clear_faults_action", "heartbeat_action"):
             if not isinstance(getattr(self, key), str) or not getattr(self, key):
@@ -646,8 +649,13 @@ class SafetySupervisor:
         #: open goes out only in the pass right after a new safe reading.
         self._safe_reads = 0
         self._safe_reads_seen = 0
-        #: Where the continuous-safe time survives a restart (None: memory).
-        self._safe_since_file = None if safe_since_file is None else Path(safe_since_file)
+        #: Where the continuous-safe time survives a restart (None: memory,
+        #: also when safe_since_restore_gap is off).
+        self._safe_since_file = (
+            None
+            if safe_since_file is None or self.config.safe_since_restore_gap is None
+            else Path(safe_since_file)
+        )
         self._safe_since_saved: float | None = None
         #: The continuous-safe start restored from that file (monotonic).
         self._restored_safe_since = self._restore_safe_since()
@@ -1268,14 +1276,19 @@ class SafetySupervisor:
         except FileNotFoundError:
             return None
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            log.warning("%s: safe-since file %s unusable (%s); full reopen hold", self.name, path, exc)
+            log.warning(
+                "%s: safe-since file %s unusable (%s); full reopen hold", self.name, path, exc
+            )
             return None
         wall = time.time()
         gap = wall - last
-        if not (0 <= gap <= self.config.safe_since_restore_gap) or since > last:
+        limit = self.config.safe_since_restore_gap
+        if limit is None or not (0 <= gap <= limit) or since > last:
             log.info("%s: last safe reading %.0f s ago; full reopen hold", self.name, gap)
             return None
-        log.info("%s: restart %.0f s after a safe reading; safe for %.0f s", self.name, gap, wall - since)
+        log.info(
+            "%s: restart %.0f s after a safe reading; safe for %.0f s", self.name, gap, wall - since
+        )
         return time.monotonic() - (wall - since)
 
     def _save_safe_since(self, now: float, *, clear: bool = False) -> None:

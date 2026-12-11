@@ -84,6 +84,9 @@ class Site:
             "devices": {"dome": a, "safetymonitor": a, "observingconditions": a},
             "telescopes": {"t1": {"telescope": a, "camera": a}},
             "safety": {**SAFETY, **safety},
+            # In this run's directory, not the user's data directory; shared
+            # by a restarted supervisor (its safe-since file sits beside it).
+            "mode_file": str(self.workdir / "mode.json"),
         }
         proc = SupervisorProcess(config, self.workdir, tag)
         self.services.append(proc)
@@ -200,24 +203,32 @@ async def test_supervisor_dies_heartbeat_closes(site, sig):
     )
 
 
-async def test_supervisor_restart(site):
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+async def test_supervisor_restart(site, warm):
     """A restarted supervisor starts closed, rejects the old leases, and the
-    sequencer gets a new one only after the reopen hold."""
+    sequencer gets a new one only after the reopen hold -- unless the weather
+    was safe up to just before the restart (``warm``: its safe-since file
+    restored, safety.safe_since_restore_gap), when it reopens at once
+    (onsky 2026-12-10: each hot redeploy cost a 30-min hold)."""
     port = _free_port()
-    first = site.supervisor(port, "first")
+    hold = 3.0  # long enough that reopening before it is not a race
+    first = site.supervisor(port, "first", reopen_hold=hold, safe_since_restore_gap=120.0)
     seq = site.sequencer(first.url)
-    await wait_until(site.observing, 10, what="open and exposing")
+    await wait_until(site.observing, hold + 10, what="open and exposing")
     token = _get(first.url, "/status").json()["lease"]["token"]
     first.signal(signal.SIGKILL)
     await wait_until(site.safe_state, HB_TIMEOUT + 3, what="closed, parked, camera idle")
 
-    second = site.supervisor(port, "second")
+    safe_file = site.workdir / "mode.safe.json"
+    assert safe_file.exists()
+    if not warm:
+        safe_file.unlink()  # a cold start: nothing known about the weather
+    second = site.supervisor(port, "second", reopen_hold=hold, safe_since_restore_gap=120.0)
     t_ready = time.monotonic()
     assert second.url == first.url and second.epoch != first.epoch
     assert _get(second.url, f"/leases/{token}").status_code == 404
     assert _get(second.url, f"/leases/{token}/renew", "POST").status_code == 404
     assert site.closed()
-    hold = SAFETY["reopen_hold"]
     opened = await wait_until(lambda: site.dome.state() == 0, hold + 5, what="reopen")
     starts = seq.timeline.events("observe_start")
     # Exactly one generation starts on the restarted supervisor, after the
@@ -228,8 +239,11 @@ async def test_supervisor_restart(site):
     assert gens == sorted(gens) and gens[0] == 1
     after = [e for e in starts if e.t >= t_ready]
     assert len(after) == 1 and len(starts) >= 2
-    assert after[0].t - t_ready >= hold
-    assert opened >= hold
+    if warm:
+        assert after[0].t - t_ready < hold and opened < hold
+    else:
+        assert after[0].t - t_ready >= hold
+        assert opened >= hold
     print(
         f"supervisor restart: up in {second.startup:.2f} s; reopened {opened:.2f} s"
         f" after it was ready (reopen_hold {hold} s)"

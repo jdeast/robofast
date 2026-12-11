@@ -82,6 +82,23 @@ async def test_manual_hold_gives_the_telescope_a_manual_session(tmp_path):
     assert (await hold.next_observation("t1")).kind == "expose"
 
 
+async def test_regression_20261210_an_op_sent_as_manual_is_refused(tmp_path):
+    """onsky 2026-12-10: a slew sent with action "manual" (not "command")
+    ended the running session, started a new one and dropped the slew,
+    with "ok". Now it is refused and the session goes on."""
+    hold = OperatorHold(StaticPlan([{"name": "a"}], ["t1"]), ["t1"], tmp_path)
+    hold.set_preempt_callback(Recorder())
+    send_command(tmp_path, "manual", ["t1"], operator="al", reason="r")
+    hold.take_in()
+    session = hold.manual_session("t1")
+    session.started(1)
+    slew = {"op": "slew", "ra_hours": 1.0, "dec_deg": 2.0}
+    send_command(tmp_path, "manual", ["t1"], operator="al", reason="r", manual=slew)
+    (res,) = hold.take_in()
+    assert res["ok"] is False and '"command"' in res["error"]
+    assert hold.manual_session("t1") is session and session.active
+
+
 # -- the console against a real supervisor and sequencer on fakes ------------------------------
 
 

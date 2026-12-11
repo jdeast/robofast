@@ -5,6 +5,7 @@ park; a guider failure is that telescope's ordinary error."""
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 from robofast.guider.base import AcquisitionFailed, GuiderError
 from robofast.plan import StaticPlan
@@ -269,3 +270,83 @@ async def test_the_guider_client_tells_a_failed_acquisition_from_a_broken_guider
     assert acquisition_reason("not converging")
     assert not acquisition_reason("camera did not reopen")
     assert not acquisition_reason(None)
+
+
+def _acq_sample():
+    return {
+        "when": "2026-12-11T09:05:46+00:00",
+        "star_px": [800.0, 640.0],
+        "target_px": [879.0, 675.0],
+        "correction": [30.0, -40.0],
+        "correction_units": "arcsec",
+        "sky_pa": {"ra": 9.5, "dec": 51.7, "ha": -1.2, "lat": 31.68, "rotator": 2.0,
+                   "skypa": 109.4},
+        "port": "fau",
+        "target_radec": [142.5, 51.7],
+        "pointing_offset_altaz": None,
+        "converged": True,
+        "iterations": 2,
+    }  # fmt: skip
+
+
+async def test_each_acquisition_is_kept_as_a_pointing_sample(make_rig, tmp_path):
+    # docs/pointing_model.md, "Acquisition samples": recorded, never applied.
+    from robofast.pointmodel import SampleLog
+
+    plan = StaticPlan([{"name": "x", "exptime": 0.1, "count": 1, "guide": True}], ["t1"])
+    rig = make_rig(plan=plan)
+    g = rig.sequencer.units["t1"].guider = FakeGuider(rig.timeline)
+    rig.sequencer.acquisition_samples = SampleLog(tmp_path)
+    real_start = g.start
+
+    async def start(**params):
+        await real_start(**params)
+        return {"state": "guiding", "acquisition_sample": _acq_sample()}
+
+    g.start = start
+    await _run(rig)
+    assert plan.history == [("t1", "x", "complete", 1)]
+    (ev,) = _events(rig, "acquisition_sample")
+    assert ev.detail["target"] == "x" and ev.detail["rotator"] == 2.0
+    (path,) = tmp_path.rglob("samples.jsonl")
+    (s,) = SampleLog(tmp_path).read("t1", path.parent.name)
+    assert s.source == "acquisition" and abs(s.error_arcsec - 50.0) < 0.1
+
+
+async def test_a_broken_acquisition_sample_never_fails_the_observation(make_rig):
+    class Broken:
+        def append(self, sample):
+            raise OSError("disk full")
+
+    plan = StaticPlan(
+        [
+            {"name": "x", "exptime": 0.1, "count": 1, "guide": True},
+            {"name": "y", "exptime": 0.1, "count": 1, "guide": True},
+        ],
+        ["t1"],
+    )
+    rig = make_rig(plan=plan)
+    g = rig.sequencer.units["t1"].guider = FakeGuider(rig.timeline)
+    rig.sequencer.acquisition_samples = Broken()
+    real_start = g.start
+    returns = iter([{"acquisition_sample": _acq_sample()}, {"acquisition_sample": {"sky_pa": 5}}])
+
+    async def start(**params):
+        await real_start(**params)
+        return next(returns, None)
+
+    g.start = start
+    await _run(rig)
+    assert plan.history == [("t1", "x", "complete", 1), ("t1", "y", "complete", 1)]
+    assert not _events(rig, "telescope_error")
+
+
+def test_acquisition_samples_go_next_to_the_status_file_by_default(tmp_path):
+    from robofast.sequencer_service import acquisition_samples_path
+
+    assert acquisition_samples_path({"status_file": "run/status.json"}, tmp_path) == (
+        tmp_path / "run/pointing-samples"
+    )
+    assert acquisition_samples_path({"status_file": "s.json", "acquisition_samples": False}) is None
+    assert acquisition_samples_path({}) is None
+    assert acquisition_samples_path({"acquisition_samples": "/x"}, tmp_path) == Path("/x")

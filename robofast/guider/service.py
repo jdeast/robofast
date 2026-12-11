@@ -596,6 +596,7 @@ class GuiderService:
             and _separation_arcsec(v["ra"], v["dec"], *self._offset_at) <= OFFSET_SAME_POINTING
         ):
             log.info("pointing_offset: already on at this pointing")
+            g.acq_context["pointing_offset_altaz"] = [float(po[0]), float(po[1])]
             return
         east, north = altaz_offset_to_en(v["ha"], v["dec"], v["lat"], float(po[0]), float(po[1]))
         step = float(getattr(g.mount, "max_offset", 0) or 0) or max(abs(east), abs(north), 1.0)
@@ -610,6 +611,7 @@ class GuiderService:
         )
         for _ in range(n):
             await g.mount.move_by(east / n, north / n)
+        g.acq_context["pointing_offset_altaz"] = [float(po[0]), float(po[1])]
         await asyncio.sleep(float(sp.get("pointing_offset_settle", 3.0)))
         try:
             v = await self.sky_pa.read()
@@ -777,6 +779,15 @@ class GuiderService:
                 if "dec" in args and g.mount is not None:
                     g.mount.dec_deg = float(args["dec"])
                 g.clear_offset()
+                # For this start's pointing sample (measured, never applied).
+                g.acq_context = {
+                    "port": self.config.port,
+                    "target_radec": None
+                    if args.get("target_radec") is None
+                    else [float(v) for v in args["target_radec"]],
+                    "pointing_offset_altaz": None,
+                    "rotator_offset": (self.config.sky_pa or {}).get("rotator_offset"),
+                }
                 if (self.config.sky_pa or {}).get("pointing_offset"):
                     # In the run, not here: the moves outlast the client's
                     # /start timeout (onsky 2026-12-11).

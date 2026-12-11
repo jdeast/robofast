@@ -967,7 +967,10 @@ async def test_the_console_never_opens_the_enclosure(make_rig, tmp_path):
         assert (await act("pause", telescope="t1")).status_code == 200
         await wait_until(lambda: rig.camera_idle(0) and "t1" in hold.holds, 5, what="t1 held")
         await asyncio.sleep(0.5)
-        assert rig.camera_idle(0) and rig.exposing(1) and rig.dome_open()
+        # t2 carries on; between its 0.3 s exposures it is briefly idle, so wait for one
+        # rather than sample a single instant (flaked on CI, PR 209).
+        await wait_until(lambda: rig.exposing(1), 5, what="t2 still exposing")
+        assert rig.camera_idle(0) and rig.dome_open()
         aborts = [c for c in rig.timeline.commands(device="t1.camera") if c.what == "AbortExposure"]
         assert aborts == []  # pause lets the exposure finish
 

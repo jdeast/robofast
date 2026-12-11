@@ -1347,9 +1347,11 @@ class GuiderRemote:
             if asyncio.get_running_loop().time() > deadline:
                 await self.stop("acquisition timed out")
                 cls = AcquisitionFailed if st["state"] == "acquiring" else GuiderError
+                # An acquisition still running has no reason yet: its progress.
+                what = st.get("reason") or st.get("progress") or "no progress reported"
                 raise cls(
                     f"guider {self.scope}: not guiding after {self.acquire_timeout} s"
-                    f" ({st['state']}: {st.get('reason') or st.get('progress') or 'no progress reported'})"
+                    f" ({st['state']}: {what})"
                 )
             await asyncio.sleep(0.2)
         self._publish(st)

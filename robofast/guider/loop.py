@@ -12,6 +12,11 @@
    ``coarse_iterations`` times. A distance that grows instead of shrinking
    is the legacy "acquisition not converging" alarm (usually a wrong
    calibration or rotator angle) and fails the acquisition.
+
+   **Rotation.** Each move also measures the camera's angle to the sky
+   (:mod:`robofast.guider.rotation`): logged and checked against the
+   configured angle every acquisition, applied only to rescue an
+   acquisition that is visibly failing (that acquisition and its guiding).
 3. **Guide** (state ``guiding``). A ``roi_size`` window around the target,
    ``exposure`` seconds per frame: centroid, controller, calibration,
    tip/tilt move, as fast as the camera delivers. Every frame records the
@@ -65,6 +70,7 @@ alarms within ``alarm_repeat`` seconds are counted, not duplicated.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import math
 import statistics
@@ -94,6 +100,7 @@ from robofast.guider.centroid import WindowedCOM, find_stars, make_centroider
 from robofast.guider.controller import Controller, Gains
 from robofast.guider.offload import Offloader
 from robofast.transient import is_transient
+from robofast.guider.rotation import RotationMonitor
 
 log = logging.getLogger(__name__)
 
@@ -144,6 +151,25 @@ class GuideConfig:
     capture_radius: float = 8.0
     coarse_iterations: int = 6
     coarse_settle: float = 2.0
+    #: The sky-PA check of every acquisition (robofast.guider.rotation):
+    #: moves of at least ``rotation_min_motion`` px are measured (scale
+    #: within ``rotation_scale_range``, else probably another star); seeing
+    #: of ``rotation_jitter_px`` px sets each move's weight and the
+    #: uncertainty; a disagreement over ``rotation_alarm`` deg and
+    #: ``rotation_sigmas`` sigma is significant (``skypa_mismatch``);
+    #: ``rotation_evidence_n`` significant acquisitions in a row that agree
+    #: are evidence for a rotator home (``rotator_drift``); a move that left
+    #: more than ``rotation_rescue_ratio`` of the distance (or went the wrong
+    #: way) rescues that acquisition with the measured rotation.
+    #: ``rotation_learn`` false: measure and report only, never rescue.
+    rotation_learn: bool = True
+    rotation_min_motion: float = 20.0
+    rotation_scale_range: tuple[float, float] = (0.5, 2.0)
+    rotation_alarm: float = 5.0
+    rotation_sigmas: float = 3.0
+    rotation_jitter_px: float = 1.5
+    rotation_evidence_n: int = 3
+    rotation_rescue_ratio: float = 0.5
     #: Acquisition picks the star nearest the target ("nearest"), the
     #: brightest ("brightest"), or the one at the target's catalog position
     #: in a plate solve of the acquisition frame ("catalog":
@@ -419,6 +445,10 @@ class Guider:
         self._utc_at: Callable[[float], datetime] | None = None
         self.offset_info: dict[str, Any] | None = None
         self._offset_due = math.inf
+        #: The sky-PA check (module doc, "Rotation"), and what an acquisition
+        #: is doing (the reason stays empty until it ends).
+        self.rotation = RotationMonitor(self.config, self.alarm)
+        self.progress = ""
 
     # -- configuration --------------------------------------------------------------
 
@@ -429,7 +459,31 @@ class Guider:
 
     @property
     def fine_cal(self) -> Calibration | None:
-        return self.tt_cal if self.tiptilt is not None else self.mount_cal
+        if self.tiptilt is not None:
+            return self.tt_cal
+        return self._corrected(self.mount_cal)
+
+    # -- the sky-PA check -------------------------------------------------------------
+
+    def rotation_status(self) -> dict[str, Any]:
+        return self.rotation.status()
+
+    def reset_rotation(self) -> None:
+        """A newly measured mount calibration: nothing measured before applies."""
+        self.rotation.clear()
+
+    def rotator_homed(self) -> None:
+        """The rotator was homed: check the next acquisition's angle."""
+        self.rotation.homed()
+
+    def _corrected(self, cal: Calibration | None) -> Calibration | None:
+        """``cal`` with what the sky-PA check applies (a rescue, an
+        override): the star moves by ``C @ M @ d`` for a device move ``d``."""
+        z = self.rotation.correction()
+        if cal is None or z == 1:
+            return cal
+        c = np.array([[z.real, -z.imag], [z.imag, z.real]])
+        return dataclasses.replace(cal, matrix=(c @ cal.m).tolist())
 
     def _make_centroider(self) -> Any:
         c = self.config
@@ -781,6 +835,40 @@ class Guider:
         return None if best is None else best[1]
 
     async def _acquire(self) -> Measurement | None:
+        """One acquisition attempt, then its sky-PA check."""
+        self.rotation.begin()
+        try:
+            return await self._acquire_steps()
+        finally:
+            extra = (self.mount_cal.extra if self.mount_cal is not None else None) or {}
+            rec = self.rotation.end(
+                {
+                    "scope": self.config.scope,
+                    "port": None if self.mount_cal is None else self.mount_cal.port,
+                    "skypa": extra.get("skypa"),
+                    "parang": extra.get("parang"),
+                    "rotator": extra.get("rotator"),
+                }
+            )
+            if rec is not None:
+                log.info(
+                    "guider %s: sky PA check: %+.2f +- %.2f deg (%d moves, largest %.0f px,"
+                    " scale %.3f)%s%s%s",
+                    self.config.scope,
+                    rec["theta_deg"],
+                    rec["sigma_deg"],
+                    rec["moves"],
+                    rec["largest_move_px"],
+                    rec["scale"],
+                    f"; measured {rec['skypa_measured_deg']} vs configured"
+                    f" {rec['skypa_config_deg']} deg, rotator {rec.get('rotator')}"
+                    if "skypa_config_deg" in rec
+                    else "",
+                    " SIGNIFICANT" if rec["significant"] else "",
+                    " (rescued)" if rec["rescued"] else "",
+                )
+
+    async def _acquire_steps(self) -> Measurement | None:
         c = self.config
         assert c.target is not None
         self._set_state("acquiring")
@@ -788,6 +876,9 @@ class Guider:
         worse = 0
         exposure = c.acq_exposure
         retried = False
+        self.progress = "first frame"
+        #: The star before the last move and where that move should take it.
+        moved: tuple[Measurement, np.ndarray] | None = None
         for i in range(c.coarse_iterations + 1):
             if self._stop.is_set():
                 return None
@@ -820,6 +911,8 @@ class Guider:
                 m = self._select(frame, hint)
             if m is None:
                 self.reason = self._why
+                self.progress = f"step {i}: {self._why}"
+                moved = None  # the next star found is not known to be this one
                 await self.clock.sleep(0)
                 continue
             off = np.array(c.target) - np.array([m.x, m.y])
@@ -834,12 +927,30 @@ class Guider:
                 except Exception as exc:
                     log.warning("guider %s: sample sky PA: %r", c.scope, exc)
                 self._take_sample(i, frame, exposure, m, off)
+            rescued = None
+            if moved is not None:
+                before, predicted = moved
+                used = self.rotation.step(
+                    complex(predicted[0], predicted[1]), complex(m.x - before.x, m.y - before.y)
+                )
+                if used and prev is not None and prev > 0:
+                    rescued = self.rotation.maybe_rescue(dist / prev, dist > prev)
+            moved = None
+            est = self.rotation.estimate()
+            self.progress = f"step {i}: star {dist:.1f} px from the target" + (
+                f" (sky PA {est['theta_deg']:+.1f} +- {est['sigma_deg']:.1f} deg"
+                f"{', rescued' if self.rotation.rescued else ''})"
+                if est
+                else ""
+            )
             if dist <= c.capture_radius:
                 self._ref_flux = None
                 self.acquired_at = self.clock.now()
                 self._close_sample(i)
                 return m
-            if prev is not None and dist > 0.8 * prev:
+            if rescued is not None:
+                worse = 0  # that move used the calibration it has just corrected
+            elif prev is not None and dist > 0.8 * prev:
                 # Twice no real progress, or once clearly the wrong way.
                 worse += 2 if dist > 1.5 * prev else 1
                 if worse >= 2:
@@ -856,9 +967,29 @@ class Guider:
                 return None
             if not refreshed:
                 await self._refresh_mount_cal()
-            move = self.mount_cal.to_device(off)
-            log.info("acquire %d: star %.1f px away; mount %.2f, %.2f", i, dist, move[0], move[1])
+            cal = self._corrected(self.mount_cal)
+            assert cal is not None
+            move = cal.to_device(off)
+            notes = self.mount_cal.notes if (self.mount_cal.notes or "").startswith("live") else ""
+            log.info(
+                "acquire %d: star at %.1f, %.1f, %.1f px away (dx %.1f, dy %.1f); %s;"
+                " mount %.2f, %.2f%s",
+                i,
+                m.x,
+                m.y,
+                dist,
+                off[0],
+                off[1],
+                f"sky PA {est['theta_deg']:+.1f} +- {est['sigma_deg']:.1f} deg"
+                f"{' (rescue applied)' if self.rotation.rescued else ''}"
+                if est
+                else "sky PA not measured yet",
+                move[0],
+                move[1],
+                f"; {notes}" if notes else "",
+            )
             await self.mount.move_by(float(move[0]), float(move[1]))
+            moved = (m, off)  # the move is meant to take the star onto the target
             await self.clock.sleep(c.coarse_settle)
         self.reason = self.reason or "did not converge"
         return None
@@ -1171,6 +1302,8 @@ class Guider:
         return {
             "state": self.state,
             "reason": self.reason,
+            "progress": self.progress,
+            "rotation": self.rotation_status(),
             "acquisition": None if self.acquirer is None else self.acquirer.summary(),
             "mode": c.mode,
             "target": list(c.target) if c.target else None,

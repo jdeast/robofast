@@ -44,6 +44,10 @@ calibrated) or 503 (a device failed).
   setpoint without resetting the controller), ``POST /gains`` ``{"kp",
   "ki", "kd", "deadband", "i_max", "max_step", "max_rate"}`` (any subset),
   ``POST /roi`` ``{"size"}``, ``POST /exposure`` ``{"exposure", "gain"?}``.
+* ``POST /rotation/homed`` -- the rotator was homed: the next acquisition
+  checks the sky PA is back (docs/guider.md, "Rotation"; the sequencer's).
+* ``POST /rotation/override`` ``{"theta_deg"} | {"clear": true}`` -- the
+  operator's sky-PA override (shown in the status, kept with its date).
 * ``POST /locate`` -- find the fiber with the backlight; it becomes the
   target. 409 while guiding.
 * ``POST /reconnect`` -- stop guiding (if it is), close the guide camera and
@@ -119,12 +123,15 @@ import contextlib
 import json
 import logging
 import math
+import os
+import re
 import signal
 import sys
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -224,6 +231,10 @@ class GuiderServiceConfig:
     #: server (default mount.address), "refresh"?: s (default 30)}``.
     #: Replaces any stored mount calibration.
     sky_pa: dict[str, Any] | None = None
+    #: The sky-PA checks' record and any override (docs/guider.md,
+    #: "Rotation") are kept in ``<calibration_dir>/rotation__<port>.json``;
+    #: an override older than this many days is not taken up at a start.
+    rotation_max_age_days: float = 7.0
     #: Autofocus with this camera (``POST /autofocus``; legacy focused the
     #: FAU before every spectrum, rv_control.acquireFocusGuide):
     #: ``{"focuser": "host:port/n" (the Alpaca focuser of this port),
@@ -524,6 +535,104 @@ class GuiderService:
     def url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
+    # -- the sky-PA check's record, persisted ------------------------------------------
+
+    def rotation_path(self) -> Path | None:
+        d = self.config.calibration_dir
+        if not d:
+            return None
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", self.config.port or "default")
+        return Path(d) / f"rotation__{safe}.json"
+
+    def _save_rotation(self) -> None:
+        """The record of the sky-PA checks and any override (docs/guider.md,
+        "Rotation"): a record, not an offset that updates itself."""
+        path = self.rotation_path()
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "scope": self.config.scope,
+            "port": self.config.port,
+            "rotator_offset_config": self._rotator_offset_config(),
+            **self.guider.rotation.as_json(),
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rec, indent=1))
+        os.replace(tmp, path)
+
+    def _load_rotation(self) -> None:
+        path = self.rotation_path()
+        if path is None or not path.exists():
+            return
+        try:
+            self.guider.rotation.load(
+                json.loads(path.read_text()), max_age_days=self.config.rotation_max_age_days
+            )
+        except Exception as exc:
+            log.warning("sky-PA record %s unreadable (%r): not used", path, exc)
+            return
+        ov = self.guider.rotation.override_info
+        if ov is not None:
+            log.warning("sky-PA OVERRIDE in force from %s: %s", path, ov)
+
+    async def _report_rotator_offset(self, cal: calib.Calibration) -> None:
+        """A measured mount calibration against the live sky PA's: the
+        rotator offset it implies (legacy calibrateRotator's ``rotatoroffset
+        = skypa - parang + rotpos``), for the operator; nothing is changed."""
+        try:
+            live = await self.sky_pa.calibration()
+        except Exception as exc:
+            log.warning("calibrate: no live sky PA to compare (%r)", exc)
+            return
+        if live is None:
+            return
+        a = np.asarray(cal.m) @ np.linalg.inv(np.asarray(live.m))
+        theta = math.degrees(math.atan2(a[1, 0] - a[0, 1], a[0, 0] + a[1, 1]))
+        cfg = self._rotator_offset_config()
+        measured = None if cfg is None else round((cfg + theta) % 360.0, 2)
+        cal.extra = {
+            **(cal.extra or {}),
+            "skypa_live": (live.extra or {}).get("skypa"),
+            "rotation_vs_live_deg": round(theta, 2),
+            "rotator_offset_config": cfg,
+            "rotator_offset_measured": measured,
+        }
+        log.warning(
+            "calibrate: the measured mount calibration is %+.2f deg from the live sky PA's:"
+            " rotator_offset %s measured (configured %s)",
+            theta,
+            measured,
+            cfg,
+        )
+
+    def _rotator_offset_config(self) -> float | None:
+        sp = self.config.sky_pa or {}
+        v = sp.get("rotator_offset")
+        return None if v is None else float(v)
+
+    def rotation_report(self) -> dict[str, Any]:
+        """The sky-PA check's status, with the configured rotator offset and
+        the one the last acquisition measured (live sky PA: a pixel-space
+        rotation theta is the sky PA's error, so offset + theta), and the
+        last record's age."""
+        out = self.guider.rotation_status()
+        cfg_off = self._rotator_offset_config()
+        last = out.get("last_measured")
+        out["rotator_offset_config"] = cfg_off
+        out["rotator_offset_measured"] = (
+            None
+            if cfg_off is None or not last
+            else round((cfg_off + last["theta_vs_config_deg"]) % 360.0, 2)
+        )
+        age = None
+        if last and last.get("utc"):
+            with contextlib.suppress(ValueError):
+                when = datetime.fromisoformat(last["utc"])
+                age = round((datetime.now(UTC) - when).total_seconds() / 86400.0, 3)
+        out["age_days"] = age
+        return out
+
     async def start(self) -> GuiderService:
         p = self.parts
         await p.camera.open()
@@ -531,6 +640,8 @@ class GuiderService:
             if dev is not None:
                 await dev.open()
         await self._start_sky_pa()
+        self._load_rotation()
+        self.guider.rotation.changed = self._save_rotation
         self._server = await asyncio.start_server(self._connection, self.host, self.port)
         self.port = self._server.sockets[0].getsockname()[1]
         if self.flux_reporter is not None:
@@ -717,6 +828,7 @@ class GuiderService:
         s["scope"] = self.config.scope
         s["port"] = self.config.port
         s["busy"] = self._busy
+        s["rotation"] = self.rotation_report()
         if self._sky is not None:
             s["sim_sky"] = self.sim_sky
         s["flux_report"] = None if self.flux_reporter is None else self.flux_reporter.status()
@@ -829,6 +941,15 @@ class GuiderService:
             if parts == ["gains"]:
                 g.set_gains({k: (None if v is None else float(v)) for k, v in args.items()})
                 return 200, {"gains": g.controller.gains.as_json()}
+            if parts == ["rotation", "homed"]:
+                # The sequencer homed the rotator: check the next acquisition.
+                g.rotator_homed()
+                return 200, {"rotation": self.rotation_report()}
+            if parts == ["rotation", "override"]:
+                # The operator: {"theta_deg": x} or {"clear": true}.
+                theta = None if args.get("clear") else float(args["theta_deg"])
+                g.rotation.set_override(theta, str(args.get("reason") or "operator"))
+                return 200, {"rotation": self.rotation_report()}
             if parts == ["roi"]:
                 g.set_roi_size(int(args["size"]))
                 return 200, {"roi_size": g.config.roi_size}
@@ -1173,12 +1294,29 @@ class GuiderService:
             if not m.valid:
                 raise GuiderError(f"no star to calibrate on: {m.reason}")
             centre = (m.x, m.y)
+        if "step" in args:
+            step = float(args["step"])
+        elif which == "mount" and c.plate_scale:
+            # As large as stays on the chip: 75% of the way to the nearest
+            # edge along the diagonal step (legacy cdk700.calibrateRotator:
+            # 75% of the distance to the frame edge). A 10" jog (~38 px)
+            # measured the angle to only ~2-3 deg.
+            w, h = g.camera.sensor
+            edge = min(centre[0], centre[1], w - centre[0], h - centre[1]) - 40.0
+            px = max(20.0, 0.75 * edge / math.sqrt(2.0))
+            step = px * float(c.plate_scale)
+            cap = getattr(dev, "max_offset", None)
+            if cap:
+                step = min(step, 0.45 * float(cap))  # moves go +step -> -step
+            size = max(size, int(2 * math.sqrt(2.0) * step / float(c.plate_scale) + 80))
+        else:
+            raise _HTTPError(400, "calibrate: give a step (no plate scale to choose one)")
         roi = ROI.centred(centre[0], centre[1], size, g.camera.sensor)
         cal = await calib.measure(
             g.camera,
             WindowedCOM(),
             dev,
-            step=float(args["step"]),
+            step=step,
             exposure=_positive(args.get("exposure", c.exposure * 5), 60.0),
             roi=roi,
             frames=int(args.get("frames", 10)),
@@ -1187,10 +1325,13 @@ class GuiderService:
             clock=self.clock,
             gain=c.gain,
         )
+        if which == "mount" and self.sky_pa is not None:
+            await self._report_rotator_offset(cal)
         if which == "tiptilt":
             g.tt_cal = cal
         else:
             g.mount_cal = cal
+            g.reset_rotation()  # measured just now: nothing left to correct
         if self.store is not None:
             path = self.store.save(cal)
             log.info("calibration of %s saved to %s", dev.name, path)
@@ -1396,15 +1537,21 @@ class GuiderRemote:
             if asyncio.get_running_loop().time() > deadline:
                 await self.stop("acquisition timed out")
                 cls = AcquisitionFailed if st["state"] == "acquiring" else GuiderError
+                # An acquisition still running has no reason yet: its progress.
+                what = st.get("reason") or st.get("progress") or "no progress reported"
                 raise cls(
                     f"guider {self.scope}: not guiding after {self.acquire_timeout} s"
-                    f" ({st['state']}: {st.get('reason')})"
+                    f" ({st['state']}: {what})"
                 )
             await asyncio.sleep(0.2)
         self._publish(st)
         if self.registry is not None:
             self._poll = asyncio.create_task(self._poll_loop(), name=f"guider-poll-{self.scope}")
         return st
+
+    async def rotator_homed(self) -> dict[str, Any]:
+        """Tell the guider its rotator was homed (docs/guider.md, "Rotation")."""
+        return await self._call("POST", "/rotation/homed", {})
 
     async def reconnect(self) -> dict[str, Any]:
         """Close and open the guide camera again (``POST /reconnect``; the

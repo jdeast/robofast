@@ -27,6 +27,10 @@ takes the files in and acts through the two hooks every plan already has:
   spectrograph the sequencer marked down after repeated failures
   (:meth:`~robofast.sequencer.Sequencer.clear_spectrograph`;
   docs/rv_night.md).
+* ``enable_rotator_home`` (telescopes; stops nothing) re-enables automatic
+  rotator homing that a failed or unverified home disabled
+  (:meth:`~robofast.sequencer.Sequencer.enable_rotator_home`;
+  :mod:`robofast.rotator_home_guard`). It needs a reason.
 * ``resume`` lifts the hold and wakes the telescope (``preempt(..., "next")``,
   which interrupts nothing); it asks its plan afresh. If the enclosure is
   closed, the sequencer asks the supervisor for a lease as it always does;
@@ -40,7 +44,7 @@ Commands are JSON files ``inbox/<ns>-<id>.json`` (written atomically by
 robofast.console.hold DIR ACTION [TELESCOPE ...] --operator NAME
 --reason TEXT``)::
 
-    {"id": "...", "action": "pause"|"resume"|"stop"|"park"|"clear_spectrograph",
+    {"id": "...", "action": "pause"|"resume"|"stop"|"park"|"clear_spectrograph"|...,
      "telescopes": ["t1"], "operator": "...", "reason": "...", "time": "..."}
 
 Each is applied in order, then moved to ``done/`` with its result. The
@@ -77,12 +81,15 @@ ACTIONS = (
     "stop",
     "park",
     "clear_spectrograph",
+    "enable_rotator_home",
     "manual",
     "release",
     "command",
 )
 #: Actions on no telescope.
 GLOBAL_ACTIONS = ("clear_spectrograph",)
+#: Actions on telescopes that hold and stop nothing.
+FLAG_ACTIONS = ("enable_rotator_home",)
 #: The preemption each action asks for (``resume`` only wakes the telescope).
 PREEMPT_FOR = {
     "pause": "now-after-readout",
@@ -269,6 +276,7 @@ class OperatorHold:
         #: The sequencer's hooks (:meth:`set_operator_hooks`).
         self._park: Callable[[str, str], Any] | None = None
         self._clear_spectrograph: Callable[[str, str], Any] | None = None
+        self._enable_rotator_home: Callable[[str, str, str], Any] | None = None
         #: telescope -> {"action", "operator", "reason", "since", "command"}.
         self.holds: dict[str, dict[str, Any]] = {}
         #: Telescopes under manual control (``action`` "manual").
@@ -350,11 +358,14 @@ class OperatorHold:
         *,
         park: Callable[[str, str], Any] | None = None,
         clear_spectrograph: Callable[[str, str], Any] | None = None,
+        enable_rotator_home: Callable[[str, str, str], Any] | None = None,
     ) -> None:
-        """The sequencer's hooks for ``park`` (telescope, reason) and
-        ``clear_spectrograph`` (operator, reason)."""
+        """The sequencer's hooks for ``park`` (telescope, reason),
+        ``clear_spectrograph`` (operator, reason) and ``enable_rotator_home``
+        (telescope, operator, reason)."""
         self._park = park
         self._clear_spectrograph = clear_spectrograph
+        self._enable_rotator_home = enable_rotator_home
 
     def _tell_plan(self) -> None:
         hook = getattr(self.inner, "set_held", None)
@@ -424,6 +435,8 @@ class OperatorHold:
             # An op sent with the wrong action would silently restart the
             # session and drop the op (onsky 2026-12-10).
             raise ValueError('a manual op goes in action "command"; "manual" takes control')
+        if action in FLAG_ACTIONS:
+            return self._apply_flag(cmd, action, [str(t) for t in tels], operator, reason)
         if action == "release":
             for tel in map(str, tels):
                 if (self.holds.get(tel) or {}).get("action") != "manual":
@@ -505,6 +518,28 @@ class OperatorHold:
         log.warning("operator %s by %s: %s (applied: %s)", action, operator, reason, done)
         self.applied.append({"id": cmd.get("id"), "action": action, "time": _now_iso()})
         return {"ok": done, "id": cmd.get("id"), "action": action}
+
+    def _apply_flag(
+        self, cmd: dict[str, Any], action: str, tels: list[str], operator: str, reason: str
+    ) -> dict[str, Any]:
+        assert action == "enable_rotator_home"
+        if not reason:
+            raise ValueError(f"{action} needs a reason")
+        fn = self._enable_rotator_home
+        if fn is None:
+            return {"ok": False, "id": cmd.get("id"), "error": "no sequencer hook"}
+        out: dict[str, Any] = {}
+        for tel in tels:
+            try:
+                out[tel] = bool(fn(tel, operator, reason))
+            except Exception as exc:
+                log.exception("operator holds: %s(%s)", action, tel)
+                return {"ok": False, "id": cmd.get("id"), "error": repr(exc)}
+        log.warning(
+            "operator %s by %s on %s: %s (was disabled: %s)", action, operator, tels, reason, out
+        )
+        self.applied.append({"id": cmd.get("id"), "action": action, "time": _now_iso()})
+        return {"ok": True, "id": cmd.get("id"), "action": action, "was_disabled": out}
 
     @staticmethod
     def _call(fn: Callable[[str, str], Any] | None, a: str, b: str) -> bool:

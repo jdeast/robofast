@@ -191,6 +191,15 @@ sky.
 The mount is calibrated the same way (its units are arcseconds of offset).
 Its matrix depends on the port and, without a derotator, on the field
 rotation: calibrate per port, and recalibrate if the rotator angle changes.
+Without a `step`, the mount jogs large, as legacy's
+`cdk700.calibrateRotator` did (75% of the way to the frame edge): the
+step is 0.75 of the distance from the target to the chip edge, over
+sqrt(2) for the diagonals, capped at 0.45 of the mount's `max_offset`
+(the pattern moves from +step to -step), and the window grows to match.
+With a sky PA configured, the result also reports
+`rotation_vs_live_deg` and `rotator_offset_measured` (legacy's
+`rotatoroffset = skypa - parang + rotpos`) in the log and in
+`extra`; robofast does not write it into the config.
 
 ## Fiber acquisition
 
@@ -206,7 +215,94 @@ rotation: calibrate per port, and recalibrate if the rotator angle changes.
    pixels: offset the mount through its calibration, wait `coarse_settle`,
    repeat (up to `coarse_iterations`). A distance that grows is the legacy
    "acquisition not converging" alarm (usually a wrong mount calibration
-   or rotator angle) and fails the attempt.
+   or rotator angle) and fails the attempt. While it acquires, the status's
+   `progress` says which step it is on and how far the star is (the
+   `reason` stays empty until the attempt ends; the sequencer's acquire
+   timeout reports `progress`).
+
+   **Sky-PA check** (JDE 2026-12-11: the sky PA is a constant, not
+   something to learn): every coarse move predicts where the star goes;
+   where it actually went gives a similarity (rotation and scale, in
+   pixel space, so a mirrored field's parity is untouched). Each
+   acquisition combines its moves, weighting each by its size squared,
+   into one estimate `theta_deg` with a sigma (the larger of the formal
+   error, from `rotation_jitter_px` centroid jitter, and the scatter).
+   Only a move of at least `rotation_min_motion` pixels counts, a frame
+   with no star breaks the pairing, and a scale outside
+   `rotation_scale_range` is rejected (probably another star). With a
+   live sky PA, the pixel-space theta is the sky PA's error, so the
+   measured `rotator_offset` is the configured one + theta.
+
+   The estimate is measured, logged and recorded, never applied by
+   default. Every acquisition's log line says it ("sky PA check");
+   one that is significant (|theta| > `rotation_alarm`, legacy's 5 deg,
+   and > `rotation_sigmas` (3) sigma) raises `skypa_mismatch` at once,
+   with telescope, port, measured and configured angle, sigma and rotator
+   position. It is in the guider status (`rotation.last`) and on the
+   spectrum: sidecar `acquisition.rotation`, FITS `ACQDPA` / `ACQDPAER`
+   (measured error and sigma, deg), `ACQSKYPA` (measured sky PA) and
+   `ACQPAMIS` (significant). The recovery ladder is unchanged.
+
+   **Rescue** (`rotation_learn`, on by default): only when the current
+   acquisition is visibly failing (a move left more than
+   `rotation_rescue_ratio` of the distance, or went the wrong way) is the
+   estimate applied, to the rest of that acquisition and to its mount
+   guiding (alarm `rotation_rescue`). It is dropped when the next
+   acquisition begins.
+   Regression (onsky 2026-12-11): T4's rotator drifted ~8 deg/h from its
+   reported position, the live sky PA (legacy's formula, right in itself)
+   was 42-55 deg off by morning, and every acquisition spiralled until it
+   timed out; one move now rescues it, and the mismatch is reported.
+
+   **Evidence and rotator home** (the home search is fragile): `rotation_evidence_n`
+   (3) significant acquisitions in a row that agree (within max(5 deg,
+   3 sigma)) and whose mean is over 3 of its errors are evidence of a
+   rotator that has lost its position: alarm `rotator_drift`, status
+   `rotation.evidence`. With the sequencer's `rotator_home` (default off)
+   and the PWI server's `allow_rotator_home` (default off), that telescope
+   is parked between targets and its spectrum port's rotator homed
+   (`Action RotatorFindHome`: PWI2 `rotatorN derotatestop`, then
+   `findhome`; only while parked; bounded by `rotator_home_timeout`). At
+   most once a night per telescope (night state `rotator_home`, across
+   sequencer runs), never retried, never at startup, never a ladder rung.
+   A position-loss event is not a trigger: robofast cannot detect one
+   reliably.
+
+   **No homing loops, ever** (JDE 2026-12-11). After a home (`POST
+   /rotation/homed`) the next acquisition verifies it. If the home fails
+   (`rotator_home_failed`), or the next acquisition still disagrees
+   (`skypa_offset_changed`: the FAU moved or the formula is wrong;
+   recalibrate `rotator_offset`), or the evidence comes back before a home
+   was verified (`rotator_home_unverified`, e.g. a guider restart lost the
+   check), or a home was started and never finished
+   (`rotator_home_interrupted`), the sequencer raises an alarm-level
+   event and disables automatic homing for that telescope until a person
+   re-enables it. The disable is kept in the file of
+   `robofast.rotator_home_guard` (`rotator_home_state`, default
+   `<night state>.rotator-home.json`), which outlives restarts and nights;
+   without that file the sequencer never homes. The sequencer status
+   shows it per telescope (`rotator_home`: `disabled` with reason, alarm
+   and time; `in_progress`; `pending_verify`). Re-enable (logged, with
+   operator and reason): `python -m robofast.console.hold CONTROL_DIR
+   enable_rotator_home t4 --operator NAME --reason TEXT`, or
+   `python -m robofast.rotator_home_guard FILE enable t4 --operator NAME
+   --reason TEXT`. While disabled the guider still measures every
+   acquisition, raises `skypa_mismatch` and rescues a failing one; only
+   the home is off.
+
+   On `skypa_offset_changed` the guider also makes the measured value an
+   operator-visible override (status `rotation.override`), applied to
+   every acquisition until cleared. The configured `sky_pa.rotator_offset` is never
+   overwritten. `POST /rotation/override` takes `{"theta_deg": x}` or
+   `{"clear": true}`; a new measured mount calibration clears it.
+
+   The record is kept per telescope and port in
+   `<calibration_dir>/rotation__<port>.json` (the last 50 acquisitions and
+   the override, with times); an override older than
+   `rotation_max_age_days` (default 7) is ignored at start. `GET /status`
+   `rotation` shows `rotator_offset_config`, `rotator_offset_measured`,
+   `age_days`, the records and the evidence. This is the per-acquisition
+   version of legacy's `cdk700.calibrateRotator` (below).
 3. **Guide**: the fine loop in a `roi_size` window around the target. The
    annulus centroider learns the seeing FWHM from stars measured clear of
    the hole during acquisition (or takes `guide.fwhm`).

@@ -746,6 +746,11 @@ def snapshot(seq: Sequencer, interval: float = 5.0) -> dict[str, Any]:
             "park_requested": u.park_requested,
             # Why its camera is disabled for the night (None: it is not).
             "camera_disabled": u.camera_disabled,
+            # Automatic rotator homing: disabled (reason, alarm, since) until
+            # an operator re-enables it, a home in progress or unverified.
+            "rotator_home": (
+                seq.rotator_home_guard.state(name) if seq.rotator_home_guard is not None else None
+            ),
             "alarms": list(u.alarms),
             # Finished incidents, each with its one summary for a person.
             "incidents": [i.as_dict() for i in u.incidents if i.finished],

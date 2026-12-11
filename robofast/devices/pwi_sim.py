@@ -114,6 +114,21 @@ class _Axis:
         self.pos = pos
         self.target = pos
         self.rate = rate
+        #: A rotator's home search (PWI2 ``findhome``): it runs to
+        #: ``HOME`` and reads ``finding_home`` until there, unless
+        #: ``home_fails`` (it never ends: a stuck home sensor).
+        self.homing = False
+        self.home_fails = False
+        self.derotating = True
+        self.homes = 0
+
+    HOME = 0.0
+
+    @property
+    def finding_home(self) -> bool:
+        if self.homing and not self.home_fails and not self.moving:
+            self.homing = False
+        return self.homing
 
     def tick(self, dt: float) -> None:
         d = self.target - self.pos
@@ -783,6 +798,11 @@ def pwi2_status(m: CDK700Model) -> str:
             + el("unit", unit)
             + el("moving", _b2(a.moving))
             + el("goto_complete", _b2(not a.moving))
+            + (
+                el("finding_home", _b2(a.finding_home)) + el("altaz_derotate", _b2(a.derotating))
+                if unit == "Degree"
+                else ""
+            )
             + f"</{name}>"
         )
 
@@ -901,6 +921,12 @@ def pwi2_handle(m: CDK700Model, path: str, q: dict[str, list[str]]) -> str:
             m.m3_goto(int(port))
         elif device == "m3" and cmd == "stop":
             m.m3_stop()
+        elif device in ("rotator1", "rotator2") and cmd == "derotatestop":
+            m.rotators[int(device[-1])].derotating = False
+        elif device in ("rotator1", "rotator2") and cmd == "findhome":
+            a = m.rotators[int(device[-1])]
+            a.homing, a.target = True, a.HOME
+            a.homes += 1
         elif device in ("focuser1", "focuser2", "rotator1", "rotator2") and cmd in ("move", "stop"):
             axes = m.focusers if device.startswith("focuser") else m.rotators
             a = axes[int(device[-1])]

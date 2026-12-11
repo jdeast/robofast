@@ -844,7 +844,9 @@ against that frame's list, `tests/core/data/kiwispec_legacy_keywords.txt`).
 | `ROTOFFn` | same | the rotator's position minus its mechanical angle |
 | `M1TEMPn`, `M2TEMPn`, `M3TEMPn`, `OTAFANn` | same | robofast's PWI server's status (`ota`: PWI2's temperature and fan fields) |
 | `OTAAMBn`, `OTABCKn` | `AMBTEMPn`, `BCKTEMPn` | same |
-| `DEFOCUSn`, `SKYPAn` | same | `UNKNOWN` (robofast neither defocuses a spectrum on purpose nor keeps legacy's per-port rotator offsets) |
+| `DEFOCUSn` | same | the FAU fiber focus offset from the guider's best focus (`fiber_focus_offset` x `um_per_step`, mm: docs/autofocus.md, "Fiber focus offset"); `UNKNOWN` without an FAU autofocus |
+| `SKYPAn` | same | `UNKNOWN` (robofast does not keep legacy's per-port rotator offsets) |
+| `XFIBOFFn`, `YFIBOFFn` | (new) | the star's offset from the fiber pixel, FAU px (`fiber_offset`: docs/guider.md, "Fiber offsets") |
 | weather keywords, e.g. `AMBTEMP` (C), `WINDSPD`/`WINDGUST` (m/s), `WINDDIR`, `PRESSURE` (hPa), `DEWPOINT` | `OUTTEMP`, `WINDSPD`/`WINDGUST` (mph), `WINDIR`, `PRESSURE`, `DEWPOINT` | `header.weather`: any field of the weather bridge's status (`GET /weather/status`), converted from its unit; MINERVA also maps `RAIN`, `TOTRAIN`, `WJD` and the cloud sensors `MCLOUD`, `HCLOUD`, `ACLOUD`, `MINCLOUD` |
 | `AQ*d`, `DOORxd`, `HRTBEATd`, `PANELDRd`, `PANLTMPd`, `INHUMIDd` | same | `header.aqawans`: each Aqawan server's `Action("Status")` (the PAC's STATUS fields) |
 | `PUMPON`, `PUMPVALV`, `VENTVALV`, `EXPMETER`, `LEDLAMP` | same | `header.pdu`: the PDU servers' `Action("Status")` (outlet states) |

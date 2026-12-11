@@ -26,7 +26,9 @@ Where the values come from
 * The expose request's ``header`` (:func:`parse_request`): per telescope, a
   snapshot the sequencer takes as the exposure starts -- the target's name
   (``OBJECTn``, verbatim), the guider's state (``FAUSTATn``) and fiber
-  position (``XFIBERn``/``YFIBERn``), the mount (``TELRAn``/``TELDECn``,
+  position (``XFIBERn``/``YFIBERn``; the star's offset from it,
+  ``XFIBOFFn``/``YFIBOFFn``, and the fiber focus offset, ``DEFOCUSn``),
+  the mount (``TELRAn``/``TELDECn``,
   ``ALTn``/``AZn``, ``LST``), focuser, rotator, M3 port, pointing model,
   the OTA's temperatures and fans, and the telescope's optics (``APTDIA``,
   ``APTAREA``, ``FOCALLEN``). The KiwiSpec service never talks to a
@@ -151,6 +153,10 @@ TELESCOPE_FIELDS: dict[str, str] = {
     "guide_state": "str",
     "fiber_x": "num",
     "fiber_y": "num",
+    "fiber_dx": "num",
+    "fiber_dy": "num",
+    "defocus_mm": "num",
+    "fiber_focus_offset": "num",
     "ra_j2000": "num",
     "dec_j2000": "num",
     "alt": "num",
@@ -704,6 +710,9 @@ def _telescope(
     ]
     h[f"XFIBER{n}"] = [_round(_v(s.get("fiber_x")), 4), "X position of fiber on FAU"]
     h[f"YFIBER{n}"] = [_round(_v(s.get("fiber_y")), 4), "Y position of fiber on FAU"]
+    # The guide setpoint is the fiber pixel plus this (fiber_offset).
+    h[f"XFIBOFF{n}"] = [_round(_v(s.get("fiber_dx")), 4), "Star X offset from fiber (FAU px)"]
+    h[f"YFIBOFF{n}"] = [_round(_v(s.get("fiber_dy")), 4), "Star Y offset from fiber (FAU px)"]
     ra, dec = s.get("ra_j2000"), s.get("dec_j2000")
     h[f"TELRA{n}"] = [_round(_v(ra), 7), "Telescope RA (J2000 deg)"]
     h[f"TELDEC{n}"] = [_round(_v(dec), 7), "Telescope Dec (J2000 deg)"]
@@ -732,9 +741,11 @@ def _telescope(
     h[f"FLUXMID{n}"] = [_v(fluxmid), "Flux-weighted mid exposure time (JD_UTC)"]
     h[f"PMODEL{n}"] = [_v(s.get("pointing_model")), "Pointing Model File"]
     h[f"FOCPOS{n}"] = [_v(s.get("focuser")), "Focus Position (microns)"]
-    # robofast does not defocus a spectrum on purpose, and knows no nominal
-    # focus to measure against (legacy: position minus the port's focus).
-    h[f"DEFOCUS{n}"] = [UNKNOWN, "Intentional defocus (mm)"]
+    # The FAU's fiber focus offset from the guider's best focus
+    # (fiber_focus_offset, focuser steps at the optics' um_per_step);
+    # UNKNOWN without an FAU autofocus (legacy: position minus the port's
+    # focus).
+    h[f"DEFOCUS{n}"] = [_round(_v(s.get("defocus_mm")), 4), "Intentional defocus (mm)"]
     mech, pos = s.get("rotator_mech"), s.get("rotator_position")
     h[f"ROTMECH{n}"] = [_v(mech), "Mechanical rotator position (degrees)"]
     off = None if mech is None or pos is None else round((pos - mech) % 360.0, 4)

@@ -435,6 +435,9 @@ class GuiderService:
         self._writers: set[asyncio.StreamWriter] = set()
         self._busy: str | None = None
         self._af_focuser: Any = None
+        #: The last fiber focus (best focus, offset, position): ``/status``
+        #: ``fiber_focus`` and the sequencer's sidecar and header.
+        self._fiber_focus_state: dict[str, Any] | None = None
         #: Where the mount pointed (RA hours, Dec deg) right after the last
         #: pointing offset: the offset is not put on twice at one pointing.
         self._offset_at: tuple[float, float] | None = None
@@ -712,6 +715,7 @@ class GuiderService:
             s["sim_sky"] = self.sim_sky
         s["flux_report"] = None if self.flux_reporter is None else self.flux_reporter.status()
         s["guide_log"] = None if self.guide_log is None else self.guide_log.status()
+        s["fiber_focus"] = self._fiber_focus_state
         s["calibrations"] = {
             "tiptilt": None if self.guider.tt_cal is None else self.guider.tt_cal.as_json(),
             "mount": None if self.guider.mount_cal is None else self.guider.mount_cal.as_json(),
@@ -771,9 +775,9 @@ class GuiderService:
                 self._refuse_if_busy()
                 if g.running:
                     raise _HTTPError(409, "already guiding")
-                if "target" in args:
+                if "target" in args:  # the fiber pixel (plus fiber_offset)
                     x, y = (float(v) for v in args["target"])
-                    g.set_target(x, y)
+                    g.set_fiber(x, y)
                 if "mode" in args:
                     g.set_mode(str(args["mode"]))
                 # The target's exposure (acquisition_config.exposure_time,
@@ -808,6 +812,17 @@ class GuiderService:
             if parts == ["target"]:
                 g.set_target(float(args["x"]), float(args["y"]))
                 return 200, {"target": list(g.config.target or ())}
+            if parts == ["fiber_offset"]:
+                # Where the star sits relative to the fiber pixel (FAU px);
+                # works while guiding (docs/guider.md, "Fiber offsets").
+                return 200, g.set_fiber_offset(float(args["dx"]), float(args["dy"]))
+            if parts == ["focus_offset"]:
+                # The FAU focuser to the last autofocus's best focus plus
+                # ``offset`` steps (the fiber-focus sweep); works while
+                # guiding: the guide star blurs, the loop keeps it.
+                self._refuse_if_busy()
+                async with self._hold("focus_offset"):
+                    return 200, await self.focus_offset(float(args["offset"]))
             if parts == ["gains"]:
                 g.set_gains({k: (None if v is None else float(v)) for k, v in args.items()})
                 return 200, {"gains": g.controller.gains.as_json()}
@@ -896,6 +911,7 @@ class GuiderService:
             log.info("autofocus %s %s", what, json.dumps(detail, default=str)[:300])
 
         method = str(args.get("method") or spec.get("method", "vcurve"))
+        fiber_offset = self._focus_offset()  # a bad value refused before focusing
         # The star must be in the field before focusing on it (onsky
         # 2026-12-11: T2's first FAU autofocus ran 6' off, "0 usable points").
         await self._apply_pointing_offset()
@@ -933,8 +949,99 @@ class GuiderService:
                 "start",
             )
         }
+        if res.success and res.focus is not None and math.isfinite(float(res.focus)):
+            # The guider's best focus stays the model's zero point (the
+            # store has it); the spectrum wants the fiber's focus: best plus
+            # ``fiber_focus_offset`` (docs/autofocus.md, "Fiber focus offset").
+            out.update(await self._fiber_focus(af, cfg, float(res.focus), fiber_offset))
         out["wall"] = round(time.monotonic() - t0, 1)
         return out
+
+    def _focus_offset(self) -> float:
+        """The configured fiber focus offset (focuser steps, default 0)."""
+        v = float((self.config.autofocus or {}).get("fiber_focus_offset", 0) or 0)
+        if not math.isfinite(v):
+            raise ValueError(f"fiber_focus_offset {v!r}: not finite")
+        return v
+
+    async def _fiber_focus(
+        self, af: Any, cfg: Any, best: float, offset: float, always: bool = False
+    ) -> dict[str, Any]:
+        """Move the focuser to ``best + offset`` (clamped to its travel, with
+        a warning) and remember it; the record for the result and status."""
+        want = best + offset
+        if offset == 0 and not always:
+            lo = hi = target = want  # nothing to move: the focus is where it was left
+        else:
+            lo, hi = await af._bounds()
+            target = float(min(max(want, lo), hi))
+        clamped = target != want
+        if clamped:
+            log.warning(
+                "guider %s: fiber focus %g + %g = %g outside the focuser's travel"
+                " [%g, %g]: clamped to %g",
+                self.config.scope, best, offset, want, lo, hi, target,
+            )
+        rec: dict[str, Any] = {
+            "fiber_focus_best": best,
+            "fiber_focus_offset": offset,
+            "fiber_focus_offset_mm": round(offset * cfg.optics.um_per_step / 1000.0, 4),
+            "fiber_focus_clamped": clamped,
+        }
+        if offset != 0 or clamped or always:
+            try:
+                await af.move(target)
+            except Exception as exc:  # stays at best focus: still a focus
+                log.warning("guider %s: fiber focus move to %g: %r", self.config.scope, target, exc)
+                rec["fiber_focus_error"] = repr(exc)
+                try:
+                    target = float(await af.focuser.get("Position"))
+                except Exception:
+                    target = math.nan
+        rec["focuser_position"] = round(target) if math.isfinite(target) else None
+        self._fiber_focus_state = dict(rec)
+        return rec
+
+    async def focus_offset(self, offset: float) -> dict[str, Any]:
+        """The focuser to the last best focus plus ``offset`` steps (the
+        fiber-focus sweep). Without a best focus from this service's
+        autofocus, from the focuser's position now (``base: "position"``)."""
+        from robofast.alpaca_client import AlpacaDevice
+        from robofast.autofocus import Autofocus, AutofocusConfig, FocusStore
+        from robofast.config import device_address
+
+        if not self.config.autofocus:
+            raise _HTTPError(409, "no autofocus config")
+        if not math.isfinite(offset):
+            raise ValueError("offset: not finite")
+        spec = dict(self.config.autofocus)
+        if self._af_focuser is None:
+            address, number = device_address(str(spec["focuser"]))
+            dev = AlpacaDevice(address, "focuser", number)
+            await dev.connect(timeout=30)
+            self._af_focuser = dev
+        cfg = AutofocusConfig.from_dict(dict(spec.get("config", {})))
+
+        async def no_exposures(t: float) -> np.ndarray:
+            raise RuntimeError("focus_offset takes no exposures")
+
+        focuser = _Timeouts(self._af_focuser, 30.0)
+        af = Autofocus(
+            self.config.scope,
+            cfg,
+            focuser,
+            exposer=no_exposures,
+            store=FocusStore(spec.get("store")),
+            key=FocusStore.key(self.config.scope, self.config.port, None),
+        )
+        prev = self._fiber_focus_state
+        if prev is not None and prev.get("fiber_focus_best") is not None:
+            best, base = float(prev["fiber_focus_best"]), "autofocus"
+        else:
+            best, base = float(await focuser.get("Position")), "position"
+        rec = await self._fiber_focus(af, cfg, best, float(offset), always=True)
+        log.info("guider %s: fiber focus offset %s", self.config.scope, rec)
+        return {**rec, "base": base}
 
     def _point_sky(self, ra: float, dec: float) -> None:
         """The simulated sky's star field around the target (``sim.sky``).
@@ -1346,6 +1453,14 @@ class GuiderRemote:
             if v is not None
         }
         return await self._call("POST", "/autofocus", body, timeout=timeout)
+
+    async def focus_offset(self, offset: float, timeout: float = 120.0) -> dict[str, Any]:
+        """The FAU focuser to the last best focus plus ``offset`` steps."""
+        return await self._call("POST", "/focus_offset", {"offset": offset}, timeout=timeout)
+
+    async def fiber_offset(self, dx: float, dy: float) -> dict[str, Any]:
+        """The guide setpoint to the fiber pixel plus ``(dx, dy)`` FAU px."""
+        return await self._call("POST", "/fiber_offset", {"dx": dx, "dy": dy})
 
     async def start(self, **params: Any) -> dict[str, Any]:
         await self._call("POST", "/start", params)

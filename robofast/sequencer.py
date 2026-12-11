@@ -3950,7 +3950,18 @@ class Sequencer:
             level="info" if res.get("success") else "warning",
             **{
                 k: res.get(k)
-                for k in ("success", "method", "focus", "focus_err", "seeing", "wall", "message")
+                for k in (
+                    "success",
+                    "method",
+                    "focus",
+                    "focus_err",
+                    "seeing",
+                    "wall",
+                    "message",
+                    "fiber_focus_offset",
+                    "fiber_focus_clamped",
+                    "focuser_position",
+                )
             },
         )
 
@@ -5249,9 +5260,18 @@ class Sequencer:
             try:
                 st = await status()
                 snap["guide_state"] = str(st.get("state"))
-                fib = st.get("fiber") or st.get("target")
+                # The fiber pixel itself (XFIBER), not the setpoint: the
+                # setpoint is it plus fiber_offset (XFIBOFF, YFIBOFF).
+                fib = st.get("fiber_nominal") or st.get("fiber") or st.get("target")
                 if isinstance(fib, list | tuple) and len(fib) == 2:
                     snap["fiber_x"], snap["fiber_y"] = float(fib[0]), float(fib[1])
+                off = st.get("fiber_offset")
+                if isinstance(off, list | tuple) and len(off) == 2:
+                    snap["fiber_dx"], snap["fiber_dy"] = float(off[0]), float(off[1])
+                ff = st.get("fiber_focus")
+                if isinstance(ff, dict) and ff.get("fiber_focus_offset_mm") is not None:
+                    snap["defocus_mm"] = float(ff["fiber_focus_offset_mm"])
+                    snap["fiber_focus_offset"] = float(ff["fiber_focus_offset"])
             except Exception as exc:
                 log.warning("%s: %s guider status for the header: %r", self.name, t, exc)
         if tel is None:
@@ -5353,6 +5373,9 @@ class Sequencer:
             out[name] = {
                 "state": st.get("state"),
                 "target": st.get("target"),
+                "fiber_nominal": st.get("fiber_nominal"),
+                "fiber_offset": st.get("fiber_offset"),
+                "fiber_focus": st.get("fiber_focus"),
                 "reacquisitions": st.get("reacquisitions"),
                 "telemetry": st.get("telemetry") or {},
             }

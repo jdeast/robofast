@@ -119,6 +119,27 @@ def _hot_pixel(data: np.ndarray, col: int, row: int, bkg: float, fraction: float
     return total > 0 and float(data[pr, pc]) - bkg > fraction * total
 
 
+#: The largest fiber offset accepted (FAU pixels, each axis): a sweep is a
+#: few pixels; anything this big is a typo, and would lose the star.
+MAX_FIBER_OFFSET = 50.0
+
+
+def _fiber_offset(v: Any) -> tuple[float, float]:
+    """``[dx, dy]`` FAU pixels, finite and within :data:`MAX_FIBER_OFFSET`."""
+    if v is None:
+        return (0.0, 0.0)
+    dx, dy = (float(a) for a in v)
+    if not (math.isfinite(dx) and math.isfinite(dy)):
+        raise ValueError(f"fiber_offset {v!r}: not finite")
+    if max(abs(dx), abs(dy)) > MAX_FIBER_OFFSET:
+        raise ValueError(f"fiber_offset {v!r}: over {MAX_FIBER_OFFSET} px")
+    return (dx, dy)
+
+
+def _plus(p: tuple[float, float], d: tuple[float, float]) -> tuple[float, float]:
+    return (float(p[0]) + d[0], float(p[1]) + d[1])
+
+
 @dataclass
 class GuideConfig:
     #: Guide exposure (s) and camera gain (None: leave it).
@@ -130,6 +151,10 @@ class GuideConfig:
     acq_roi: tuple[int, int, int, int] | None = None
     #: The target pixel (the fiber); None until located.
     target: tuple[float, float] | None = None
+    #: Where to put the star relative to the fiber pixel (``target``, or the
+    #: located fiber), FAU pixels ``[dx, dy]``: the guide setpoint is the
+    #: fiber pixel plus this (docs/guider.md, "Fiber offsets"). Default none.
+    fiber_offset: tuple[float, float] = (0.0, 0.0)
     fiber_radius: float = 3.0
     #: The guide star's FWHM (pixels) for the annulus centroider's fit until
     #: it has measured it on a star clear of the hole (None: unknown).
@@ -207,6 +232,7 @@ class GuideConfig:
         c = cls(**d)
         if c.target is not None:
             c.target = (float(c.target[0]), float(c.target[1]))
+        c.fiber_offset = _fiber_offset(c.fiber_offset)
         if c.acq_roi is not None:
             c.acq_roi = tuple(int(v) for v in c.acq_roi)  # type: ignore[assignment]
         if c.mode not in ("closed", "open"):
@@ -349,7 +375,12 @@ class Guider:
         self.registry = registry
         self.publisher = publisher
         self.controller = Controller(Gains.from_dict(config.gains))
+        #: The fiber pixel (configured, located or set), without
+        #: ``fiber_offset``: the setpoint is this plus the offset.
+        self.fiber_nominal: tuple[float, float] | None = config.target
+        config.fiber_offset = _fiber_offset(config.fiber_offset)
         if config.target is not None:
+            config.target = _plus(config.target, config.fiber_offset)
             self.controller.set_target(*config.target)
         self.state = "idle"
         self.reason = ""
@@ -433,6 +464,40 @@ class Guider:
         self._centroider = self._make_centroider()
         if self._roi is not None and not self._roi.contains(x, y, margin=4):
             self._roi = ROI.centred(x, y, self.config.roi_size, self.camera.sensor)
+
+    def set_fiber(self, x: float, y: float) -> None:
+        """The fiber pixel is (x, y): the setpoint becomes it plus
+        ``fiber_offset`` (offset guiding: the base of its setpoint)."""
+        self.fiber_nominal = (float(x), float(y))
+        self._apply_fiber_offset()
+
+    def set_fiber_offset(self, dx: float, dy: float) -> dict[str, Any]:
+        """Put the star ``(dx, dy)`` FAU pixels from the fiber pixel (works
+        while guiding: the setpoint moves, the controller is kept)."""
+        self.config.fiber_offset = _fiber_offset((dx, dy))
+        if self.fiber_nominal is None:
+            raise GuiderError("no fiber pixel: configure it or locate the fiber")
+        self._apply_fiber_offset()
+        return self.fiber_state()
+
+    def _apply_fiber_offset(self) -> None:
+        if self.fiber_nominal is None:
+            return
+        fiber = _plus(self.fiber_nominal, self.config.fiber_offset)
+        if self.offset is not None:
+            self.fiber = fiber
+            self._update_offset(force=True)
+        else:
+            self.set_target(*fiber)
+
+    def fiber_state(self) -> dict[str, Any]:
+        """The fiber pixel, the offset and the setpoint (status, sidecar)."""
+        c = self.config
+        return {
+            "fiber_nominal": list(self.fiber_nominal) if self.fiber_nominal else None,
+            "fiber_offset": list(c.fiber_offset),
+            "target": list(c.target) if c.target else None,
+        }
 
     # -- offset guiding ----------------------------------------------------------------
 
@@ -597,7 +662,7 @@ class Guider:
         except Exception as exc:
             self._set_state("idle", f"fiber not located: {exc}")
             raise
-        self.set_target(m.x, m.y)
+        self.set_fiber(m.x, m.y)
         self._set_state("idle", f"fiber at {m.x:.2f}, {m.y:.2f}")
         return (m.x, m.y)
 
@@ -1026,6 +1091,8 @@ class Guider:
             "target": list(c.target) if c.target else None,
             "guide_mode": "offset" if self.offset is not None else "target",
             "fiber": list(self.fiber) if self.fiber else (list(c.target) if c.target else None),
+            "fiber_nominal": list(self.fiber_nominal) if self.fiber_nominal else None,
+            "fiber_offset": list(c.fiber_offset),
             "offset_guide": None
             if self.offset is None
             else {**self.offset.describe(), "now": self.offset_info},

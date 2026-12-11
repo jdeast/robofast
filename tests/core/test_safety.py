@@ -601,3 +601,41 @@ async def test_without_the_interlock_a_routine_close_goes_ahead(make_rig):
     await wait_until(rig.dome_closed, 3)
     assert not rig.parked()
     assert rig.supervisor.status()["close_interlock"] is None
+
+
+async def _flicker(rig, seconds: float) -> None:
+    """The shutter read fails every other poll (a slow PAC)."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        rig.dome.status_override = "PAC: no answer within 4.5 s"
+        await asyncio.sleep(0.12)
+        rig.dome.status_override = None
+        await asyncio.sleep(0.12)
+
+
+HBSAFE = dict(attended_only=None, heartbeat_interval=0.1, heartbeat_timeout=5.0)
+
+
+async def test_regression_20261211_an_unreadable_read_recloses_a_closed_roof_rarely(make_rig):
+    """onsky1210: after the morning close, Aqawan 1's slow PAC failed a
+    ShutterStatus read now and then, and each failure made the supervisor
+    send CloseShutter to the shut roof (~300 times in 50 minutes). Unknown
+    still counts as not closed (one re-close), just not on every pass."""
+    rig = make_rig(safety=HBSAFE, heartbeat_timeout=5.0)
+    await rig.start(sequencer=False)
+    await wait_until(rig.dome_closed, 2, what="dome closed")
+    await asyncio.sleep(0.3)
+    before = len(_closes(rig))
+    await _flicker(rig, 2.0)
+    assert len(_closes(rig)) - before == 1
+
+
+async def test_an_unreadable_read_recloses_each_interval(make_rig):
+    rig = make_rig(safety={**HBSAFE, "unreadable_reclose_interval": 0.5}, heartbeat_timeout=5.0)
+    await rig.start(sequencer=False)
+    await wait_until(rig.dome_closed, 2, what="dome closed")
+    await asyncio.sleep(0.3)  # the supervisor has read it CLOSED
+    before = len(_closes(rig))
+    rig.dome.status_override = "dome server unreachable"
+    await asyncio.sleep(1.3)
+    assert 2 <= len(_closes(rig)) - before <= 4

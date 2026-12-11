@@ -363,6 +363,13 @@ class SafetyConfig:
     #: the pings stop (onsky1210: a slow Aqawan 1 PAC closed the roof 16 s
     #: into an open, then held it shut 30 minutes, on a clear night).
     shutter_unreadable_grace: float | None = None
+    #: An unreadable shutter still counts as not closed (fail safe) and is
+    #: commanded closed, but while the last successful read was CLOSED, at
+    #: most once per this many seconds instead of on every pass (onsky1210:
+    #: a slow Aqawan 1 PAC drew ~300 CloseShutters to the shut roof in 50
+    #: minutes, adding load to a PAC that was already timing out). A read
+    #: that is not CLOSED still closes at once. ``None`` or 0: every pass.
+    unreadable_reclose_interval: float | None = 300.0
     shutter_error_backoff: float = 1800.0
     #: A fault channel that cannot be read for this long counts as faulted
     #: (revokes the lease, closes). Until then no new lease is granted, but
@@ -664,6 +671,9 @@ class SafetySupervisor:
         self._lease_ids = itertools.count(1)
         self._wake = asyncio.Event()
         self._closing_since: float | None = None
+        #: When an unreadable shutter, last read CLOSED, was last re-closed
+        #: (monotonic; ``unreadable_reclose_interval``).
+        self._unreadable_reclose_at: float | None = None
         self._opening_since: float | None = None
         self._parked_for_close = False
         #: The park before a close (``park_before_close`` without the
@@ -1775,6 +1785,17 @@ class SafetySupervisor:
         self._opening_since = None
         status = await self._shutter_status()
         now = time.monotonic()
+        every = cfg.unreadable_reclose_interval
+        if status is None and every and self.shutter == Shutter.CLOSED:
+            # Unknown counts as not closed, so it is closed again; but the
+            # last good read was CLOSED and nothing is opening it, so not on
+            # every pass: once per interval (a not-CLOSED read acts at once).
+            last = self._unreadable_reclose_at
+            if last is not None and now - last < every:
+                return
+            self._unreadable_reclose_at = now
+        if status is not None and status != Shutter.CLOSED:
+            self._unreadable_reclose_at = None  # it moved: the next unknown closes at once
         if status == Shutter.CLOSED:
             if self._finish_close and self.outstanding() is None:
                 self._finish_close = False  # closed: from now on only watched

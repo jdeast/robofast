@@ -42,6 +42,7 @@ import statistics
 import sys
 import time
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -520,12 +521,34 @@ def render_markdown(rep: dict[str, Any]) -> str:
             L.append(f"| {k} | {v['min']} | {v['median']} | {v['max']} |")
         L += ["", f"Worst inside - set point: {te['worst_inside_minus_setpoint']} C.", ""]
     L += ["## Alarms", ""]
-    L += [f"- {a['time']} {a['source']} {a['what']}: {_say(a)}"
-          for a in rep["alarms"]] or ["None."]  # fmt: skip
+    L += _grouped(rep["alarms"], _say)
     L += ["", "## Anomalies", ""]
-    L += [f"- {a['time']} {a['source']} {a['what']}: {a.get('error') or a.get('telescope', '')}"
-          for a in rep["anomalies"]] or ["None."]  # fmt: skip
+    L += _grouped(rep["anomalies"], lambda a: a.get("error") or a.get("telescope", ""))
     return "\n".join(L) + "\n"
+
+
+def _grouped(items: list[dict[str, Any]], say: Callable[[dict[str, Any]], Any]) -> list[str]:
+    """One line per distinct (source, what, message), in order of first
+    appearance, with the count and the last time when it repeated. A flaky
+    link repeats the same alarm hundreds of times a night (12-10: 1200 lines,
+    222 kB of a 244 kB report); the JSON report keeps every event. Numbers
+    in the message (seconds, counts) do not split a group."""
+    groups: dict[tuple[str, str, str], list[Any]] = {}
+    for a in items:
+        text = str(say(a))
+        key = (a["source"], a["what"], re.sub(r"\d+(\.\d+)?", "#", text))
+        if key in groups:
+            groups[key][1] = a["time"]
+            groups[key][2] += 1
+        else:
+            groups[key] = [a["time"], a["time"], 1, a, text]
+    if not groups:
+        return ["None."]
+    out = []
+    for first, last, n, a, text in groups.values():
+        when = first if n == 1 else f"{first} .. {last} ({n}x)"
+        out.append(f"- {when} {a['source']} {a['what']}: {text}")
+    return out
 
 
 def _say(a: dict[str, Any]) -> str:

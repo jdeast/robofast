@@ -112,3 +112,29 @@ def test_zero_point_drop_against_history_and_notifier(tmp_path):
     assert sent["kind"] == "report" and "needs a look" in sent["subject"]
     assert "Morning report" in sent["body"]
     assert QAConfig(zp_drop=1.0).zp_drop == 1.0
+
+
+def test_regression_20261211_repeated_alarms_are_one_line_each(tmp_path):
+    """12-10: the A1 PAC link timed out all night and the report listed every
+    alarm (1200 lines, 222 kB of 244 kB), far too long to email. Repeats of
+    one message (numbers aside) render as one line with a count; the JSON
+    keeps every event."""
+    plan, log = write_night(tmp_path)
+    rep = build_report(gather(NIGHT, tmp_path / "data", plan_records=[plan], logs=[log]))
+
+    def alarm(t: str, msg: str) -> dict:
+        return {"time": t, "source": "aqawan1", "what": "alarm", "text": msg}
+
+    rep["alarms"] = [
+        alarm(f"2026-11-10T02:{m:02d}:00", f"shutter unreadable for {15 + m % 4} s")
+        for m in range(50)
+    ] + [alarm("2026-11-10T03:00:00", "heartbeat ping failed")]
+    md = render_markdown(rep)
+    section = md.split("## Alarms")[1].split("## Anomalies")[0]
+    lines = [x for x in section.splitlines() if x.startswith("- ")]
+    assert lines == [
+        "- 2026-11-10T02:00:00 .. 2026-11-10T02:49:00 (50x) aqawan1 alarm:"
+        " shutter unreadable for 15 s",
+        "- 2026-11-10T03:00:00 aqawan1 alarm: heartbeat ping failed",
+    ]
+    assert len(rep["alarms"]) == 51

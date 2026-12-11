@@ -121,6 +121,7 @@ import logging
 import math
 import signal
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -135,6 +136,7 @@ from robofast.guider import calibration as calib
 from robofast.guider import hardware as hw
 from robofast.guider.base import (
     ROI,
+    AcquisitionFailed,
     Camera,
     Clock,
     Frame,
@@ -215,6 +217,20 @@ class GuiderServiceConfig:
     flux_report: dict[str, Any] | None = None
     #: Log every guide frame to a file (:class:`~robofast.guider.guide_log.GuideLogConfig`).
     guide_log: dict[str, Any] | None = None
+    #: The mount calibration from the live sky PA (an alt-az port whose
+    #: field turns: :mod:`robofast.guider.skypa`): ``{"rotator_offset":
+    #: degrees (legacy ROTATOROFFSET of this port), "plate_scale"?:
+    #: arcsec/px (default guide.plate_scale), "address"?: the Alpaca
+    #: server (default mount.address), "refresh"?: s (default 30)}``.
+    #: Replaces any stored mount calibration.
+    sky_pa: dict[str, Any] | None = None
+    #: Autofocus with this camera (``POST /autofocus``; legacy focused the
+    #: FAU before every spectrum, rv_control.acquireFocusGuide):
+    #: ``{"focuser": "host:port/n" (the Alpaca focuser of this port),
+    #: "store": FocusStore path (calibrations, last focus), "method":
+    #: default "vcurve", "exptime": s (default 2), "config": the
+    #: :class:`~robofast.autofocus.AutofocusConfig` fields}``.
+    autofocus: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> GuiderServiceConfig:
@@ -418,6 +434,12 @@ class GuiderService:
         self._server: asyncio.Server | None = None
         self._writers: set[asyncio.StreamWriter] = set()
         self._busy: str | None = None
+        self._af_focuser: Any = None
+        #: Where the mount pointed (RA hours, Dec deg) right after the last
+        #: pointing offset: the offset is not put on twice at one pointing.
+        self._offset_at: tuple[float, float] | None = None
+        self.sky_pa: Any = None
+        self._sky_pa_task: asyncio.Task[None] | None = None
 
     def _load_calibrations(self) -> None:
         g = self.guider
@@ -497,6 +519,7 @@ class GuiderService:
         for dev in (p.tiptilt, p.mount):
             if dev is not None:
                 await dev.open()
+        await self._start_sky_pa()
         self._server = await asyncio.start_server(self._connection, self.host, self.port)
         self.port = self._server.sockets[0].getsockname()[1]
         if self.flux_reporter is not None:
@@ -504,6 +527,96 @@ class GuiderService:
         if self.guide_log is not None:
             self.guide_log.start()
         return self
+
+    async def _start_sky_pa(self) -> None:
+        sp = self.config.sky_pa
+        if not sp or self.parts.mount is None:
+            return
+        from robofast.alpaca_client import AlpacaDevice
+        from robofast.guider.skypa import LiveSkyPA
+
+        address = sp.get("address") or (self.config.mount or {}).get("address")
+        ps = sp.get("plate_scale") or self.guider.config.plate_scale
+        if not address or not ps:
+            log.error("sky_pa: needs an address and a plate scale; not used")
+            return
+        live = LiveSkyPA(
+            AlpacaDevice(str(address), "telescope", 0),
+            AlpacaDevice(str(address), "rotator", 0),
+            rotator_offset=float(sp["rotator_offset"]),
+            plate_scale=float(ps),
+            device=self.parts.mount.name,
+            port=self.config.port,
+        )
+        await live.open()
+        self.sky_pa = live
+        g = self.guider
+        g.mount_cal_source = live.calibration
+        cal = await live.calibration()
+        if cal is not None:
+            g.mount_cal = cal
+            log.info("sky_pa: %s", cal.notes)
+        refresh = float(sp.get("refresh", 30.0))
+
+        async def keep() -> None:
+            while True:
+                await asyncio.sleep(refresh)
+                c = await live.calibration()
+                if c is not None:
+                    g.mount_cal = c
+
+        self._sky_pa_task = asyncio.create_task(keep())
+
+    async def _apply_pointing_offset(self) -> None:
+        """``sky_pa.pointing_offset`` ([altitude, azimuth on the sky], arcsec):
+        a known constant pointing error of this port, put on the mount as an
+        east/north offset before the acquisition's first frame, in moves no
+        larger than the mount's ``max_offset`` (onsky 2026-12-11: T2's FAU
+        pointed ~6' off with its PWI2 model loaded, re-homed or not).
+
+        Idempotent per pointing: autofocus puts it on before its first frame
+        (the star must be in the field to focus on it), and the acquisition
+        after it then finds the mount still where the offset left it and
+        does not add it again. A new slew moves the mount away, so the next
+        target gets the offset afresh."""
+        sp = self.config.sky_pa or {}
+        po = sp.get("pointing_offset")
+        g = self.guider
+        if not po or self.sky_pa is None or g.mount is None:
+            return
+        from robofast.guider.skypa import altaz_offset_to_en
+
+        try:
+            v = await self.sky_pa.read()
+        except Exception as exc:  # the mount unreadable: acquire without it
+            log.warning("pointing_offset: telescope unreadable (%r); not applied", exc)
+            return
+        if (
+            self._offset_at is not None
+            and _separation_arcsec(v["ra"], v["dec"], *self._offset_at) <= OFFSET_SAME_POINTING
+        ):
+            log.info("pointing_offset: already on at this pointing")
+            return
+        east, north = altaz_offset_to_en(v["ha"], v["dec"], v["lat"], float(po[0]), float(po[1]))
+        step = float(getattr(g.mount, "max_offset", 0) or 0) or max(abs(east), abs(north), 1.0)
+        n = max(1, math.ceil(max(abs(east), abs(north)) / step))
+        log.info(
+            'pointing_offset alt %+.0f" az %+.0f": mount %+.1f" E %+.1f" N in %d move(s)',
+            float(po[0]),
+            float(po[1]),
+            east,
+            north,
+            n,
+        )
+        for _ in range(n):
+            await g.mount.move_by(east / n, north / n)
+        await asyncio.sleep(float(sp.get("pointing_offset_settle", 3.0)))
+        try:
+            v = await self.sky_pa.read()
+            self._offset_at = (float(v["ra"]), float(v["dec"]))
+        except Exception as exc:
+            self._offset_at = None
+            log.warning("pointing_offset: telescope unreadable after the offset (%r)", exc)
 
     async def reconnect_camera(self) -> None:
         """Stop guiding, close the camera and open it again (``POST
@@ -528,6 +641,14 @@ class GuiderService:
     async def stop(self) -> None:
         with contextlib.suppress(Exception):
             await self.guider.stop("service stopping")
+        if self._sky_pa_task is not None:
+            self._sky_pa_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._sky_pa_task
+        if self.sky_pa is not None:
+            for dev in (self.sky_pa.telescope, self.sky_pa.rotator):
+                with contextlib.suppress(Exception):
+                    await dev.aclose()
         if self.flux_reporter is not None:
             await self.flux_reporter.stop()
         if self.guide_log is not None:
@@ -656,6 +777,10 @@ class GuiderService:
                 if "dec" in args and g.mount is not None:
                     g.mount.dec_deg = float(args["dec"])
                 g.clear_offset()
+                if (self.config.sky_pa or {}).get("pointing_offset"):
+                    # In the run, not here: the moves outlast the client's
+                    # /start timeout (onsky 2026-12-11).
+                    g.pre_acquire = self._apply_pointing_offset
                 if self._sky is not None and args.get("target_radec") is not None:
                     ra, dec = (float(v) for v in args["target_radec"])
                     await asyncio.to_thread(self._point_sky, ra, dec)
@@ -696,6 +821,14 @@ class GuiderService:
                 async with self._hold("locate"):
                     x, y = await g.locate_fiber()
                 return 200, {"target": [x, y]}
+            if parts == ["autofocus"]:
+                self._refuse_if_busy()
+                if g.running:
+                    raise _HTTPError(409, "stop guiding before focusing")
+                if not self.config.autofocus:
+                    raise _HTTPError(409, "no autofocus config")
+                async with self._hold("autofocus"):
+                    return 200, await self.autofocus(args)
             if parts == ["calibrate"]:
                 self._refuse_if_busy()
                 if g.running:
@@ -712,6 +845,78 @@ class GuiderService:
             return 503, {"error": f"{type(exc).__name__}: {exc}"}
         except (ValueError, TypeError, KeyError) as exc:
             return 400, {"error": f"bad request: {exc!r}"}
+
+    async def autofocus(self, args: dict[str, Any]) -> dict[str, Any]:
+        """One autofocus run with this camera (config ``autofocus``):
+        ``method`` (vcurve, donut, sweep or calibrate), ``exptime``,
+        ``start``. Returns the result (the focuser left at the new focus, or
+        back where it started on failure)."""
+        from dataclasses import asdict
+
+        from robofast.alpaca_client import AlpacaDevice
+        from robofast.autofocus import Autofocus, AutofocusConfig, FocusStore
+        from robofast.config import device_address
+
+        spec = dict(self.config.autofocus or {})
+        g = self.guider
+        if self._af_focuser is None:
+            address, number = device_address(str(spec["focuser"]))
+            dev = AlpacaDevice(address, "focuser", number)
+            await dev.connect(timeout=30)
+            self._af_focuser = dev
+        exptime = float(args.get("exptime") or spec.get("exptime", 2.0))
+        cfg = AutofocusConfig.from_dict({**spec.get("config", {}), "exptime": exptime})
+        roi, gain = g._acq_roi(), g.config.gain
+
+        async def expose(t: float) -> np.ndarray:
+            return (await g.camera.expose(t, roi, gain)).data
+
+        events: list[dict[str, Any]] = []
+
+        def event(what: str, **detail: Any) -> None:
+            events.append({"what": what, **detail})
+            log.info("autofocus %s %s", what, json.dumps(detail, default=str)[:300])
+
+        method = str(args.get("method") or spec.get("method", "vcurve"))
+        # The star must be in the field before focusing on it (onsky
+        # 2026-12-11: T2's first FAU autofocus ran 6' off, "0 usable points").
+        await self._apply_pointing_offset()
+        af = Autofocus(
+            self.config.scope,
+            cfg,
+            _Timeouts(self._af_focuser, 30.0),
+            exposer=expose,
+            store=FocusStore(spec.get("store")),
+            key=FocusStore.key(self.config.scope, self.config.port, None),
+            event=event,
+        )
+        start = args.get("start")
+        start = None if start is None else float(start)
+        t0 = time.monotonic()
+        if method == "calibrate":
+            res = await af.calibrate(start=start)
+        else:
+            res = await af.run(method, start=start)
+        out = {
+            k: v
+            for k, v in asdict(res).items()
+            if k
+            in (
+                "telescope",
+                "method",
+                "success",
+                "focus",
+                "focus_err",
+                "hfd_at_focus",
+                "seeing",
+                "exposures",
+                "message",
+                "fallbacks",
+                "start",
+            )
+        }
+        out["wall"] = round(time.monotonic() - t0, 1)
+        return out
 
     def _point_sky(self, ra: float, dec: float) -> None:
         """The simulated sky's star field around the target (``sim.sky``).
@@ -977,10 +1182,57 @@ def _json_default(o: Any) -> Any:
 # -- the client the sequencer uses ------------------------------------------------------
 
 
+#: Reasons the guider loop gives when it ran but could not acquire
+#: (robofast.guider.loop): the target's failure, not the guider's.
+ACQUISITION_REASONS = (
+    "no star",
+    "not converging",
+    "did not converge",
+    "acquisition failed",
+    "acquisition timed out",
+    "px from the target",
+    "wrong star",
+)
+
+
+def acquisition_reason(reason: Any) -> bool:
+    """The guider's failure reason says it ran but could not acquire."""
+    text = str(reason or "").lower()
+    return any(r in text for r in ACQUISITION_REASONS)
+
+
 class GuiderTimeout(GuiderError):
     """The guider service did not answer in time (a transport timeout,
     not a refusal): transient while it is busy, so :class:`GuiderRemote`
     retries status reads before giving up."""
+
+
+#: Two pointings closer than this (arcsec) are the same pointing, for
+#: :meth:`GuiderService._apply_pointing_offset` (guiding moves the mount by
+#: arcseconds; a new target is degrees away, a re-slew to it minutes).
+OFFSET_SAME_POINTING = 60.0
+
+
+def _separation_arcsec(ra1_h: float, dec1: float, ra2_h: float, dec2: float) -> float:
+    """Small-angle separation of two (RA hours, Dec deg) points, arcsec."""
+    dra = ((ra1_h - ra2_h + 12.0) % 24.0 - 12.0) * 15.0 * math.cos(math.radians((dec1 + dec2) / 2))
+    return math.hypot(dra, dec1 - dec2) * 3600.0
+
+
+class _Timeouts:
+    """An AlpacaDevice with a default timeout, as the Grant Autofocus wants."""
+
+    def __init__(self, dev: Any, timeout: float) -> None:
+        self.dev, self.timeout = dev, timeout
+
+    async def get(self, member: str, **kw: Any) -> Any:
+        return await self.dev.get(member, timeout=kw.pop("timeout", self.timeout), **kw)
+
+    async def set(self, member: str, value: Any, **kw: Any) -> None:
+        await self.dev.set(member, value, timeout=kw.pop("timeout", self.timeout))
+
+    async def call(self, member: str, *args: Any, **kw: Any) -> Any:
+        return await self.dev.call(member, *args, timeout=kw.pop("timeout", self.timeout))
 
 
 class GuiderRemote:
@@ -1054,6 +1306,15 @@ class GuiderRemote:
     async def status(self) -> dict[str, Any]:
         return await self._call("GET", "/status")
 
+    async def autofocus(
+        self, *, method: str | None = None, exptime: float | None = None, timeout: float = 900.0
+    ) -> dict[str, Any]:
+        """Focus with the guide camera (the service's ``autofocus``); the
+        result. Raises :class:`GuiderError` if the service cannot (409 "no
+        autofocus config": not configured)."""
+        body = {k: v for k, v in (("method", method), ("exptime", exptime)) if v is not None}
+        return await self._call("POST", "/autofocus", body, timeout=timeout)
+
     async def start(self, **params: Any) -> dict[str, Any]:
         await self._call("POST", "/start", params)
         self.started = True
@@ -1080,10 +1341,12 @@ class GuiderRemote:
                 break
             if st["state"] in ("failed", "stopped", "idle"):
                 await self.stop("acquisition failed")
-                raise GuiderError(f"guider {self.scope}: {st['state']}: {st.get('reason')}")
+                cls = AcquisitionFailed if acquisition_reason(st.get("reason")) else GuiderError
+                raise cls(f"guider {self.scope}: {st['state']}: {st.get('reason')}")
             if asyncio.get_running_loop().time() > deadline:
                 await self.stop("acquisition timed out")
-                raise GuiderError(
+                cls = AcquisitionFailed if st["state"] == "acquiring" else GuiderError
+                raise cls(
                     f"guider {self.scope}: not guiding after {self.acquire_timeout} s"
                     f" ({st['state']}: {st.get('reason')})"
                 )

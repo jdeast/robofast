@@ -249,6 +249,11 @@ class AutofocusConfig:
     #: A move ends within this many steps of its target, or it failed.
     position_tolerance: float = 2.0
     move_timeout: float = 120.0
+    #: After a Move, IsMoving may read False until the focuser has started
+    #: (PWI2 ~1.5 s, onsky 2026-12-11): wait up to this long for it to
+    #: start (IsMoving True or the position changing) before trusting a
+    #: False. Legacy (cdk700.focuserMoveAndWait) slept 3 s.
+    move_start_grace: float = 3.0
     poll_interval: float = 0.25
     #: Exposure: ImageReady within exptime + this.
     readout_margin: float = 60.0
@@ -1312,10 +1317,25 @@ class Autofocus:
     async def _move_raw(self, target: float) -> None:
         cfg = self.config
         target = round(target)
+        before = float(await self.focuser.get("Position"))
         await self.focuser.call("Move", int(target))
         try:
             async with asyncio.timeout(cfg.move_timeout):
-                while await self.focuser.get("IsMoving"):
+                t0, started, last = time.monotonic(), False, None
+                while True:
+                    moving = bool(await self.focuser.get("IsMoving"))
+                    pos = float(await self.focuser.get("Position"))
+                    started = started or moving or pos != before
+                    if not moving:
+                        if abs(pos - target) <= cfg.position_tolerance:
+                            break  # arrived
+                        # Stopped short: trust it once it had started and the
+                        # position holds, or once it never started in time.
+                        if (started and pos == last) or (
+                            not started and time.monotonic() - t0 >= cfg.move_start_grace
+                        ):
+                            break
+                    last = pos
                     await asyncio.sleep(cfg.poll_interval)
         except TimeoutError:
             try:

@@ -99,6 +99,20 @@ log = logging.getLogger(__name__)
 STATES = ("idle", "locating", "acquiring", "guiding", "lost", "failed", "stopped")
 
 
+def _hot_pixel(data: np.ndarray, col: int, row: int, bkg: float, fraction: float) -> bool:
+    """Whether the brightest pixel near (col, row) holds more than
+    ``fraction`` of the background-subtracted 3x3 flux around it."""
+    h, w = data.shape
+    r0, r1 = max(0, row - 2), min(h, row + 3)
+    c0, c1 = max(0, col - 2), min(w, col + 3)
+    win = data[r0:r1, c0:c1].astype(float) - bkg
+    pr, pc = np.unravel_index(int(np.argmax(win)), win.shape)
+    pr, pc = pr + r0, pc + c0
+    box = data[max(0, pr - 1) : pr + 2, max(0, pc - 1) : pc + 2].astype(float) - bkg
+    total = float(np.clip(box, 0, None).sum())
+    return total > 0 and float(data[pr, pc]) - bkg > fraction * total
+
+
 @dataclass
 class GuideConfig:
     #: Guide exposure (s) and camera gain (None: leave it).
@@ -134,6 +148,13 @@ class GuideConfig:
     #: predicted position.
     identify_tolerance: float = 10.0
     max_star_distance: float = 400.0
+    #: Acquisition rejects a candidate whose brightest pixel holds more
+    #: than this fraction of its 3x3 flux (background subtracted): a hot
+    #: pixel, not a star. Integrated over a window, one hot pixel
+    #: outshines a faint star, so "brightest" took one 1017 px from the
+    #: fiber on T2's FAU (onsky 2026-12-11). A star of FWHM >= 2 px puts
+    #: < 0.3 in its centre pixel. 1: off.
+    hot_pixel_fraction: float = 0.5
     lost_frames: int = 10
     lost_flux_fraction: float = 0.2
     max_reacquire: int = 3
@@ -186,6 +207,8 @@ class GuideConfig:
             raise ValueError(f"mode {c.mode!r}: closed or open")
         if c.select not in ("nearest", "brightest", "catalog"):
             raise ValueError(f"select {c.select!r}: nearest, brightest or catalog")
+        if not 0 < c.hot_pixel_fraction <= 1:
+            raise ValueError("hot_pixel_fraction: 0 < fraction <= 1")
         if not (0 < c.exposure <= 60 and 0 < c.acq_exposure <= 600):
             raise ValueError("exposure times out of range")
         if not 8 <= c.roi_size <= 4096:
@@ -307,6 +330,13 @@ class Guider:
         self.tt_cal = tt_cal
         self.mount = mount
         self.mount_cal = mount_cal
+        #: Optional ``async () -> Calibration | None``: the mount calibration
+        #: of the moment (alt-az field rotation: robofast.guider.skypa),
+        #: asked before every acquisition move.
+        self.mount_cal_source: Any = None
+        #: Awaited once at the start of the next run, before its first
+        #: acquisition frame (the service's pointing offset), then cleared.
+        self.pre_acquire: Any = None
         self.offloader = offloader
         self.backlight = backlight
         self.clock = clock or RealClock()
@@ -575,6 +605,12 @@ class Guider:
         try:
             if self.tiptilt is not None and self.config.mode == "closed":
                 await self.tiptilt.home()
+            hook, self.pre_acquire = self.pre_acquire, None
+            if hook is not None:
+                try:
+                    await hook()
+                except Exception as exc:  # acquire without it
+                    log.warning("guider %s: before acquiring: %r", self.config.scope, exc)
             attempts = 0
             while not self._stop.is_set():
                 star = await self._acquire()
@@ -626,7 +662,12 @@ class Guider:
         cands = find_stars(frame.data, nsigma=5.0, max_stars=20)
         best: tuple[float, Measurement] | None = None
         near_hole = c.fiber_radius * 2 + 6
+        bkg = float(np.median(frame.data)) if c.hot_pixel_fraction < 1 else 0.0
         for col, row, _peak in cands:
+            if c.hot_pixel_fraction < 1 and _hot_pixel(
+                frame.data, int(col), int(row), bkg, c.hot_pixel_fraction
+            ):
+                continue
             x, y = col + frame.roi.x, row + frame.roi.y
             if math.hypot(x - tx, y - ty) < near_hole and self._centroider.name == "annulus":
                 m = self._centroider.measure(frame, (x, y))
@@ -717,6 +758,10 @@ class Guider:
             if self.mount is None or self.mount_cal is None or c.mode != "closed":
                 self.reason = f"star {dist:.1f} px from the target and no calibrated mount"
                 return None
+            if self.mount_cal_source is not None:
+                live = await self.mount_cal_source()
+                if live is not None:
+                    self.mount_cal = live
             move = self.mount_cal.to_device(off)
             log.info("acquire %d: star %.1f px away; mount %.2f, %.2f", i, dist, move[0], move[1])
             await self.mount.move_by(float(move[0]), float(move[1]))
@@ -757,6 +802,7 @@ class Guider:
             last_t = frame.t_end
             u = np.zeros(2)
             latency = processing = math.nan
+            cal = self.fine_cal  # the mount's may be refreshed (field rotation)
             if c.mode == "closed" and cal is not None:
                 u = self.controller.update((m.x, m.y), dt)
                 d = cal.to_device(u)

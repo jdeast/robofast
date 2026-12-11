@@ -803,3 +803,78 @@ async def test_example_config_runs(tmp_path):
         assert await svc.guider.wait_state(("guiding", "failed"), 20) == "guiding"
     finally:
         await svc.stop()
+
+
+async def test_regression_20261211_live_mount_calibration_is_asked_before_each_move():
+    # onsky1210: a fixed mount matrix is wrong once an alt-az field turns
+    # (T4 spiralled out at HIP111802); the guider now asks a source of the
+    # calibration of the moment (robofast.guider.skypa) before every move.
+    clock = VirtualClock()
+    g, _ = _rig(clock, star=(380.0, 200.0), mount=True, config={"capture_radius": 5.0})
+    good = g.mount_cal
+    g.mount_cal = Calibration("mount", "fau", (-good.m).tolist())  # stale: would diverge
+    asked = []
+
+    async def source():
+        asked.append(clock.now())
+        return good
+
+    g.mount_cal_source = source
+    await _guide_for(g, clock, 1.0)
+    assert asked and g.state == "guiding"
+    assert "not_converging" not in [a.kind for a in g.alarms]
+
+
+def _hot_pixel_frame():
+    """A full ASI174 frame: a faint star (FWHM ~4.7 px) and one hot pixel
+    that integrates brighter (T2's FAU, onsky 2026-12-11)."""
+    from robofast.guider.base import Frame
+
+    rng = np.random.default_rng(1211)
+    h, w = 1216, 1936
+    img = rng.normal(1000.0, 5.0, (h, w))
+    yy, xx = np.mgrid[0:h, 0:w]
+    img += 300.0 * np.exp(-((xx - 666.0) ** 2 + (yy - 1026.0) ** 2) / (2 * 2.0**2))
+    img[1062, 1872] += 12000.0
+    return Frame(img.astype(np.float32), ROI(0, 0, w, h), 5.0, 0.0, 5.0)
+
+
+@pytest.mark.parametrize("fraction, picks_star", [(0.5, True), (1.0, False)])
+def test_regression_20261211_brightest_skips_a_hot_pixel(fraction, picks_star):
+    clock = VirtualClock()
+    g, _ = _rig(
+        clock,
+        config={
+            "target": (951.0, 623.3),
+            "select": "brightest",
+            "max_star_distance": 1100.0,
+            "hot_pixel_fraction": fraction,
+        },
+    )
+    m = g._select(_hot_pixel_frame())
+    assert m is not None
+    assert (math.hypot(m.x - 666.0, m.y - 1026.0) < 3) is picks_star
+
+
+async def test_regression_20261211_the_pointing_offset_runs_in_the_guider_not_in_start():
+    # onsky 2026-12-11: the pointing offset's mount moves ran inside POST
+    # /start and outlasted the client's timeout (GuiderTimeout). Now a
+    # one-shot hook of the run, before its first acquisition frame.
+    clock = VirtualClock()
+    g, _world = _rig(clock, star=(380.0, 200.0), mount=True, config={"capture_radius": 5.0})
+    order = []
+    real_expose = g.camera.expose
+
+    async def expose(*a, **kw):
+        order.append("frame")
+        return await real_expose(*a, **kw)
+
+    async def hook():
+        order.append("hook")
+        await clock.sleep(5.0)  # slow moves: start() must not wait for them
+
+    g.camera.expose = expose
+    g.pre_acquire = hook
+    await _guide_for(g, clock, 1.0)
+    assert order[0] == "hook" and order.count("hook") == 1
+    assert g.pre_acquire is None and order[1] == "frame"

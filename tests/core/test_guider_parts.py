@@ -538,3 +538,24 @@ async def test_virtual_clock_orders_concurrent_sleepers():
 
     await asyncio.gather(sleeper("a", 0.3, 3), sleeper("b", 0.5, 2))
     assert seen == [(0.3, "a"), (0.5, "b"), (0.6, "a"), (0.9, "a"), (1.0, "b")]
+
+
+async def test_regression_20261211_mount_offset_connects_its_client():
+    # onsky1210: robofast's pwi_server tracks Connected per client; the
+    # guider never connected and every correction failed "Action: not connected".
+    class Driver:
+        def __init__(self) -> None:
+            self.connected = 0
+
+        async def connect(self, *, timeout: float) -> None:
+            self.connected += 1
+
+    d = Driver()
+    await MountOffset(d).open()
+    assert d.connected == 1
+
+    class Broken:
+        async def connect(self, *, timeout: float) -> None:
+            raise RuntimeError("server down")
+
+    await MountOffset(Broken()).open()  # logged, not fatal

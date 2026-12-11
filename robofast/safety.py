@@ -203,11 +203,13 @@ import enum
 import itertools
 import json
 import logging
+import os
 import re
 import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from robofast.cancel import stop_task, stop_tasks
@@ -290,6 +292,13 @@ class SafetyConfig:
     stale_after: float = 60.0
     #: Continuous-safe time required before (re)opening. Rockit uses ~20 min.
     reopen_hold: float = 1200.0
+    #: A restart keeps the continuous-safe time it had (the supervisor's
+    #: ``safe_since_file``) when its last safe reading is at most this old;
+    #: a longer gap starts the hold again. Legacy started with no hold.
+    #: None (the default): off, every start holds. Opt-in per site, so
+    #: supervisors sharing a default mode file (tests, CI workers) cannot
+    #: inherit each other's safe time.
+    safe_since_restore_gap: float | None = None
     #: A lease not renewed for this long is revoked and the enclosure closed.
     lease_ttl: float = 60.0
     #: How long a shutter move may take before it is re-commanded and alarmed.
@@ -387,6 +396,8 @@ class SafetyConfig:
     duty_grace: float = 300.0
 
     def __post_init__(self) -> None:
+        if self.safe_since_restore_gap is not None and not self.safe_since_restore_gap >= 0:
+            raise ValueError("safe_since_restore_gap: seconds, >= 0")
         for key in ("clear_faults_action", "heartbeat_action"):
             if not isinstance(getattr(self, key), str) or not getattr(self, key):
                 raise ValueError(f"{key}: an Alpaca action name")
@@ -549,6 +560,7 @@ class SafetySupervisor:
         config: SafetyConfig | None = None,
         modes: ModeSet | None = None,
         mode_store: ModeStore | None = None,
+        safe_since_file: str | Path | None = None,
     ) -> None:
         self.name = name
         self.timeline = timeline
@@ -637,6 +649,16 @@ class SafetySupervisor:
         #: open goes out only in the pass right after a new safe reading.
         self._safe_reads = 0
         self._safe_reads_seen = 0
+        #: Where the continuous-safe time survives a restart (None: memory,
+        #: also when safe_since_restore_gap is off).
+        self._safe_since_file = (
+            None
+            if safe_since_file is None or self.config.safe_since_restore_gap is None
+            else Path(safe_since_file)
+        )
+        self._safe_since_saved: float | None = None
+        #: The continuous-safe start restored from that file (monotonic).
+        self._restored_safe_since = self._restore_safe_since()
         self._fresh_reading = False
         self._lease: OpenLease | None = None
         self._lease_ids = itertools.count(1)
@@ -1216,8 +1238,22 @@ class SafetySupervisor:
             if not self._safe:
                 self._safe = True
                 self._safe_since = now
-                self.timeline.event(self.name, "weather_safe", hold=self.config.reopen_hold)
+                restored, self._restored_safe_since = self._restored_safe_since, None
+                if restored is not None and restored <= now:
+                    self._safe_since = restored
+                    self.timeline.event(
+                        self.name,
+                        "weather_safe",
+                        hold=self.config.reopen_hold,
+                        restored_safe_for=round(now - restored, 1),
+                    )
+                else:
+                    self.timeline.event(self.name, "weather_safe", hold=self.config.reopen_hold)
+            self._save_safe_since(now)
         else:
+            self._restored_safe_since = None
+            if self._safe:
+                self._save_safe_since(now, clear=True)
             changed = self._safe or reason != self._reason
             self._safe = False
             self._safe_since = None
@@ -1226,6 +1262,56 @@ class SafetySupervisor:
             self._revoke_lease(f"unsafe: {reason}")
             self._wake.set()
         self._reason = reason
+
+    def _restore_safe_since(self) -> float | None:
+        """The saved continuous-safe start as a monotonic time, if the file's
+        last safe reading is recent enough (``safe_since_restore_gap``)."""
+        path = self._safe_since_file
+        if path is None:
+            return None
+        try:
+            data = json.loads(path.read_text())
+            since = float(data["safe_since"])
+            last = float(data["last_safe"])
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            log.warning(
+                "%s: safe-since file %s unusable (%s); full reopen hold", self.name, path, exc
+            )
+            return None
+        wall = time.time()
+        gap = wall - last
+        limit = self.config.safe_since_restore_gap
+        if limit is None or not (0 <= gap <= limit) or since > last:
+            log.info("%s: last safe reading %.0f s ago; full reopen hold", self.name, gap)
+            return None
+        log.info(
+            "%s: restart %.0f s after a safe reading; safe for %.0f s", self.name, gap, wall - since
+        )
+        return time.monotonic() - (wall - since)
+
+    def _save_safe_since(self, now: float, *, clear: bool = False) -> None:
+        """Keep the continuous-safe start on disk (every ~15 s while safe)."""
+        path = self._safe_since_file
+        if path is None:
+            return
+        if not clear and self._safe_since_saved is not None and now - self._safe_since_saved < 15:
+            return
+        wall = time.time()
+        if clear or self._safe_since is None:
+            record: dict[str, Any] = {"safe_since": None, "last_safe": None}
+        else:
+            record = {"safe_since": wall - (now - self._safe_since), "last_safe": wall}
+        tmp = path.with_name(f".{path.name}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(record) + "\n")
+            os.replace(tmp, path)
+        except OSError as exc:
+            log.error("%s: could not write %s: %s", self.name, path, exc)
+            return
+        self._safe_since_saved = None if clear else now
 
     async def _read_weather(self) -> tuple[bool, str, bool]:
         """Return (safe, reason, read_succeeded)."""

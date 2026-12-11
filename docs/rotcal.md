@@ -77,6 +77,18 @@ or the command line is used from the next frame on.
   the mount's matrix (pixels per arcsec of offset east and north) is seeded
   from the PA, parity and plate scale (`seed_mount_matrix`, the same
   geometry as the guider simulator), and the Redis telemetry gets the PA.
+- **The guider on an alt-az port** (`sky_pa: {"rotator_offset": deg}` in the
+  guider service config, `robofast.guider.skypa`): the sky turns on the
+  detector as the telescope moves, so no fixed matrix holds from one star
+  to the next (onsky1210: T4's, measured on one star, was ~120 deg wrong
+  on the next and every acquisition spiralled out). The guider then makes
+  the mount matrix of the moment from legacy's formula, `skypa = parang +
+  rotator_offset - rotator_position` (`cdk700.py`; the offset is the port's
+  legacy `ROTATOROFFSET`), reading the mount and rotator before every
+  acquisition move and every `refresh` s (default 30) while guiding. Note
+  that the PA store's model above (`pa = offset + sense * mechanical`)
+  has no parallactic-angle term: on MINERVA's alt-az ports it holds only
+  for one pointing.
 
 ## Configuration
 

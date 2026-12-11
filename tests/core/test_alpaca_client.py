@@ -325,3 +325,13 @@ async def test_hung_device_does_not_delay_another(make_weather):
     assert await hung is True
     a.close()
     b.close()
+
+
+async def test_regression_20261211_a_closed_device_reopens():
+    # onsky1210: the guider's POST /reconnect closes the camera and opens it
+    # again; every reconnect failed "the client has been closed".
+    srv = Recorder(True)
+    dev = srv.device("camera", 0)
+    assert await dev.get("Connected", timeout=1) is True
+    await dev.aclose()
+    assert await dev.get("Connected", timeout=1) is True

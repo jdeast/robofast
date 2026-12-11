@@ -112,9 +112,7 @@ def test_um_per_step_converts_the_offset_to_mm(monkeypatch, tmp_path):
     assert foc.position == 16300.0 and out["fiber_focus_offset_mm"] == -0.5
 
 
-def test_a_focus_offset_past_the_travel_is_clamped_with_a_warning(
-    monkeypatch, tmp_path, caplog
-):
+def test_a_focus_offset_past_the_travel_is_clamped_with_a_warning(monkeypatch, tmp_path, caplog):
     s, foc = _service(monkeypatch, tmp_path, best=29500.0, offset=1200, max_position=30000)
     with caplog.at_level(logging.WARNING, logger="robofast.guider.service"):
         out = asyncio.run(s.autofocus({}))

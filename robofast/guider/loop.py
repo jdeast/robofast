@@ -1093,6 +1093,7 @@ class Guider:
             "fiber": list(self.fiber) if self.fiber else (list(c.target) if c.target else None),
             "fiber_nominal": list(self.fiber_nominal) if self.fiber_nominal else None,
             "fiber_offset": list(c.fiber_offset),
+            "plate_scale": c.plate_scale,
             "offset_guide": None
             if self.offset is None
             else {**self.offset.describe(), "now": self.offset_info},

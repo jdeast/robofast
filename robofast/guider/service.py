@@ -980,7 +980,13 @@ class GuiderService:
             log.warning(
                 "guider %s: fiber focus %g + %g = %g outside the focuser's travel"
                 " [%g, %g]: clamped to %g",
-                self.config.scope, best, offset, want, lo, hi, target,
+                self.config.scope,
+                best,
+                offset,
+                want,
+                lo,
+                hi,
+                target,
             )
         rec: dict[str, Any] = {
             "fiber_focus_best": best,

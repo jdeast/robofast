@@ -89,6 +89,37 @@ async def test_a_waiter_that_goes_away_does_not_keep_the_spectrograph(http, sim)
     assert st["busy"] is None and st["queue"] == [], st
 
 
+async def test_regression_20261211_a_waiter_that_hangs_up_leaves_the_queue(http, sim):  # noqa: F811
+    # onsky 2026-12-11: a sequencer whose feed had dropped out left its
+    # request queued behind the other enclosure's 1800 s spectrum, and the
+    # job started (and was aborted) 22 min later. A client that hangs up
+    # now takes its request out of the queue: no job ever starts for it.
+    r = await http.post("/expose", json={"kind": "dark", "exptime": 0.8, "client": "aqawan2"})
+    first = r.json()["id"]
+    async with httpx.AsyncClient(base_url=str(http.base_url), timeout=10) as gone:
+        waiting = asyncio.create_task(
+            gone.post("/expose", json={"kind": "bias", "wait": 30, "client": "aqawan1"})
+        )
+        for _ in range(50):
+            if (await _status(http))["queue"]:
+                break
+            await asyncio.sleep(0.02)
+        assert [q["client"] for q in (await _status(http))["queue"]] == ["aqawan1"]
+        waiting.cancel()  # the sequencer withdraws it
+        await asyncio.gather(waiting, return_exceptions=True)
+    for _ in range(50):
+        if not (await _status(http))["queue"]:
+            break
+        await asyncio.sleep(0.02)
+    assert (await _status(http))["queue"] == []  # out at once, the dark still running
+    assert (await http.get(f"/jobs/{first}")).json()["state"] == "running"
+    await http.get(f"/jobs/{first}", params={"wait": 10})
+    await asyncio.sleep(0.3)
+    st = await _status(http)
+    assert st["busy"] is None, st  # nothing was handed the spectrograph
+    assert (await http.get(f"/jobs/{first + 1}")).status_code == 404
+
+
 async def test_the_sequencer_names_the_night(http, sim):  # noqa: F811
     job = await run_job(http, "/expose", {"kind": "bias", "night": "n20261109"})
     assert job["results"][0]["file"].startswith("n20261109.Bias.")

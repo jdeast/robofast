@@ -5071,7 +5071,7 @@ class Sequencer:
         session.pulse()
         try:
             try:
-                job = await state.spectrograph.expose(**frame)
+                job = await self._expose_while_fed(state, session, frame)
             except SpectrographBusy as exc:
                 raise SpectrographBusy(str(exc)) from exc
             except SpectrographError as exc:
@@ -5128,6 +5128,44 @@ class Sequencer:
             flux_midpoint_utc=result.get("flux_midpoint_utc"),
         )
         return SpectrumFrame(str(result.get("file")), path, record)
+
+    async def _expose_while_fed(
+        self, state: _Generation, session: _Spectrum, frame: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The expose request, withdrawn if every telescope of the feed drops
+        out while it waits in the spectrograph's queue (behind the other
+        enclosure's exposure, up to ``spectrograph_queue_wait``). Before,
+        it waited on with nobody feeding it: Aqawan 1 sat idle 22 min behind
+        T4's 1800 s spectrum, then started a 1800 s job only to abort it
+        (onsky 2026-12-11). Cancelling the request closes its connection;
+        the spectrograph service then drops it from the queue."""
+        assert state.spectrograph is not None
+        req = asyncio.ensure_future(state.spectrograph.expose(**frame))
+        try:
+            while not req.done():
+                if not session.active():
+                    req.cancel()
+                    await asyncio.gather(req, return_exceptions=True)
+                    if req.cancelled():
+                        raise SpectrumFailed(
+                            f"{session.id}: every telescope of the feed dropped out"
+                            " while waiting for the spectrograph"
+                        )
+                    break  # it started just then: the job's wait aborts it
+                tick = asyncio.ensure_future(session.tick.wait())
+                try:
+                    await asyncio.wait(
+                        [req, tick],
+                        timeout=self.config.spectrum_check_interval,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    tick.cancel()
+            return req.result()
+        finally:
+            if not req.done():  # we were cancelled: withdraw it too
+                req.cancel()
+                await asyncio.gather(req, return_exceptions=True)
 
     async def _wait_spectrograph_job(
         self,

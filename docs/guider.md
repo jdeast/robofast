@@ -206,7 +206,29 @@ rotation: calibrate per port, and recalibrate if the rotator angle changes.
    pixels: offset the mount through its calibration, wait `coarse_settle`,
    repeat (up to `coarse_iterations`). A distance that grows is the legacy
    "acquisition not converging" alarm (usually a wrong mount calibration
-   or rotator angle) and fails the attempt.
+   or rotator angle) and fails the attempt. While it acquires, the status's
+   `progress` says which step it is on and how far the star is (the
+   `reason` stays empty until the attempt ends; the sequencer's acquire
+   timeout reports `progress`).
+
+   **Rotation** (`rotation_learn`, on by default): every coarse move
+   predicts where the star goes; where it actually went gives a
+   similarity correction to the mount calibration (rotation and scale,
+   in pixel space, so a mirrored field's parity is untouched). It is
+   applied to the following moves and to mount guiding, on top of a live
+   sky-PA calibration, and kept for the next acquisition (status
+   `rotation`: `theta_deg` in pixel space, `scale`, `estimates`). Only a
+   move of at least `rotation_min_motion` pixels is learned from, a
+   frame with no star breaks the pairing, a scale outside
+   `rotation_scale_range` is rejected (probably another star), and two
+   rejections in a row drop the correction. Beyond `rotation_alarm`
+   degrees (legacy's 5) a `rotator_drift` alarm proposes re-homing the
+   rotator; robofast does not home rotators itself. A newly measured
+   mount calibration (`POST /calibrate`) resets the correction.
+   Regression (onsky 2026-12-11): T4's rotator drifted ~8 deg/h from
+   its reported position, the live sky PA (legacy's formula, right in
+   itself) was 42-55 deg off by morning, and every acquisition spiralled
+   until it timed out; one move now tells the rotation.
 3. **Guide**: the fine loop in a `roi_size` window around the target. The
    annulus centroider learns the seeing FWHM from stars measured clear of
    the hole during acquisition (or takes `guide.fwhm`).

@@ -1155,6 +1155,7 @@ class GuiderService:
             g.tt_cal = cal
         else:
             g.mount_cal = cal
+            g.reset_rotation()  # measured just now: nothing left to correct
         if self.store is not None:
             path = self.store.save(cal)
             log.info("calibration of %s saved to %s", dev.name, path)
@@ -1348,7 +1349,7 @@ class GuiderRemote:
                 cls = AcquisitionFailed if st["state"] == "acquiring" else GuiderError
                 raise cls(
                     f"guider {self.scope}: not guiding after {self.acquire_timeout} s"
-                    f" ({st['state']}: {st.get('reason')})"
+                    f" ({st['state']}: {st.get('reason') or st.get('progress') or 'no progress reported'})"
                 )
             await asyncio.sleep(0.2)
         self._publish(st)

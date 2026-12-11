@@ -12,6 +12,13 @@
    ``coarse_iterations`` times. A distance that grows instead of shrinking
    is the legacy "acquisition not converging" alarm (usually a wrong
    calibration or rotator angle) and fails the acquisition.
+
+   **Rotation.** Each move also tells how wrong the calibration is: the
+   star should have moved by the offset it was given and moved by
+   something else. The ratio (pixel space, as a complex number: rotation
+   and scale) corrects the following moves and mount guiding, and is
+   kept for the next acquisition (``rotation_*`` config;
+   ``rotator_drift`` alarm; docs/guider.md).
 3. **Guide** (state ``guiding``). A ``roi_size`` window around the target,
    ``exposure`` seconds per frame: centroid, controller, calibration,
    tip/tilt move, as fast as the camera delivers. Every frame records the
@@ -65,6 +72,7 @@ alarms within ``alarm_repeat`` seconds are counted, not duplicated.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import math
 import statistics
@@ -137,6 +145,21 @@ class GuideConfig:
     capture_radius: float = 8.0
     coarse_iterations: int = 6
     coarse_settle: float = 2.0
+    #: Learn the mount calibration's rotation and scale from the star's
+    #: own motion during acquisition (module doc, "Rotation"): each coarse
+    #: move predicts where the star goes; where it went instead gives a
+    #: similarity correction (pixel space, so parity is untouched), applied
+    #: to the following moves and to mount guiding, and carried to the next
+    #: acquisition. A move is learned from only if the star moved at least
+    #: ``rotation_min_motion`` pixels and the correction's scale is within
+    #: ``rotation_scale_range``; two rejected estimates in a row drop the
+    #: correction (back to the plain calibration). ``rotation_alarm``
+    #: (degrees): a ``rotator_drift`` alarm when the correction turns the
+    #: calibration further than that (legacy: 5 deg, re-home the rotator).
+    rotation_learn: bool = True
+    rotation_min_motion: float = 20.0
+    rotation_scale_range: tuple[float, float] = (0.5, 2.0)
+    rotation_alarm: float = 5.0
     #: Acquisition picks the star nearest the target ("nearest"), the
     #: brightest ("brightest"), or the one at the target's catalog position
     #: in a plate solve of the acquisition frame ("catalog":
@@ -391,6 +414,15 @@ class Guider:
         self._utc_at: Callable[[float], datetime] | None = None
         self.offset_info: dict[str, Any] | None = None
         self._offset_due = math.inf
+        #: The learned correction (module doc, "Rotation"): pixel-space
+        #: similarity as a complex number g*exp(i*theta) on (x + iy), kept
+        #: between acquisitions; and what is going on in an acquisition
+        #: (the reason stays empty until it ends: ``progress``).
+        self._rot = complex(1.0, 0.0)
+        self.rotation_estimates = 0
+        self.rotation_at: float | None = None
+        self._rot_rejected = 0
+        self.progress = ""
 
     # -- configuration --------------------------------------------------------------
 
@@ -401,7 +433,82 @@ class Guider:
 
     @property
     def fine_cal(self) -> Calibration | None:
-        return self.tt_cal if self.tiptilt is not None else self.mount_cal
+        if self.tiptilt is not None:
+            return self.tt_cal
+        return self._corrected(self.mount_cal)
+
+    # -- learned rotation -------------------------------------------------------------
+
+    @property
+    def rotation_deg(self) -> float:
+        return math.degrees(math.atan2(self._rot.imag, self._rot.real))
+
+    @property
+    def rotation_scale(self) -> float:
+        return abs(self._rot)
+
+    def rotation_status(self) -> dict[str, Any]:
+        return {
+            "theta_deg": round(self.rotation_deg, 2),
+            "scale": round(self.rotation_scale, 4),
+            "estimates": self.rotation_estimates,
+            "at": self.rotation_at,
+            "learn": self.config.rotation_learn,
+        }
+
+    def reset_rotation(self) -> None:
+        """Forget the learned correction (a newly measured calibration)."""
+        self._rot = complex(1.0, 0.0)
+        self.rotation_estimates = 0
+        self.rotation_at = None
+        self._rot_rejected = 0
+
+    def _corrected(self, cal: Calibration | None) -> Calibration | None:
+        """``cal`` with the learned correction on top: the star moves by
+        ``C @ M @ d`` for a device move ``d`` (``C`` the correction)."""
+        if cal is None or self._rot == 1:
+            return cal
+        a, b = self._rot.real, self._rot.imag
+        c = np.array([[a, -b], [b, a]])
+        return dataclasses.replace(cal, matrix=(c @ cal.m).tolist())
+
+    def _learn_rotation(self, predicted: np.ndarray, observed: np.ndarray) -> bool:
+        """One coarse move: the star should have moved ``predicted``
+        pixels and moved ``observed``. Returns whether it was learned."""
+        c = self.config
+        p = complex(float(predicted[0]), float(predicted[1]))
+        q = complex(float(observed[0]), float(observed[1]))
+        if abs(p) < c.rotation_min_motion or abs(q) < c.rotation_min_motion:
+            return False  # too small a move to say anything
+        r = q / p
+        lo, hi = c.rotation_scale_range
+        if not lo <= abs(r) * abs(self._rot) <= hi:
+            self._rot_rejected += 1
+            log.warning(
+                "guider %s: rotation estimate rejected (scale %.2f, %+.1f deg): another star?",
+                c.scope,
+                abs(r) * abs(self._rot),
+                math.degrees(math.atan2(r.imag, r.real)),
+            )
+            if self._rot_rejected >= 2:
+                log.warning("guider %s: dropping the learned rotation", c.scope)
+                self.reset_rotation()
+            return False
+        self._rot_rejected = 0
+        self._rot = r * self._rot
+        self.rotation_estimates += 1
+        self.rotation_at = self.clock.now()
+        theta = self.rotation_deg
+        if abs(theta) > c.rotation_alarm:
+            self.alarm(
+                "rotator_drift",
+                f"the camera is turned {theta:+.1f} deg (scale {self.rotation_scale:.3f}) from"
+                " the mount calibration: the rotator may have lost its position;"
+                " re-home it (PWI2 rotator findhome, derotation off) at a safe time",
+                theta_deg=round(theta, 2),
+                scale=round(self.rotation_scale, 4),
+            )
+        return True
 
     def _make_centroider(self) -> Any:
         c = self.config
@@ -703,6 +810,9 @@ class Guider:
         worse = 0
         exposure = c.acq_exposure
         retried = False
+        self.progress = "first frame"
+        #: The star before the last move and where that move should take it.
+        moved: tuple[Measurement, np.ndarray] | None = None
         for i in range(c.coarse_iterations + 1):
             if self._stop.is_set():
                 return None
@@ -735,15 +845,30 @@ class Guider:
                 m = self._select(frame, hint)
             if m is None:
                 self.reason = self._why
+                self.progress = f"step {i}: {self._why}"
+                moved = None  # the next star found is not known to be this one
                 await self.clock.sleep(0)
                 continue
             off = np.array(c.target) - np.array([m.x, m.y])
             dist = float(np.hypot(*off))
+            learned = False
+            if moved is not None and c.rotation_learn:
+                before, predicted = moved
+                learned = self._learn_rotation(
+                    predicted, np.array([m.x - before.x, m.y - before.y])
+                )
+            moved = None
+            self.progress = (
+                f"step {i}: star {dist:.1f} px from the target"
+                f" (rotation {self.rotation_deg:+.1f} deg, scale {self.rotation_scale:.3f})"
+            )
             if dist <= c.capture_radius:
                 self._ref_flux = None
                 self.acquired_at = self.clock.now()
                 return m
-            if prev is not None and dist > 0.8 * prev:
+            if learned:
+                worse = 0  # that move used the calibration it has just corrected
+            elif prev is not None and dist > 0.8 * prev:
                 # Twice no real progress, or once clearly the wrong way.
                 worse += 2 if dist > 1.5 * prev else 1
                 if worse >= 2:
@@ -762,9 +887,28 @@ class Guider:
                 live = await self.mount_cal_source()
                 if live is not None:
                     self.mount_cal = live
-            move = self.mount_cal.to_device(off)
-            log.info("acquire %d: star %.1f px away; mount %.2f, %.2f", i, dist, move[0], move[1])
+            cal = self._corrected(self.mount_cal)
+            assert cal is not None
+            move = cal.to_device(off)
+            notes = self.mount_cal.notes if (self.mount_cal.notes or "").startswith("live") else ""
+            log.info(
+                "acquire %d: star at %.1f, %.1f, %.1f px away (dx %.1f, dy %.1f);"
+                " rotation %+.1f deg scale %.3f (%d estimates); mount %.2f, %.2f%s",
+                i,
+                m.x,
+                m.y,
+                dist,
+                off[0],
+                off[1],
+                self.rotation_deg,
+                self.rotation_scale,
+                self.rotation_estimates,
+                move[0],
+                move[1],
+                f"; {notes}" if notes else "",
+            )
             await self.mount.move_by(float(move[0]), float(move[1]))
+            moved = (m, off)  # the move is meant to take the star onto the target
             await self.clock.sleep(c.coarse_settle)
         self.reason = self.reason or "did not converge"
         return None
@@ -1006,6 +1150,8 @@ class Guider:
         return {
             "state": self.state,
             "reason": self.reason,
+            "progress": self.progress,
+            "rotation": self.rotation_status(),
             "acquisition": None if self.acquirer is None else self.acquirer.summary(),
             "mode": c.mode,
             "target": list(c.target) if c.target else None,

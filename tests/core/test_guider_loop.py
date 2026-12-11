@@ -204,11 +204,30 @@ async def test_acquisition_without_a_mount_fails_far_from_the_target():
 
 async def test_wrong_mount_calibration_is_not_converging():
     clock = VirtualClock()
-    g, _ = _rig(clock, star=(380.0, 200.0), mount=True, config={"max_reacquire": 0})
+    g, _ = _rig(
+        clock,
+        star=(380.0, 200.0),
+        mount=True,
+        config={"max_reacquire": 0, "rotation_learn": False},
+    )
     g.mount_cal = Calibration("mount", "fau", (-g.mount_cal.m).tolist())  # sign error
     g.start()
     await g.wait_state(("failed",), 60)
     assert "not_converging" in [a.kind for a in g.alarms]
+
+
+async def test_a_sign_error_in_the_mount_calibration_is_learned():
+    """The same sign error is a 180 deg rotation: the first move shows it,
+    the acquisition corrects it and says so (test_guider_rotation.py)."""
+    clock = VirtualClock()
+    g, _ = _rig(clock, star=(380.0, 200.0), mount=True, config={"max_reacquire": 0})
+    g.mount_cal = Calibration("mount", "fau", (-g.mount_cal.m).tolist())  # sign error
+    g.start()
+    await g.wait_state(("guiding", "failed"), 60)
+    assert g.state == "guiding", g.reason
+    assert abs(abs(g.rotation_deg) - 180.0) < 5.0
+    assert "rotator_drift" in [a.kind for a in g.alarms]
+    await g.stop()
 
 
 async def test_star_lost_and_reacquired():

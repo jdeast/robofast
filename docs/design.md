@@ -1121,8 +1121,8 @@ support is often worse. So:
 | `attended_only` | true without a heartbeat device | the enclosure's floor: no mode opens without an operator on duty (section 3.3, docs/modes.md); FLWO 60-inch and MEarth South: on; MINERVA: off |
 | `mode` | none: `robotic` (`attended` without a heartbeat) | the operating mode started in when its mode file is missing or unreadable; the shipped sites: `attended` (docs/modes.md) |
 | `duty_ttl`, `duty_grace` | 300 s, 300 s | an operator's duty not renewed this long raises a critical alarm; after the grace, the supervisor closes |
-| `shutter_unreadable_grace` | 15 s | while open is wanted, a shutter unreadable this long revokes the lease and closes (shutterError does so at once) |
-| `fault_unreadable_grace` | 15 s | a fault channel unreadable this long counts as faulted: revokes the lease and closes. Until then no new lease is granted; a fault the enclosure reports acts at once |
+| `shutter_unreadable_grace` | null: 15 s without a hardware heartbeat, never with one | while open is wanted, a shutter unreadable this long revokes the lease and closes (shutterError does so at once). With a heartbeat (the Aqawan PAC) an unreadable shutter alone only alarms: the PAC closes itself when the pings stop, as legacy `domeControl.py` relied on |
+| `fault_unreadable_grace` | null: 15 s without a hardware heartbeat, never with one | a fault channel unreadable this long counts as faulted: revokes the lease and closes. Until then (with a heartbeat: until it reads again) no new lease is granted; a fault the enclosure reports acts at once |
 | `shutter_error_backoff` | 30 min | no reopen after a shutter error, so a broken shutter is not cycled |
 | `min_alt`, `max_alt` | 21°, 83° | per-telescope altitude limits (legacy MINALT, MAXALT) |
 | `min_az`, `max_az` | 0°, 360° (none) | per-telescope azimuth window (dispatch): a light configuration's target must stay inside it for the whole visit; `min_az` > `max_az` is a window through north. The hardware rehearsal sets it from `--az-window` (docs/demo.md) |

@@ -989,7 +989,7 @@ async def test_regression_20261211_each_target_s_fau_exposure_is_used(make_rig, 
     for g in rig.guiders:
         starts = rig.timeline.events("start", f"guider.{g.scope}")
         assert [e.detail.get("exposure") for e in starts] == [0.2, 15.0, None]
-        assert g.focus_kw == [{"exptime": 0.2}, {}]  # the faint one skipped
+        assert g.focus_kw == [{"target_exptime": 0.2}, {}]  # the faint one skipped
     skipped = events(rig, "fau_autofocus_skipped")
     assert len(skipped) == 2 and all("15 s" in e.detail["why"] for e in skipped)
     assert len(rig.spec.science()) == 3

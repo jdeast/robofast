@@ -875,7 +875,14 @@ class GuiderService:
             dev = AlpacaDevice(address, "focuser", number)
             await dev.connect(timeout=30)
             self._af_focuser = dev
-        exptime = float(args.get("exptime") or spec.get("exptime", 2.0))
+        # An explicit exptime, else the config's, lengthened to the target's
+        # guide exposure for a faint star (never shortened: the defocused
+        # points spread a bright star's light; onsky 2026-12-11, HIP35191 at
+        # 0.01 s found nothing).
+        exptime = float(
+            args.get("exptime")
+            or max(float(spec.get("exptime", 2.0)), float(args.get("target_exptime") or 0.0))
+        )
         cfg = AutofocusConfig.from_dict({**spec.get("config", {}), "exptime": exptime})
         roi, gain = g._acq_roi(), g.config.gain
 
@@ -1318,12 +1325,26 @@ class GuiderRemote:
         return await self._call("GET", "/status")
 
     async def autofocus(
-        self, *, method: str | None = None, exptime: float | None = None, timeout: float = 900.0
+        self,
+        *,
+        method: str | None = None,
+        exptime: float | None = None,
+        target_exptime: float | None = None,
+        timeout: float = 900.0,
     ) -> dict[str, Any]:
         """Focus with the guide camera (the service's ``autofocus``); the
-        result. Raises :class:`GuiderError` if the service cannot (409 "no
-        autofocus config": not configured)."""
-        body = {k: v for k, v in (("method", method), ("exptime", exptime)) if v is not None}
+        result. ``target_exptime``: the target's guide exposure (the focus
+        frames are at least that long). Raises :class:`GuiderError` if the
+        service cannot (409 "no autofocus config": not configured)."""
+        body = {
+            k: v
+            for k, v in (
+                ("method", method),
+                ("exptime", exptime),
+                ("target_exptime", target_exptime),
+            )
+            if v is not None
+        }
         return await self._call("POST", "/autofocus", body, timeout=timeout)
 
     async def start(self, **params: Any) -> dict[str, Any]:

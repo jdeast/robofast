@@ -3927,7 +3927,7 @@ class Sequencer:
             )
             return
         try:
-            res = await focus() if exptime is None else await focus(exptime=float(exptime))
+            res = await focus() if exptime is None else await focus(target_exptime=float(exptime))
         except GuiderError as exc:
             if "no autofocus config" in str(exc):
                 unit.fau_autofocus_unconfigured = True

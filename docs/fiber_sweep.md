@@ -2,7 +2,7 @@
 
 How to measure `autofocus.fiber_focus_offset` and `guide.fiber_offset`
 (docs/guider.md, "Fiber offsets") on the sky, one telescope at a time,
-with `python -m robofast.guider.fiber_sweep`.
+with `python -m robofast.sites.minerva.fiber_sweep`.
 
 ## What it does
 
@@ -56,7 +56,7 @@ Whether the spectra are test frames is the KiwiSpec service's
 3. Run the focus sweep:
 
    ```
-   python -m robofast.guider.fiber_sweep focus --telescope T1 \
+   python -m robofast.sites.minerva.fiber_sweep focus --telescope T1 \
        --guider http://<guider host:port> --kiwispec http://<kiwispec host:port> \
        --weather <weather server host:port> --log fibfoc_T1_<night>.jsonl
    ```

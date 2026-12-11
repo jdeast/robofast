@@ -32,7 +32,7 @@ session.
 
 Run it (docs/fiber_sweep.md)::
 
-    python -m robofast.guider.fiber_sweep focus --telescope T1 \\
+    python -m robofast.sites.minerva.fiber_sweep focus --telescope T1 \\
         --guider http://127.0.0.1:8141 --kiwispec http://127.0.0.1:8130 \\
         --weather 127.0.0.1:11111 --log fibfoc_t1.jsonl
 
@@ -438,7 +438,7 @@ def _floats(s: str) -> list[float]:
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="python -m robofast.guider.fiber_sweep",
+        prog="python -m robofast.sites.minerva.fiber_sweep",
         description="Fiber-focus or fiber-position sweep on one guiding telescope.",
     )
     p.add_argument("sweep", choices=("focus", "xy"))

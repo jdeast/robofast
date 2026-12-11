@@ -99,6 +99,20 @@ log = logging.getLogger(__name__)
 STATES = ("idle", "locating", "acquiring", "guiding", "lost", "failed", "stopped")
 
 
+def _hot_pixel(data: np.ndarray, col: int, row: int, bkg: float, fraction: float) -> bool:
+    """Whether the brightest pixel near (col, row) holds more than
+    ``fraction`` of the background-subtracted 3x3 flux around it."""
+    h, w = data.shape
+    r0, r1 = max(0, row - 2), min(h, row + 3)
+    c0, c1 = max(0, col - 2), min(w, col + 3)
+    win = data[r0:r1, c0:c1].astype(float) - bkg
+    pr, pc = np.unravel_index(int(np.argmax(win)), win.shape)
+    pr, pc = pr + r0, pc + c0
+    box = data[max(0, pr - 1) : pr + 2, max(0, pc - 1) : pc + 2].astype(float) - bkg
+    total = float(np.clip(box, 0, None).sum())
+    return total > 0 and float(data[pr, pc]) - bkg > fraction * total
+
+
 @dataclass
 class GuideConfig:
     #: Guide exposure (s) and camera gain (None: leave it).
@@ -134,6 +148,13 @@ class GuideConfig:
     #: predicted position.
     identify_tolerance: float = 10.0
     max_star_distance: float = 400.0
+    #: Acquisition rejects a candidate whose brightest pixel holds more
+    #: than this fraction of its 3x3 flux (background subtracted): a hot
+    #: pixel, not a star. Integrated over a window, one hot pixel
+    #: outshines a faint star, so "brightest" took one 1017 px from the
+    #: fiber on T2's FAU (onsky 2026-12-11). A star of FWHM >= 2 px puts
+    #: < 0.3 in its centre pixel. 1: off.
+    hot_pixel_fraction: float = 0.5
     lost_frames: int = 10
     lost_flux_fraction: float = 0.2
     max_reacquire: int = 3
@@ -186,6 +207,8 @@ class GuideConfig:
             raise ValueError(f"mode {c.mode!r}: closed or open")
         if c.select not in ("nearest", "brightest", "catalog"):
             raise ValueError(f"select {c.select!r}: nearest, brightest or catalog")
+        if not 0 < c.hot_pixel_fraction <= 1:
+            raise ValueError("hot_pixel_fraction: 0 < fraction <= 1")
         if not (0 < c.exposure <= 60 and 0 < c.acq_exposure <= 600):
             raise ValueError("exposure times out of range")
         if not 8 <= c.roi_size <= 4096:
@@ -630,7 +653,12 @@ class Guider:
         cands = find_stars(frame.data, nsigma=5.0, max_stars=20)
         best: tuple[float, Measurement] | None = None
         near_hole = c.fiber_radius * 2 + 6
+        bkg = float(np.median(frame.data)) if c.hot_pixel_fraction < 1 else 0.0
         for col, row, _peak in cands:
+            if c.hot_pixel_fraction < 1 and _hot_pixel(
+                frame.data, int(col), int(row), bkg, c.hot_pixel_fraction
+            ):
+                continue
             x, y = col + frame.roi.x, row + frame.roi.y
             if math.hypot(x - tx, y - ty) < near_hole and self._centroider.name == "annulus":
                 m = self._centroider.measure(frame, (x, y))

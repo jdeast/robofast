@@ -823,3 +823,32 @@ async def test_regression_20261211_live_mount_calibration_is_asked_before_each_m
     await _guide_for(g, clock, 1.0)
     assert asked and g.state == "guiding"
     assert "not_converging" not in [a.kind for a in g.alarms]
+def _hot_pixel_frame():
+    """A full ASI174 frame: a faint star (FWHM ~4.7 px) and one hot pixel
+    that integrates brighter (T2's FAU, onsky 2026-12-11)."""
+    from robofast.guider.base import Frame
+
+    rng = np.random.default_rng(1211)
+    h, w = 1216, 1936
+    img = rng.normal(1000.0, 5.0, (h, w))
+    yy, xx = np.mgrid[0:h, 0:w]
+    img += 300.0 * np.exp(-((xx - 666.0) ** 2 + (yy - 1026.0) ** 2) / (2 * 2.0**2))
+    img[1062, 1872] += 12000.0
+    return Frame(img.astype(np.float32), ROI(0, 0, w, h), 5.0, 0.0, 5.0)
+
+
+@pytest.mark.parametrize("fraction, picks_star", [(0.5, True), (1.0, False)])
+def test_regression_20261211_brightest_skips_a_hot_pixel(fraction, picks_star):
+    clock = VirtualClock()
+    g, _ = _rig(
+        clock,
+        config={
+            "target": (951.0, 623.3),
+            "select": "brightest",
+            "max_star_distance": 1100.0,
+            "hot_pixel_fraction": fraction,
+        },
+    )
+    m = g._select(_hot_pixel_frame())
+    assert m is not None
+    assert (math.hypot(m.x - 666.0, m.y - 1026.0) < 3) is picks_star

@@ -117,11 +117,11 @@ import argparse
 import asyncio
 import contextlib
 import json
-import time
 import logging
 import math
 import signal
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -435,6 +435,9 @@ class GuiderService:
         self._writers: set[asyncio.StreamWriter] = set()
         self._busy: str | None = None
         self._af_focuser: Any = None
+        #: Where the mount pointed (RA hours, Dec deg) right after the last
+        #: pointing offset: the offset is not put on twice at one pointing.
+        self._offset_at: tuple[float, float] | None = None
         self.sky_pa: Any = None
         self._sky_pa_task: asyncio.Task[None] | None = None
 
@@ -569,7 +572,13 @@ class GuiderService:
         a known constant pointing error of this port, put on the mount as an
         east/north offset before the acquisition's first frame, in moves no
         larger than the mount's ``max_offset`` (onsky 2026-12-11: T2's FAU
-        pointed ~6' off with its PWI2 model loaded, re-homed or not)."""
+        pointed ~6' off with its PWI2 model loaded, re-homed or not).
+
+        Idempotent per pointing: autofocus puts it on before its first frame
+        (the star must be in the field to focus on it), and the acquisition
+        after it then finds the mount still where the offset left it and
+        does not add it again. A new slew moves the mount away, so the next
+        target gets the offset afresh."""
         sp = self.config.sky_pa or {}
         po = sp.get("pointing_offset")
         g = self.guider
@@ -582,18 +591,32 @@ class GuiderService:
         except Exception as exc:  # the mount unreadable: acquire without it
             log.warning("pointing_offset: telescope unreadable (%r); not applied", exc)
             return
-        east, north = altaz_offset_to_en(
-            v["ha"], v["dec"], v["lat"], float(po[0]), float(po[1])
-        )
+        if (
+            self._offset_at is not None
+            and _separation_arcsec(v["ra"], v["dec"], *self._offset_at) <= OFFSET_SAME_POINTING
+        ):
+            log.info("pointing_offset: already on at this pointing")
+            return
+        east, north = altaz_offset_to_en(v["ha"], v["dec"], v["lat"], float(po[0]), float(po[1]))
         step = float(getattr(g.mount, "max_offset", 0) or 0) or max(abs(east), abs(north), 1.0)
         n = max(1, math.ceil(max(abs(east), abs(north)) / step))
         log.info(
-            "pointing_offset alt %+.0f\" az %+.0f\": mount %+.1f\" E %+.1f\" N in %d move(s)",
-            float(po[0]), float(po[1]), east, north, n,
+            'pointing_offset alt %+.0f" az %+.0f": mount %+.1f" E %+.1f" N in %d move(s)',
+            float(po[0]),
+            float(po[1]),
+            east,
+            north,
+            n,
         )
         for _ in range(n):
             await g.mount.move_by(east / n, north / n)
         await asyncio.sleep(float(sp.get("pointing_offset_settle", 3.0)))
+        try:
+            v = await self.sky_pa.read()
+            self._offset_at = (float(v["ra"]), float(v["dec"]))
+        except Exception as exc:
+            self._offset_at = None
+            log.warning("pointing_offset: telescope unreadable after the offset (%r)", exc)
 
     async def reconnect_camera(self) -> None:
         """Stop guiding, close the camera and open it again (``POST
@@ -855,6 +878,9 @@ class GuiderService:
             log.info("autofocus %s %s", what, json.dumps(detail, default=str)[:300])
 
         method = str(args.get("method") or spec.get("method", "vcurve"))
+        # The star must be in the field before focusing on it (onsky
+        # 2026-12-11: T2's first FAU autofocus ran 6' off, "0 usable points").
+        await self._apply_pointing_offset()
         af = Autofocus(
             self.config.scope,
             cfg,
@@ -874,8 +900,20 @@ class GuiderService:
         out = {
             k: v
             for k, v in asdict(res).items()
-            if k in ("telescope", "method", "success", "focus", "focus_err", "hfd_at_focus",
-                     "seeing", "exposures", "message", "fallbacks", "start")
+            if k
+            in (
+                "telescope",
+                "method",
+                "success",
+                "focus",
+                "focus_err",
+                "hfd_at_focus",
+                "seeing",
+                "exposures",
+                "message",
+                "fallbacks",
+                "start",
+            )
         }
         out["wall"] = round(time.monotonic() - t0, 1)
         return out
@@ -1167,6 +1205,18 @@ class GuiderTimeout(GuiderError):
     """The guider service did not answer in time (a transport timeout,
     not a refusal): transient while it is busy, so :class:`GuiderRemote`
     retries status reads before giving up."""
+
+
+#: Two pointings closer than this (arcsec) are the same pointing, for
+#: :meth:`GuiderService._apply_pointing_offset` (guiding moves the mount by
+#: arcseconds; a new target is degrees away, a re-slew to it minutes).
+OFFSET_SAME_POINTING = 60.0
+
+
+def _separation_arcsec(ra1_h: float, dec1: float, ra2_h: float, dec2: float) -> float:
+    """Small-angle separation of two (RA hours, Dec deg) points, arcsec."""
+    dra = ((ra1_h - ra2_h + 12.0) % 24.0 - 12.0) * 15.0 * math.cos(math.radians((dec1 + dec2) / 2))
+    return math.hypot(dra, dec1 - dec2) * 3600.0
 
 
 class _Timeouts:

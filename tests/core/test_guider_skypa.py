@@ -34,9 +34,16 @@ class _Dev:
 
 def _live(ra_deg: float, dec: float, lst: float, rot: float) -> LiveSkyPA:
     tel = _Dev(
-        {"RightAscension": ra_deg / 15, "Declination": dec, "SiderealTime": lst, "SiteLatitude": LAT}
+        {
+            "RightAscension": ra_deg / 15,
+            "Declination": dec,
+            "SiderealTime": lst,
+            "SiteLatitude": LAT,
+        }
     )
-    return LiveSkyPA(tel, _Dev({"MechanicalPosition": rot}), rotator_offset=102.88, plate_scale=0.265)
+    return LiveSkyPA(
+        tel, _Dev({"MechanicalPosition": rot}), rotator_offset=102.88, plate_scale=0.265
+    )
 
 
 def test_parangle_meridian_and_sign() -> None:
@@ -122,12 +129,13 @@ def test_pointing_offset_is_sent_in_moves_within_max_offset(monkeypatch):
 
     class Sky:
         async def read(self):
-            return {"ha": -2.2834, "dec": 46.028, "lat": 31.680407}
+            return {"ha": -2.2834, "dec": 46.028, "lat": 31.680407, "ra": 5.3121}
 
     s = svc.GuiderService.__new__(svc.GuiderService)
     s.config = SimpleNamespace(
         sky_pa={"pointing_offset": [-361.4, -113.1], "pointing_offset_settle": 0}
     )
+    s._offset_at = None
     s.sky_pa = Sky()
     s.guider = SimpleNamespace(mount=Mount())
     asyncio.run(s._apply_pointing_offset())
@@ -179,8 +187,9 @@ def test_the_guider_focuses_with_its_own_camera(monkeypatch, tmp_path):
         },
         scope="t4",
         port="fau",
+        sky_pa=None,
     )
-    s._af_focuser = None
+    s._af_focuser, s.sky_pa, s._offset_at = None, None, None
     s.guider = SimpleNamespace(
         camera=Cam(), _acq_roi=lambda: None, config=SimpleNamespace(gain=None)
     )
@@ -188,3 +197,78 @@ def test_the_guider_focuses_with_its_own_camera(monkeypatch, tmp_path):
     assert out["success"] and out["focus"] == 24400.0 and out["method"] == "vcurve"
     assert seen["focuser"] == ("127.0.0.1:11124", "focuser", 0) and seen["key"] == "t4/fau/-"
     assert seen["exptime"] == 3.0 and seen["shape"] == (1216, 1936)
+
+
+def test_regression_20261211_autofocus_puts_the_pointing_offset_on_first(monkeypatch, tmp_path):
+    """onsky 2026-12-11 23:09 MST: T2's first FAU autofocus (HIP25119) saw
+    0 stars at all 9 positions: it ran before POST /start, and the 6' pointing
+    offset went on only in the acquisition. Autofocus now puts it on before
+    its first frame, and the acquisition at the same pointing does not add it
+    again; a new slew gets it afresh."""
+    from types import SimpleNamespace
+
+    import robofast.alpaca_client as ac
+    import robofast.autofocus as afmod
+    from robofast.guider import service as svc
+
+    log = []
+
+    class Mount:
+        max_offset = 600.0
+        ra, dec = 5.3121, 46.028
+
+        async def move_by(self, e, n):
+            log.append("move")
+            self.ra += e / 3600 / 15 / math.cos(math.radians(self.dec))
+            self.dec += n / 3600
+
+    mount = Mount()
+
+    class Sky:
+        async def read(self):
+            return {"ha": -2.2834, "dec": mount.dec, "lat": 31.680407, "ra": mount.ra}
+
+    class Dev:
+        def __init__(self, *a):
+            pass
+
+        async def connect(self, timeout):
+            pass
+
+    class AF:
+        def __init__(self, *a, exposer, **k):
+            self.exposer = exposer
+
+        async def run(self, method, start=None):
+            await self.exposer(2.0)
+            return afmod.AutofocusResult("t2", method, success=True, focus=16500.0)
+
+    class Cam:
+        async def expose(self, t, roi, gain):
+            log.append("expose")
+            return SimpleNamespace(data=np.zeros((4, 4)))
+
+    monkeypatch.setattr(ac, "AlpacaDevice", Dev)
+    monkeypatch.setattr(afmod, "Autofocus", AF)
+    s = svc.GuiderService.__new__(svc.GuiderService)
+    s.config = SimpleNamespace(
+        autofocus={
+            "focuser": "127.0.0.1:11122/0",
+            "store": str(tmp_path / "f.json"),
+            "config": {"optics": {"f_ratio": 6.5, "pixel_size": 5.86, "pixel_scale": 0.265}},
+        },
+        scope="t2",
+        port="fau",
+        sky_pa={"pointing_offset": [-361.4, -113.1], "pointing_offset_settle": 0},
+    )
+    s._af_focuser, s._offset_at, s.sky_pa = None, None, Sky()
+    s.guider = SimpleNamespace(
+        mount=mount, camera=Cam(), _acq_roi=lambda: None, config=SimpleNamespace(gain=None)
+    )
+    asyncio.run(s.autofocus({}))
+    assert log == ["move", "expose"]  # on target before the first frame
+    asyncio.run(s._apply_pointing_offset())  # the acquisition's pre_acquire
+    assert log == ["move", "expose"]  # not twice at one pointing
+    mount.ra, mount.dec = 2.1196, 23.4624  # the next target
+    asyncio.run(s._apply_pointing_offset())
+    assert log == ["move", "expose", "move"]

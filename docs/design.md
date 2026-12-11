@@ -1094,6 +1094,7 @@ support is often worse. So:
 | `read_timeout` | 5 s | per weather read |
 | `stale_after` | 60 s | weather data or last good read older than this is unsafe |
 | `reopen_hold` | 20 min | continuous safe time before (re)opening |
+| `safe_since_restore_gap` | 120 s | a supervisor restart keeps its continuous-safe time (kept in `<mode file>.safe.json`) when the last safe reading is at most this old; a longer gap starts the hold again |
 | `lease_ttl` | 60 s | an unrenewed lease is revoked and the enclosure closed |
 | `lease_renew_interval` | 10 s | sequencer renewal period |
 | `orphan_timeout` | 10 min | alarm if a revoked lease is still unreleased |

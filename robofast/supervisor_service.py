@@ -473,6 +473,9 @@ def build(
         config=scfg,
         modes=modes,
         mode_store=mode_store,
+        safe_since_file=(
+            None if mode_store.path is None else mode_store.path.with_suffix(".safe.json")
+        ),
     )
 
 

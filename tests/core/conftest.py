@@ -175,6 +175,7 @@ async def make_rig(lease_path):
         imaging=None,
         modes: dict | None = None,
         mode_store=None,
+        safe_since_file=None,
     ) -> Rig:
         tl = Timeline()
         weather = FakeWeather(safe=weather_safe)
@@ -234,6 +235,7 @@ async def make_rig(lease_path):
                 fault_action=bool(scfg.fault_action),
             ),
             mode_store=mode_store,
+            safe_since_file=safe_since_file,
         )
         k = iter(range(10**6))
         seqr = Sequencer(

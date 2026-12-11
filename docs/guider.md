@@ -265,15 +265,34 @@ With a sky PA configured, the result also reports
    `findhome`; only while parked; bounded by `rotator_home_timeout`). At
    most once a night per telescope (night state `rotator_home`, across
    sequencer runs), never retried, never at startup, never a ladder rung.
-   A failed home is an alarm and observing goes on. A position-loss event
-   is not a trigger: robofast cannot detect one reliably.
+   A position-loss event is not a trigger: robofast cannot detect one
+   reliably.
 
-   After a home (`POST /rotation/homed`) the next acquisition verifies
-   it. Still off: the FAU moved or the formula is
-   wrong, so no second home; alarm `skypa_offset_changed` ("recalibrate
-   `rotator_offset`") and the measured value becomes an operator-visible
-   override (status `rotation.override`), applied to every acquisition
-   until cleared. The configured `sky_pa.rotator_offset` is never
+   **No homing loops, ever** (JDE 2026-12-11). After a home (`POST
+   /rotation/homed`) the next acquisition verifies it. If the home fails
+   (`rotator_home_failed`), or the next acquisition still disagrees
+   (`skypa_offset_changed`: the FAU moved or the formula is wrong;
+   recalibrate `rotator_offset`), or the evidence comes back before a home
+   was verified (`rotator_home_unverified`, e.g. a guider restart lost the
+   check), or a home was started and never finished
+   (`rotator_home_interrupted`), the sequencer raises an alarm-level
+   event and disables automatic homing for that telescope until a person
+   re-enables it. The disable is kept in the file of
+   `robofast.rotator_home_guard` (`rotator_home_state`, default
+   `<night state>.rotator-home.json`), which outlives restarts and nights;
+   without that file the sequencer never homes. The sequencer status
+   shows it per telescope (`rotator_home`: `disabled` with reason, alarm
+   and time; `in_progress`; `pending_verify`). Re-enable (logged, with
+   operator and reason): `python -m robofast.console.hold CONTROL_DIR
+   enable_rotator_home t4 --operator NAME --reason TEXT`, or
+   `python -m robofast.rotator_home_guard FILE enable t4 --operator NAME
+   --reason TEXT`. While disabled the guider still measures every
+   acquisition, raises `skypa_mismatch` and rescues a failing one; only
+   the home is off.
+
+   On `skypa_offset_changed` the guider also makes the measured value an
+   operator-visible override (status `rotation.override`), applied to
+   every acquisition until cleared. The configured `sky_pa.rotator_offset` is never
    overwritten. `POST /rotation/override` takes `{"theta_deg": x}` or
    `{"clear": true}`; a new measured mount calibration clears it.
 

@@ -227,7 +227,11 @@ and a leader does not wait for it (`docs/rv_night.md`). The same directory
 takes `clear_spectrograph` (the operator's clear of a spectrograph the
 sequencer marked down): the console's `clear_spectrograph` action, or from
 a shell `python -m robofast.console.hold CONTROL_DIR clear_spectrograph
---operator NAME --reason TEXT`. The wrapper
+--operator NAME --reason TEXT`; and `enable_rotator_home` for telescopes
+(re-enables automatic rotator homing after a home that failed or did not
+fix the sky PA, docs/guider.md "No homing loops"; it stops nothing and
+needs a reason): `python -m robofast.console.hold CONTROL_DIR
+enable_rotator_home t4 --operator NAME --reason TEXT`. The wrapper
 writes `control/holds.json` (the holds and the commands applied) after every
 poll, which the console shows and an enclosure stop waits for (up to
 `hold_ack_timeout`) before it asks the supervisor to close. Holds are

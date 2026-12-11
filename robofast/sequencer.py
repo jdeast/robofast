@@ -449,6 +449,7 @@ from robofast.plan import Idle, Observation, PlanProvider, as_plan
 from robofast.pointmodel import PointingCorrector
 from robofast.recovery import MountAccess, RecoveryLadder, RecoveryResult, run_hook
 from robofast.registry import ValueRegistry
+from robofast.rotator_home_guard import RotatorHomeGuard
 from robofast.rotcal import RotatorSetup
 from robofast.safety import LeaseRevoked, OpenLease, RecoveryRefused, SafetySupervisor
 from robofast.skyflats import FlatConfig
@@ -846,11 +847,17 @@ class SequencerConfig:
     #: agree), the telescope is parked between targets and its spectrum port's
     #: rotator homed (the telescope's ``Action RotatorFindHome``; the PWI
     #: server refuses unless parked and ``allow_rotator_home``). At most
-    #: once a night per telescope (night state), no retry: a failed home is
-    #: an alarm and observing goes on. Never at
-    #: startup, never a recovery-ladder rung. Off unless a site turns it on.
+    #: once a night per telescope (night state), no retry. No homing loops,
+    #: ever (:mod:`robofast.rotator_home_guard`, a file that outlives runs
+    #: and nights): a failed home, or a first acquisition after a home that
+    #: still disagrees, disables homing for that telescope until an
+    #: operator re-enables it. Never at startup, never a recovery-ladder
+    #: rung. Off unless a site turns it on; refused without a guard file.
     rotator_home: bool = False
     rotator_home_timeout: float = 460.0
+    #: The guard file; default ``<night state>.rotator-home.json`` next to
+    #: the night state file.
+    rotator_home_state: str | None = None
     #: Per-device abort policy: "abort" discards the frame, "stop" keeps it.
     abort_policy: str = "abort"
     #: After a telescope's error, wait this long before its next try; give up
@@ -1247,6 +1254,15 @@ class Sequencer:
                 lambda when: (self.night_rule or NightRule()).name(when),
                 lambda: self.clock(),
             )
+        #: The rotator home's persistent guard (None: no file, no homing).
+        self.rotator_home_guard: RotatorHomeGuard | None = None
+        guard_path = self.config.rotator_home_state
+        if guard_path is None and night_state is not None:
+            guard_path = str(Path(night_state).with_suffix(".rotator-home.json"))
+        if guard_path:
+            self.rotator_home_guard = RotatorHomeGuard(
+                guard_path, lambda: self.clock().isoformat(timespec="seconds")
+            )
         #: Every spectrum and spectrograph calibration frame taken tonight.
         self.spectrum_records: list[dict[str, Any]] = []
         #: Pointing models built tonight (docs/pointing_model.md).
@@ -1292,7 +1308,11 @@ class Sequencer:
             hook(self.preempt)
         hook = getattr(self.plan, "set_operator_hooks", None)
         if hook is not None:
-            hook(park=self.request_park, clear_spectrograph=self.clear_spectrograph)
+            hook(
+                park=self.request_park,
+                clear_spectrograph=self.clear_spectrograph,
+                enable_rotator_home=self.enable_rotator_home,
+            )
 
     def preempt(self, telescope: str, policy: str, reason: str = "") -> bool:
         """Ask ``telescope`` to stop its current observation (module doc).
@@ -1364,6 +1384,32 @@ class Sequencer:
         self._event("park_requested", telescope=telescope, reason=reason, pending=True)
         unit.wake.set()
         return True
+
+    def enable_rotator_home(self, telescope: str, operator: str, reason: str) -> bool:
+        """The operator's re-enable of automatic rotator homing for
+        ``telescope`` after a home that failed or did not fix the sky PA
+        (:mod:`robofast.rotator_home_guard`). Logged and on the timeline.
+        Returns whether it had been disabled."""
+        if telescope not in self.units:
+            raise ValueError(f"enable_rotator_home({telescope!r})")
+        guard = self.rotator_home_guard
+        if guard is None:
+            raise ValueError("rotator homing has no guard file (rotator_home_state)")
+        was = guard.enable(telescope, operator, reason)
+        log.warning(
+            "%s: rotator homing re-enabled by %s: %s (was disabled: %s)",
+            telescope, operator, reason, was,
+        )  # fmt: skip
+        self._event(
+            "rotator_home_enabled",
+            telescope=telescope,
+            operator=operator,
+            reason=reason,
+            was_disabled=was,
+            level="warning",
+        )
+        self.units[telescope].rotator_home_done = False
+        return was
 
     def clear_spectrograph(self, operator: str = "", reason: str = "") -> bool:
         """The operator's clear of a spectrograph marked down (module doc)."""
@@ -2180,6 +2226,12 @@ class Sequencer:
         if ns is not None and ns.telescope(unit.name).rotator_home is not None:
             unit.rotator_home_done = True
             return False
+        guard = self.rotator_home_guard
+        if guard is None:
+            if not unit.rotator_home_done:
+                log.warning("%s: rotator_home without a guard file: never homing", unit.name)
+            unit.rotator_home_done = True
+            return False
         try:
             st = await asyncio.wait_for(status(), 15.0)
         except asyncio.CancelledError:
@@ -2192,8 +2244,33 @@ class Sequencer:
             return False
         theta = evidence.get("theta_deg")
         streak = evidence.get("acquisitions")
+        pending = guard.state(unit.name).get("pending_verify")
+        why = guard.blocked(unit.name)
+        if why is not None:
+            unit.rotator_home_done = True
+            if pending:
+                # The evidence is back and the home was never verified (a
+                # guider restart lost the check): it did not fix it.
+                self._rotator_home_disable(
+                    state.gen,
+                    unit,
+                    f"evidence again ({theta} deg) before the home of {pending.get('since')}"
+                    " was verified",
+                    "rotator_home_unverified",
+                )
+            else:
+                self._event(
+                    "rotator_home_blocked",
+                    gen=state.gen,
+                    telescope=unit.name,
+                    theta_deg=theta,
+                    why=why,
+                    level="warning",
+                )
+            return False
         # Once a night, whatever happens next (a fragile mechanism: no retry).
         unit.rotator_home_done = True
+        guard.started(unit.name)
         self._night_rotator_home(unit, f"started {self.clock().isoformat(timespec='seconds')}")
         self._event(
             "rotator_home_start",
@@ -2220,19 +2297,11 @@ class Sequencer:
             raise
         except Exception as exc:
             self._night_rotator_home(unit, f"failed: {exc!r}"[:500])
-            self._event(
-                "rotator_home_failed",
-                gen=state.gen,
-                telescope=unit.name,
-                error=repr(exc),
-                level="alarm",
-            )
-            self.alarm(
-                unit.name,
-                f"rotator home failed ({exc}); observing goes on"
-                f" ({theta} deg); not retried tonight",
+            self._rotator_home_disable(
+                state.gen, unit, f"home failed: {exc!r}"[:500], "rotator_home_failed"
             )
             return False
+        guard.done(unit.name)
         self._night_rotator_home(unit, f"done {self.clock().isoformat(timespec='seconds')}")
         told = getattr(unit.guider, "rotator_homed", None)
         if told is not None:
@@ -2246,6 +2315,43 @@ class Sequencer:
             "rotator_home_done", gen=state.gen, telescope=unit.name, result=out, theta_deg=theta
         )
         return True
+
+    def _rotator_home_disable(self, gen: int, unit: TelescopeUnit, why: str, alarm: str) -> None:
+        """Disable automatic homing for ``unit`` until an operator
+        re-enables it (persistent), with an alarm-level event."""
+        guard = self.rotator_home_guard
+        if guard is not None:
+            guard.disable(unit.name, why, alarm)
+        self._event(alarm, gen=gen, telescope=unit.name, why=why, level="alarm")
+        self.alarm(
+            unit.name,
+            f"{alarm}: {why}; automatic rotator homing disabled until an operator"
+            " re-enables it (enable_rotator_home); observing goes on",
+        )
+
+    def _rotator_home_verify(self, unit: TelescopeUnit, rotation: dict[str, Any]) -> None:
+        """The first acquisition after a home decides whether it fixed the
+        sky PA: verified, or ``skypa_offset_changed`` and homing disabled."""
+        guard = self.rotator_home_guard
+        if guard is None or not guard.state(unit.name).get("pending_verify"):
+            return
+        gen = self._gen.gen if self._gen is not None else 0
+        if rotation.get("significant"):
+            self._rotator_home_disable(
+                gen,
+                unit,
+                f"sky PA still {rotation.get('theta_vs_config_deg')}"
+                f" +/- {rotation.get('sigma_deg')} deg off after the home: the FAU moved"
+                " or the formula is wrong; recalibrate rotator_offset",
+                "skypa_offset_changed",
+            )
+        else:
+            guard.verified(unit.name)
+            self._event(
+                "rotator_home_verified",
+                telescope=unit.name,
+                theta_deg=rotation.get("theta_vs_config_deg"),
+            )
 
     def _night_rotator_home(self, unit: TelescopeUnit, what: str) -> None:
         ns = self.night_state
@@ -4060,6 +4166,10 @@ class Sequencer:
         unit.acquisition = done
         if rotation:
             unit.acquisition = {**(done or {}), "rotation": rotation}
+            try:
+                self._rotator_home_verify(unit, rotation)
+            except Exception:
+                log.exception("%s: rotator home verification", unit.name)
             for name, value, kw, comment in (
                 ("acq.dpa", rotation.get("theta_vs_config_deg"), "ACQDPA",
                  "Acq: measured - configured sky PA (deg)"),

@@ -382,7 +382,11 @@ class Aggregator:
         guider_urls = {t: f"{u}/status" for t, u in enc.guiders.items()}
         (sup, sup_err), (tl, _), (wx, wx_err), (spec, spec_err), *guides = await asyncio.gather(
             self._try(f"{enc.supervisor_url}/status"),
-            self._try(f"{enc.supervisor_url}/timeline?n={self.timeline_entries}"),
+            self._try(
+                f"{enc.supervisor_url}/timeline?n={self.timeline_entries}"
+                if self.timeline_entries > 0
+                else None
+            ),
             self._try(None if enc.weather_url is None else f"{enc.weather_url}/weather/status"),
             self._try(None if enc.spectrograph_url is None else f"{enc.spectrograph_url}/status"),
             *(self._try(u) for u in guider_urls.values()),
@@ -436,6 +440,14 @@ class Aggregator:
             "alarms": alarms,
             # For the console's log only (console/logstream.py); not shown.
             "_sequencer_timeline": seq.get("timeline") or [],
+            # For the telemetry recorder only (robofast/telemetry.py); not
+            # shown: the whole value registry, each guider's and the
+            # spectrograph's status as read (None: unreachable).
+            "_raw": {
+                "values": values,
+                "guiders": {t: g if e is None else None for t, (g, e) in guider.items()},
+                "spectrograph": spec if spec_err is None else None,
+            },
         }
 
     # -- the parts --------------------------------------------------------------------
@@ -783,7 +795,7 @@ class Aggregator:
 
     def _plan_view(self, enc: ConsoleEnclosure) -> dict[str, Any]:
         out: dict[str, Any] = {"recent": [], "upcoming": [], "record": None}
-        if enc.record_dir is not None:
+        if enc.record_dir is not None and self.record_lines > 0:
             files = sorted(enc.record_dir.glob(f"{enc.record_name}-*.jsonl"))
             if files:
                 out["record"] = files[-1].name

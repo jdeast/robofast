@@ -864,9 +864,11 @@ class SequencerConfig:
     #: at the focus it had.
     fau_autofocus: bool = True
     #: The FAU autofocus exposes as the target's acquisition does
-    #: (``acquisition_config.exposure_time``); a target needing longer than
-    #: this is too faint to focus on quickly: skipped, the focus kept.
-    fau_autofocus_max_exptime: float = 5.0
+    #: (``acquisition_config.exposure_time``). None (the default): every
+    #: target is focused, however long its exposure (JDE 2026-12-12: focus,
+    #: especially the night's first, is worth the time). A number: a target
+    #: needing longer exposures is skipped and the focus kept.
+    fau_autofocus_max_exptime: float | None = None
     #: Bound on one call to the plan provider's ``next_observation``.
     plan_timeout: float = 30.0
     #: At startup, how often to re-check a predecessor's lease or retry its
@@ -3916,7 +3918,7 @@ class Sequencer:
             return
         exptime = ((obs.spectrum or {}).get("acquisition") or {}).get("exposure")
         limit = self.config.fau_autofocus_max_exptime
-        if exptime is not None and exptime > limit:
+        if exptime is not None and limit is not None and exptime > limit:
             # onsky 2026-12-11: V = 10.8 (15 s) at 2 s: 0 stars at every point.
             self._event(
                 "fau_autofocus_skipped",

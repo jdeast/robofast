@@ -759,6 +759,8 @@ class Configuration:
         if self.acquisition:
             a = dict(self.acquisition)
             ac: dict[str, Any] = {"mode": a.pop("mode", "AUTO")}
+            if "exposure" in a:
+                ac["exposure_time"] = a.pop("exposure")
             if a:
                 ac["extra_params"] = a
             d["acquisition_config"] = ac
@@ -1420,6 +1422,10 @@ def _acquisition(d: Any, what: str) -> dict[str, Any]:
         ]
     if out and "mode" not in out:
         out["mode"] = "AUTO"
+    if d.get("exposure_time") is not None:
+        # The guide camera's exposure for this target (legacy fauexptime:
+        # 0.01 s for the brightest stars, 15-30 s for V ~ 11).
+        out["exposure"] = _number(d["exposure_time"], f"{what}.exposure_time", 0.001, 60.0)
     return out
 
 

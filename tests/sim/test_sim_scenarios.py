@@ -149,7 +149,8 @@ async def test_s4_camera_disappears(make_sim_rig, truth, camera_proxy, record_ti
     observing task fails on its own, cleanup parks (and reports the abort it
     could not deliver), the lease is released so the enclosure closes, and
     the sequencer backs off instead of reopening into a dead camera."""
-    rig = make_sim_rig(camera_address=camera_proxy.address)
+    # The release-on-backoff path (legacy keeps the roof open: tests/core s4).
+    rig = make_sim_rig(camera_address=camera_proxy.address, seq={"backoff_keeps_open": False})
     await _observing(rig, truth)
     t0 = time.monotonic()
     camera_proxy.set_mode("refuse")

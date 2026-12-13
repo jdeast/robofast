@@ -197,6 +197,12 @@ def test_the_guider_focuses_with_its_own_camera(monkeypatch, tmp_path):
     assert out["success"] and out["focus"] == 24400.0 and out["method"] == "vcurve"
     assert seen["focuser"] == ("127.0.0.1:11124", "focuser", 0) and seen["key"] == "t4/fau/-"
     assert seen["exptime"] == 3.0 and seen["shape"] == (1216, 1936)
+    # The target's guide exposure lengthens the focus frames, never shortens
+    # them (onsky 2026-12-11: HIP35191's 0.01 s found nothing defocused).
+    asyncio.run(s.autofocus({"target_exptime": 0.01}))
+    assert seen["exptime"] == 3.0
+    asyncio.run(s.autofocus({"target_exptime": 4.5}))
+    assert seen["exptime"] == 4.5
 
 
 def test_regression_20261211_autofocus_puts_the_pointing_offset_on_first(monkeypatch, tmp_path):

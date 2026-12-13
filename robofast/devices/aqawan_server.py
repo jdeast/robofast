@@ -345,6 +345,7 @@ _ERROR_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 _ERROR_DATE = re.compile(r"\d{4}/\d{1,2}/\d{1,2}")
 _ERROR_TIME = re.compile(r"[\d:.]+")  # also the PAC's garbled "21:21:3521:21:35"
 _ERRORS_SUCCESS = re.compile(r"\s*Success\s*=\s*TRUE\b(.*)", re.IGNORECASE | re.DOTALL)
+_SUCCESS_AGAIN = re.compile(r"Success\s*=\s*TRUE\b", re.IGNORECASE)
 
 
 def parse_error_names(text: str | None) -> tuple[str, ...] | None:
@@ -364,7 +365,10 @@ def parse_error_names(text: str | None) -> tuple[str, ...] | None:
     if m is None:
         return None
     names: list[str] = []
-    for tok in re.split(r"[\s,]+", m.group(1)):
+    # Two replies glued together (Aqawan 1, 2026-12-11: "...11:35:59Success=TRUE
+    # 2026/12/11,..."): each "Success=TRUE" starts another reply's entries.
+    rest = _SUCCESS_AGAIN.sub(" ", m.group(1))
+    for tok in re.split(r"[\s,]+", rest):
         if not tok or _ERROR_DATE.fullmatch(tok) or _ERROR_TIME.fullmatch(tok):
             continue
         if not _ERROR_NAME.fullmatch(tok):

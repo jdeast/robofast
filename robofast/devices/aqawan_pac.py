@@ -139,6 +139,17 @@ URGENT = frozenset(
     {"STOP", "CLOSE_SHUTTERS", "CLOSE_SEQUENTIAL", "CLOSE_SHUTTER_1", "CLOSE_SHUTTER_2"}
 )
 
+#: The heartbeat keeps an open enclosure open (the PAC closes by itself
+#: when its heartbeat timer runs out), so it goes before every command
+#: still waiting for the PAC (it pre-empts nothing: frequent heartbeats
+#: would starve the reads). Legacy domeControl.py sent it first in one
+#: sequential loop, so nothing competed with it. Queued behind the routine
+#: CLEAR_FAULTS and the supervisor's reads, each on its own 14 s clock, it
+#: waited out its 4 s timeout unsent on Aqawan 1's slower PAC (every
+#: heartbeat for minutes; the PAC's timer closed a shutter, onsky
+#: 2026-12-11).
+PRIORITY = URGENT | {"HEARTBEAT"}
+
 #: Commands never re-sent: repeating them is not harmless.
 NO_RESEND = frozenset({"RESET_PAC"})
 
@@ -472,6 +483,9 @@ class PACClient:
         self.max_attempts = max_attempts
         self.idle_end = idle_end
         self._lock = asyncio.Lock()
+        #: Priority commands (:data:`PRIORITY`) waiting for the lock: others
+        #: stand aside until they have had it.
+        self._priority_waiting = 0
         self._inflight: tuple[str, asyncio.Task] | None = None
         #: Exchanges that needed a re-send, and exchanges done (diagnostics).
         self.resends = 0
@@ -484,8 +498,8 @@ class PACClient:
         if self.read_only and command not in READ_ONLY_COMMANDS:
             raise PACReadOnly(f"PAC {command}: refused, this client is read-only (nothing sent)")
         timeout = self.command_timeout if timeout is None else timeout
-        urgent = command in URGENT
-        if urgent and self._inflight is not None:
+        priority = command in PRIORITY
+        if command in URGENT and self._inflight is not None:
             other, task = self._inflight
             if other not in URGENT and not task.done():
                 log.info("%s pre-empts %s", command, other)
@@ -493,7 +507,8 @@ class PACClient:
         t0 = time.monotonic()
         try:
             async with asyncio.timeout(timeout):
-                async with self._lock:
+                await self._acquire(priority)
+                try:
                     inner = asyncio.ensure_future(self._exchange(command))
                     self._inflight = (command, inner)
                     try:
@@ -511,10 +526,31 @@ class PACClient:
                                 await stop_task(inner, self.connect_timeout)
                         finally:
                             self._inflight = None
+                finally:
+                    self._lock.release()
         except TimeoutError:
             raise PACTimeout(
                 f"PAC {command}: no complete reply within {time.monotonic() - t0:.1f} s"
             ) from None
+
+    async def _acquire(self, priority: bool) -> None:
+        """Take the PAC lock; a priority command goes before every other
+        command still waiting (the lock alone is first come, first served)."""
+        if priority:
+            self._priority_waiting += 1
+            try:
+                await self._lock.acquire()
+            finally:
+                self._priority_waiting -= 1
+            return
+        while True:
+            while self._priority_waiting:
+                await asyncio.sleep(0.02)
+            await self._lock.acquire()
+            if not self._priority_waiting:
+                return
+            self._lock.release()  # a priority command came in meanwhile
+            await asyncio.sleep(0)
 
     async def _exchange(self, command: str) -> str:
         try:

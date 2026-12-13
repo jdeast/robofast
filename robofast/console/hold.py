@@ -420,6 +420,10 @@ class OperatorHold:
             raise ValueError(f"unknown telescopes {unknown}")
         if action == "command":
             return self._manual_command(cmd, [str(t) for t in tels], operator)
+        if action == "manual" and cmd.get("manual") is not None:
+            # An op sent with the wrong action would silently restart the
+            # session and drop the op (onsky 2026-12-10).
+            raise ValueError('a manual op goes in action "command"; "manual" takes control')
         if action == "release":
             for tel in map(str, tels):
                 if (self.holds.get(tel) or {}).get("action") != "manual":

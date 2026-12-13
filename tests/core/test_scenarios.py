@@ -176,8 +176,10 @@ async def test_s4_dome_hangs_alarm_raised(make_rig):
 async def test_s4_camera_dies_on_its_own_backoff_then_give_up(make_rig):
     """A device failure (weather fine) ends the generation: park, release the
     lease (so the enclosure closes), back off, retry, and give up rather than
-    cycling the enclosure forever."""
-    rig = make_rig(safety=dict(reopen_hold=0.1))
+    cycling the enclosure forever. ``backoff_keeps_open`` False: the
+    default (legacy) keeps the enclosure open through the backoff
+    (test_multi_telescope's regression test)."""
+    rig = make_rig(safety=dict(reopen_hold=0.1), seq={"backoff_keeps_open": False})
     await _observing(rig)
     rig.cam.fail("camera gone")
     # (the abort cannot reach a dead camera, so only closed + parked here)

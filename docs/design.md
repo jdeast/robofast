@@ -457,10 +457,14 @@ slews are not vetted against each other; MEarth North's telescopes can collide.
   aborts its exposure and parks (bounded, with its fenced generation
   grants), waits `error_backoff` while the others keep observing, and after
   `max_consecutive_errors` in a row gives up for the night (alarm) while the
-  others carry on. When no telescope is left working, the generation ends,
-  the lease is released and the enclosure closes; a telescope still in
-  backoff then waits a full `error_backoff` with the enclosure closed, so a
-  dead camera cannot cycle the roof.
+  others carry on. A telescope waiting out its backoff keeps the generation,
+  and so the enclosure, open (`backoff_keeps_open`, as legacy kept the roof
+  open); the generation ends, the lease is released and the enclosure closes
+  when no telescope is working or backing off. A dead camera cannot cycle
+  the roof: it gives up after `max_consecutive_errors`. With
+  `backoff_keeps_open` false the generation ends as soon as no telescope is
+  working, and one still in backoff then waits a full `error_backoff` with
+  the enclosure closed.
 - **Quarantine stays per generation:** one lease, one fence over every
   telescope's grants, one bounded cancel. Cleanup aborts every camera and
   parks every telescope in parallel; so does the startup recovery.
@@ -1102,6 +1106,7 @@ support is often worse. So:
 | `cancel_ack_timeout` | 10 s | wait for a cancelled task before quarantine |
 | `error_backoff` | 300 s | a telescope's wait after a device error |
 | `max_consecutive_errors` | 3 | then that telescope gives up for the night and alarms |
+| `backoff_keeps_open` | true | a telescope in backoff keeps the enclosure open (legacy) |
 | `plan_timeout` | 30 s | bound on asking the plan for a telescope's next observation |
 | `idle_release_after` | 15 min | every telescope idle this long: park, release the lease, close (section 3.4) |
 | `lease_wait_recheck` | 60 s | while a lease is refused, ask the plan again; no light work left: withdraw the request (a night held closed still ends) |

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 from typing import Any
 
@@ -129,7 +128,10 @@ async def test_a_disconnected_mount_publishes_no_position(make_rig):
     seq = make_rig().sequencer
     seq._publish_pwi_report(
         "t1",
-        {"pwi": {"connected": False, "alt_deg": 0.0, "az_deg": 0.0, "tracking": False}, "ota": {"m1_temp": 4.5}},
+        {
+            "pwi": {"connected": False, "alt_deg": 0.0, "az_deg": 0.0, "tracking": False},
+            "ota": {"m1_temp": 4.5},
+        },
     )
     assert seq.registry.get("t1.tel.alt") is None and seq.registry.get("t1.tel.tracking") is None
     assert value(seq, "t1.ota.m1_temp") == 4.5
@@ -235,8 +237,10 @@ async def test_does_not_disturb_an_observing_rig(make_rig):
     task = await run_publisher(seq)
     try:
         await wait_until(
-            lambda: sum(f["telescope"] == "t1" for f in seq.frames) >= 4
-            and sum(f["telescope"] == "t2" for f in seq.frames) >= 4,
+            lambda: (
+                sum(f["telescope"] == "t1" for f in seq.frames) >= 4
+                and sum(f["telescope"] == "t2" for f in seq.frames) >= 4
+            ),
             20,
             what="frames on both telescopes",
         )

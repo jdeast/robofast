@@ -44,9 +44,12 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
+
+from robofast.clock import NightRule
 
 log = logging.getLogger(__name__)
 
@@ -131,6 +134,13 @@ class _Inputs:
     enclosure: list[dict[str, Any]] = field(default_factory=list)
 
 
+def _in_night(t: datetime, night: str, rule: NightRule | None, zone: Any) -> bool:
+    """Whether a log timestamp (naive, in ``zone``) belongs to ``night``."""
+    if rule is None:
+        return True
+    return rule.name(t.replace(tzinfo=zone if zone is not None else rule.zone)) == night
+
+
 def gather(
     night: str,
     data_root: str | Path,
@@ -138,8 +148,15 @@ def gather(
     plan_records: list[str | Path] = (),
     logs: list[str | Path] = (),
     history: str | Path | None = None,
+    night_rule: NightRule | None = None,
+    log_zone: Any = None,
 ) -> _Inputs:
-    """Read the night's files (module doc)."""
+    """Read the night's files (module doc).
+
+    Service logs run across nights, so only their events of ``night`` are
+    kept: those that ``night_rule`` names ``night``, their timestamps read in
+    ``log_zone`` (default: the rule's zone). Without a rule every event is
+    kept (a simulated night's logs carry host times, not the night's)."""
     root = Path(data_root)
     inp = _Inputs(night)
     for p in sorted(root.rglob(f"{night}/*.frames.jsonl")):
@@ -155,7 +172,9 @@ def gather(
     for p in plan_records:
         inp.plan += _read_jsonl(Path(p))
     for p in logs:
-        inp.events += parse_timeline_log(p)
+        inp.events += [
+            e for e in parse_timeline_log(p) if _in_night(e["t"], night, night_rule, log_zone)
+        ]
     inp.events.sort(key=lambda e: e["t"])
     if history is not None:
         for p in sorted(Path(history).glob("report-*.json")):
@@ -558,8 +577,11 @@ def _say(a: dict[str, Any]) -> str:
     return ", ".join(f"{k}={v}" for k, v in a.items() if k not in ("time", "source", "what"))[:200]
 
 
-async def notify(text: str, subject: str, notifier_config: str | Path, level: str) -> int:
-    """Send the report through every sink of a notifier config; failures logged."""
+async def notify(
+    text: str, subject: str, notifier_config: str | Path, level: str
+) -> dict[str, str]:
+    """Send the report through every sink of a notifier config. Returns each
+    sink's outcome (``"sent"`` or the error); every outcome is logged."""
     from robofast.notifier.core import Notification
     from robofast.notifier.service import build_sink_workers
 
@@ -567,14 +589,19 @@ async def notify(text: str, subject: str, notifier_config: str | Path, level: st
     raw = json.loads(await asyncio.to_thread(p.read_text))
     workers = build_sink_workers(raw.get("sinks"), p.parent)
     n = Notification("report", level, subject, text, time.time())
-    sent = 0
-    for w in workers:
+    outcome: dict[str, str] = {}
+    for i, w in enumerate(workers):
+        name = str(getattr(w.sink, "name", None) or f"sink{i}")
         try:
             await asyncio.wait_for(w.sink.send(n), 60)
-            sent += 1
+            outcome[name] = "sent"
+            log.info("report %r sent via %s", subject, name)
         except Exception as exc:
-            log.error("report via %s: %s", getattr(w.sink, "name", "?"), exc)
-    return sent
+            outcome[name] = f"{type(exc).__name__}: {exc}"[:300]
+            log.error("report %r via %s failed: %s", subject, name, exc)
+    if not workers:
+        log.error("report %r: the notifier config %s has no sinks", subject, p)
+    return outcome
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -587,15 +614,34 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True, help="directory for report-<night>.md/.json")
     ap.add_argument("--notifier", default=None, help="notifier config: send the report")
     ap.add_argument(
+        "--site-config",
+        default=None,
+        help="a config with the site's 'site' section: keep only --night's log events",
+    )
+    ap.add_argument(
+        "--log-timezone",
+        default=None,
+        help="IANA zone of the logs' timestamps (default: the site's zone)",
+    )
+    ap.add_argument(
         "--throughput", default=None, help="throughput config: ingest the night, add its section"
     )
     args = ap.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    rule = None
+    if args.site_config:
+        rule = NightRule.from_site(json.loads(Path(args.site_config).read_text()).get("site"))
+    zone = ZoneInfo(args.log_timezone) if args.log_timezone else None
     inp = gather(
         args.night,
         args.data_root,
         plan_records=args.plan_record,
         logs=args.log,
         history=args.history or args.out,
+        night_rule=rule,
+        log_zone=zone,
     )
     if args.throughput:
         from robofast import throughput
@@ -607,13 +653,20 @@ def main(argv: list[str] | None = None) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     md = render_markdown(rep)
-    (out / f"report-{args.night}.json").write_text(json.dumps(rep, indent=1, default=str))
     (out / f"report-{args.night}.md").write_text(md)
     print(out / f"report-{args.night}.md")
+    rc = 0
     if args.notifier:
         subject = f"robofast {args.night}: " + ("all good" if rep["qa"]["ok"] else "needs a look")
-        asyncio.run(notify(md, subject, args.notifier, "info" if rep["qa"]["ok"] else "warning"))
-    return 0
+        outcome = asyncio.run(
+            notify(md, subject, args.notifier, "info" if rep["qa"]["ok"] else "warning")
+        )
+        rep["sent"] = {"time": datetime.now(UTC).isoformat(), "subject": subject, "sinks": outcome}
+        if "sent" not in outcome.values():
+            log.error("report %s was not sent through any sink", args.night)
+            rc = 1
+    (out / f"report-{args.night}.json").write_text(json.dumps(rep, indent=1, default=str))
+    return rc
 
 
 if __name__ == "__main__":  # pragma: no cover

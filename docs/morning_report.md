@@ -8,12 +8,22 @@ python -m robofast.morning --night n20261109 --data-root /data \
     --plan-record /var/lib/robofast/plans/plan-2026-11-09.jsonl \
     --log /var/log/robofast/supervisor.log --log /var/log/robofast/sequencer.log \
     --out /var/lib/robofast/reports [--history DIR] [--notifier notifier.json] \
-    [--throughput sites/minerva/throughput.example.json]
+    [--throughput sites/minerva/throughput.example.json] \
+    [--site-config /etc/robofast/aqawan1.json] [--log-timezone UTC]
 ```
 
 It writes `report-<night>.md` and `report-<night>.json` to `--out` and, with
 `--notifier`, sends the Markdown through every sink of the notifier's config
 (`docs/notifier.md`), subject "robofast <night>: all good" or "needs a look".
+Each sink's outcome is logged and kept in the JSON as `sent` (`time`,
+`subject`, `sinks`: `"sent"` or the error). If no sink sent it, the command
+exits 1.
+
+Service logs run across nights, so the report keeps only the log events of
+`--night`. With `--site-config` (any config with the site's `site` section),
+the site's night rule decides (`robofast/clock.py`, `NightRule`), reading the
+logs' timestamps in `--log-timezone` (default: the site's zone). Without it
+every event of the logs is kept (give a site config for a real site).
 
 | Section | From |
 |---|---|

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sys
 
+from robofast.clock import NightRule
 from robofast.morning import QAConfig, build_report, gather, main, render_markdown
 
 NIGHT = "n20261109"
@@ -138,3 +139,74 @@ def test_regression_20261211_repeated_alarms_are_one_line_each(tmp_path):
         "- 2026-11-10T03:00:00 aqawan1 alarm: heartbeat ping failed",
     ]
     assert len(rep["alarms"]) == 51
+
+
+def test_regression_20261213_report_keeps_only_its_nights_log_events(tmp_path):
+    """12-13: the service logs run across nights, and the report for
+    n20261212 listed 22 openings and a telescope that gave up, all from
+    earlier nights. With the site's night rule (--site-config), only the
+    events of the report's night are kept."""
+    plan, log = write_night(tmp_path)
+    earlier = [
+        "2026-11-09 01:00:00,000 INFO robofast.timeline: aqawan1: enclosure_open {'lease': 0}",
+        "2026-11-09 02:00:00,000 INFO robofast.timeline: seq: giving_up {'telescope': 't1'}",
+        "2026-11-09 11:59:59,000 INFO robofast.timeline: aqawan1: enclosure_open {'lease': 0}",
+    ]
+    later = ["2026-11-10 12:00:00,000 INFO robofast.timeline: aqawan1: enclosure_open {'lease': 9}"]
+    log.write_text("\n".join(earlier) + "\n" + log.read_text() + "\n".join(later) + "\n")
+    rule = NightRule.from_site({"timezone": "America/Phoenix"})
+    rep = build_report(
+        gather(NIGHT, tmp_path / "data", plan_records=[plan], logs=[log], night_rule=rule)
+    )
+    assert rep["enclosure"]["openings"] == 1
+    assert not any(a["what"] == "giving_up" for a in rep["alarms"])
+    assert "a telescope gave up for the night" not in rep["qa"]["look_at"]
+
+    # With the site's rule and logs written in UTC: Phoenix is UTC-7, so
+    # 2026-11-10 18:59 UTC is 11:59 local (n20261109) and 19:00 UTC is noon (the next night).
+    utc_log = tmp_path / "utc.log"
+    utc_log.write_text(
+        "2026-11-09 18:59:00,000 INFO robofast.timeline: aqawan1: enclosure_open {'lease': 0}\n"
+        "2026-11-10 08:00:00,000 INFO robofast.timeline: aqawan1: enclosure_open {'lease': 1}\n"
+        "2026-11-10 18:59:00,000 INFO robofast.timeline: aqawan1: enclosure_closed {'t': 5}\n"
+        "2026-11-10 19:00:00,000 INFO robofast.timeline: aqawan1: enclosure_open {'lease': 2}\n"
+    )
+    site = tmp_path / "enc.json"
+    site.write_text(json.dumps({"site": {"timezone": "America/Phoenix"}}))
+    out = tmp_path / "reports"
+    args = ["--night", NIGHT, "--data-root", str(tmp_path / "data"), "--out", str(out)]
+    assert (
+        main([*args, "--log", str(utc_log), "--site-config", str(site), "--log-timezone", "UTC"])
+        == 0
+    )
+    rep = json.loads((out / f"report-{NIGHT}.json").read_text())
+    assert rep["enclosure"]["openings"] == 1
+    assert [c["time"] for c in rep["enclosure"]["closes"]] == ["2026-11-10T18:59:00"]
+
+
+def test_regression_20261213_sends_are_logged_and_recorded(tmp_path, caplog):
+    """12-13: whether the morning report was emailed left no trace. Each
+    sink's outcome is logged and kept in the report's JSON, and a report no
+    sink sent exits 1."""
+    plan, log = write_night(tmp_path)
+    out = tmp_path / "reports"
+    args = ["--night", NIGHT, "--data-root", str(tmp_path / "data"), "--plan-record", str(plan),
+            "--log", str(log), "--out", str(out)]  # fmt: skip
+
+    def notifier(name: str, code: int):
+        p = tmp_path / f"{name}.json"
+        argv = [sys.executable, "-c", f"import sys; sys.stdin.read(); sys.exit({code})"]
+        p.write_text(json.dumps({"sinks": {name: {"type": "command", "argv": argv}}}))
+        return str(p)
+
+    caplog.set_level("INFO", logger="robofast.morning")
+    assert main([*args, "--notifier", notifier("good", 0)]) == 0
+    sent = json.loads((out / f"report-{NIGHT}.json").read_text())["sent"]
+    assert list(sent["sinks"].values()) == ["sent"] and "needs a look" in sent["subject"]
+    assert "sent via" in caplog.text
+
+    caplog.clear()
+    assert main([*args, "--notifier", notifier("bad", 2)]) == 1
+    sent = json.loads((out / f"report-{NIGHT}.json").read_text())["sent"]
+    assert "sent" not in sent["sinks"].values()
+    assert "was not sent through any sink" in caplog.text

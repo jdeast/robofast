@@ -646,6 +646,101 @@ async def test_every_telescope_failing_aborts_the_spectrum(make_rig, tmp_path):
     assert all(u.gave_up for u in rig.sequencer.units.values())
 
 
+def _guider_blip(g: FakeGuider, until: list[float]) -> None:
+    """``g.check`` fails transiently (as GuiderRemote after its status reads
+    time out) while ``time.monotonic() < until[0]``."""
+    from robofast.guider.service import GuiderTimeout
+
+    check = g.check
+
+    async def blip():
+        if time.monotonic() < until[0]:
+            try:
+                raise GuiderTimeout("guider GET /status: ReadTimeout: ")
+            except GuiderTimeout as exc:
+                raise GuiderError(f"guider {g.scope}: status unanswered 3 times") from exc
+        await check()
+
+    g.check = blip
+
+
+def _blip_everything(rig, seconds: float) -> list[float]:
+    """Every telescope's mount and guider stop answering for ``seconds``
+    (MINERVA 2026-12-11 04:54 MST: a network blip)."""
+    until = [time.monotonic() + seconds]
+    for tel, g in zip(rig.tels, rig.guiders, strict=True):
+        tel.hang()
+        _guider_blip(g, until)
+
+    async def unhang():
+        await asyncio.sleep(seconds)
+        for tel in rig.tels:
+            tel.unhang()
+
+    rig.blip_task = asyncio.create_task(unhang())
+    return until
+
+
+async def test_a_blip_shorter_than_the_spectrum_grace_drops_nobody(make_rig, tmp_path):
+    """MINERVA 2026-12-11 04:54 MST: a ~30 s network blip; one Tracking read
+    that timed out (a PWI server's 0x502) dropped T1, and with every
+    telescope dropped the spectrum was aborted. A transient check failure is
+    now ridden through for ``spectrum_grace``."""
+    plan = StaticPlan([spectrum_target(exptime=30.0)], ["t1", "t2"])
+    rig = rv_rig(make_rig, tmp_path, plan, seq=dict(spectrum_grace=10.0, spectrum_margin=30.0))
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    await asyncio.sleep(3.0)
+    _blip_everything(rig, 6.0)
+    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 120)
+    assert not events(rig, "spectrum_dropped")
+    [rec] = rig.sequencer.spectrum_records
+    assert rec["telescopes_end"] == ["t1", "t2"] and not rec.get("dropped")
+    assert rig.spec.jobs[1]["state"] == "done"
+    assert {e.detail["telescope"] for e in events(rig, "spectrum_blip")} == {"t1", "t2"}
+    assert {e.detail["telescope"] for e in events(rig, "spectrum_blip_over")} == {"t1", "t2"}
+
+
+async def test_a_blip_longer_than_the_spectrum_grace_drops_the_feed(make_rig, tmp_path):
+    plan = StaticPlan([spectrum_target(exptime=60.0)], ["t1", "t2"])
+    rig = rv_rig(
+        make_rig,
+        tmp_path,
+        plan,
+        seq=dict(spectrum_grace=5.0, spectrum_margin=30.0, max_consecutive_errors=1),
+    )
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    t0 = time.monotonic()
+    _blip_everything(rig, 1e6)
+    await wait_until(lambda: len(events(rig, "spectrum_dropped")) == 2, 30, what="both dropped")
+    # Dropped once the grace ran out (plus a check and a read timeout), not before.
+    for e in events(rig, "spectrum_dropped"):
+        assert 5.0 <= e.t - t0 <= 5.0 + 2.0, e
+    await wait_until(lambda: rig.spec.jobs[1]["state"] == "aborted", 10, what="aborted")
+    aborts = [d for w, d in rig.spec.calls if w == "abort"]
+    assert aborts and "dropped out" in aborts[0]["reason"]
+    rig.blip_task.cancel()
+
+
+async def test_a_mount_that_stops_tracking_drops_at_once(make_rig, tmp_path):
+    """A definite failure (the read answers: not tracking) is not ridden
+    through."""
+    plan = StaticPlan([spectrum_target(exptime=30.0)], ["t1", "t2"])
+    rig = rv_rig(make_rig, tmp_path, plan, seq=dict(spectrum_grace=60.0))
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    leader = events(rig, "spectrum_session")[0].detail["telescope"]
+    member = "t2" if leader == "t1" else "t1"
+    t0 = time.monotonic()
+    rig.tels[int(member[1]) - 1]._tracking = False
+    await wait_until(lambda: events(rig, "spectrum_dropped"), 5, what="dropped")
+    [e] = events(rig, "spectrum_dropped")
+    assert e.detail["telescope"] == member and "stopped tracking" in e.detail["error"]
+    assert e.t - t0 < 1.0
+    assert not events(rig, "spectrum_blip")
+
+
 async def test_the_spectrum_starts_without_a_member_that_never_comes(make_rig, tmp_path):
     plan = StaticPlan([spectrum_target()], ["t1", "t2"])
     rig = rv_rig(make_rig, tmp_path, plan, seq=dict(spectrum_ready_timeout=0.8))
@@ -1029,3 +1124,56 @@ async def test_a_guider_without_autofocus_is_asked_once(make_rig, tmp_path):
     await run_to_end(rig)
     assert all(g.focus_calls == 1 for g in rig.guiders)
     assert len(rig.spec.science()) == 2
+
+
+class OffsetGuider(FocusingGuider):
+    """A guider with a fiber focus offset and a fiber offset (JDE 2026-12-11)."""
+
+    def __init__(self, timeline, scope):
+        super().__init__(
+            timeline,
+            scope,
+            result={
+                "success": True,
+                "method": "vcurve",
+                "focus": 24400.0,
+                "fiber_focus_offset": 300.0,
+                "fiber_focus_clamped": False,
+                "focuser_position": 24700,
+            },
+        )
+
+    async def status(self):
+        st = await super().status()
+        st["target"] = [950.0, 615.5]
+        st["fiber_nominal"] = [949.0, 617.0]
+        st["fiber_offset"] = [1.0, -1.5]
+        st["fiber_focus"] = {
+            "fiber_focus_best": 24400.0,
+            "fiber_focus_offset": 300.0,
+            "fiber_focus_offset_mm": 0.3,
+            "fiber_focus_clamped": False,
+            "focuser_position": 24700,
+        }
+        return st
+
+
+async def test_the_fiber_offsets_reach_the_event_the_header_and_the_sidecar(make_rig, tmp_path):
+    plan = StaticPlan([spectrum_target()], ["t1", "t2"])
+    rig = rv_rig(make_rig, tmp_path, plan)
+    for name in ("t1", "t2"):
+        rig.sequencer.units[name].guider = OffsetGuider(rig.timeline, name)
+    await run_to_end(rig)
+    for e in events(rig, "fau_autofocus"):
+        assert e.detail["focus"] == 24400.0 and e.detail["fiber_focus_offset"] == 300.0
+        assert e.detail["focuser_position"] == 24700
+    [frame] = rig.spec.science()
+    for snap in frame["header"]["telescopes"].values():
+        # XFIBER is the fiber pixel, not the setpoint; the offset beside it.
+        assert (snap["fiber_x"], snap["fiber_y"]) == (949.0, 617.0)
+        assert (snap["fiber_dx"], snap["fiber_dy"]) == (1.0, -1.5)
+        assert snap["defocus_mm"] == 0.3 and snap["fiber_focus_offset"] == 300.0
+    [rec] = rig.sequencer.spectrum_records
+    g = rec["guide"]["t1"]
+    assert g["fiber_offset"] == [1.0, -1.5] and g["fiber_nominal"] == [949.0, 617.0]
+    assert g["fiber_focus"]["focuser_position"] == 24700

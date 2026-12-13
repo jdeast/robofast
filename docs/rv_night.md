@@ -117,6 +117,18 @@ FAU guide frames"): the flux record for the spectrum's midpoint. Then:
   A leader that drops out keeps running the exposures; it reports the
   spectrum, then its own error is handled. If every telescope drops out,
   the spectrograph job is aborted and the observation fails.
+* **Riding through a blip.** A check that fails *transiently* -- a guider
+  or mount read that times out, a device server's 0x502 ("my device timed
+  out"), a refused or reset connection (`robofast.transient`) -- does not
+  drop the telescope at once: it is ridden through for `spectrum_grace`
+  (60 s) from the first such failure (`spectrum_blip`, then
+  `spectrum_blip_over` when the checks pass again). A definite failure
+  (the mount answers that it is not tracking, a failed guider) still drops
+  it at once. The guider rides through the same blip itself
+  (`device_grace`, docs/guider.md). MINERVA 2026-12-11 04:54 MST: a ~30 s
+  network blip dropped T1 (one `Tracking` read timed out), T2 and T4 (their
+  guiders failed on a mount and a camera timeout), and lost two spectra,
+  T4's 23 minutes into 30.
 * **Cleanup** (lease revoked, the generation over, the sequencer stopping)
   aborts the spectrograph job this sequencer started
   (`KiwiSpecRemote.abort`: bounded, never raises), and in parallel aborts
@@ -197,7 +209,7 @@ telescope's error:
   docs/kiwispec.md, "Restarting the spectrograph PC's server").
 
 Settings (`SequencerConfig`, defaults): `spectrum_ready_timeout` 300 s,
-`spectrum_check_interval` 2 s, `spectrum_poll` 2 s, `spectrum_margin` 180 s
+`spectrum_check_interval` 2 s, `spectrum_grace` 60 s, `spectrum_poll` 2 s, `spectrum_margin` 180 s
 (the bound beyond the exposure time), `locate_fiber` true, `locate_timeout`
 60 s, `spectrograph_abort_wait` 10 s, `spectrograph_max_failures` 3,
 `spectrograph_recovery_interval` 300 s, `spectrograph_auto_recover` true,

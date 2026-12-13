@@ -44,6 +44,10 @@ calibrated) or 503 (a device failed).
   setpoint without resetting the controller), ``POST /gains`` ``{"kp",
   "ki", "kd", "deadband", "i_max", "max_step", "max_rate"}`` (any subset),
   ``POST /roi`` ``{"size"}``, ``POST /exposure`` ``{"exposure", "gain"?}``.
+* ``POST /rotation/homed`` -- the rotator was homed: the next acquisition
+  checks the sky PA is back (docs/guider.md, "Rotation"; the sequencer's).
+* ``POST /rotation/override`` ``{"theta_deg"} | {"clear": true}`` -- the
+  operator's sky-PA override (shown in the status, kept with its date).
 * ``POST /locate`` -- find the fiber with the backlight; it becomes the
   target. 409 while guiding.
 * ``POST /reconnect`` -- stop guiding (if it is), close the guide camera and
@@ -119,12 +123,15 @@ import contextlib
 import json
 import logging
 import math
+import os
+import re
 import signal
 import sys
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -224,6 +231,10 @@ class GuiderServiceConfig:
     #: server (default mount.address), "refresh"?: s (default 30)}``.
     #: Replaces any stored mount calibration.
     sky_pa: dict[str, Any] | None = None
+    #: The sky-PA checks' record and any override (docs/guider.md,
+    #: "Rotation") are kept in ``<calibration_dir>/rotation__<port>.json``;
+    #: an override older than this many days is not taken up at a start.
+    rotation_max_age_days: float = 7.0
     #: Autofocus with this camera (``POST /autofocus``; legacy focused the
     #: FAU before every spectrum, rv_control.acquireFocusGuide):
     #: ``{"focuser": "host:port/n" (the Alpaca focuser of this port),
@@ -339,6 +350,13 @@ class _HTTPError(Exception):
         self.status = status
 
 
+def _note_offset(g: Any, po: Any) -> None:
+    """The pointing offset that is on, for this start's pointing sample."""
+    ctx = getattr(g, "acq_context", None)
+    if isinstance(ctx, dict):
+        ctx["pointing_offset_altaz"] = [float(po[0]), float(po[1])]
+
+
 class GuiderService:
     """The parts, the :class:`~robofast.guider.loop.Guider` and the
     HTTP API (module doc)."""
@@ -435,6 +453,9 @@ class GuiderService:
         self._writers: set[asyncio.StreamWriter] = set()
         self._busy: str | None = None
         self._af_focuser: Any = None
+        #: The last fiber focus (best focus, offset, position): ``/status``
+        #: ``fiber_focus`` and the sequencer's sidecar and header.
+        self._fiber_focus_state: dict[str, Any] | None = None
         #: Where the mount pointed (RA hours, Dec deg) right after the last
         #: pointing offset: the offset is not put on twice at one pointing.
         self._offset_at: tuple[float, float] | None = None
@@ -517,6 +538,104 @@ class GuiderService:
     def url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
+    # -- the sky-PA check's record, persisted ------------------------------------------
+
+    def rotation_path(self) -> Path | None:
+        d = self.config.calibration_dir
+        if not d:
+            return None
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", self.config.port or "default")
+        return Path(d) / f"rotation__{safe}.json"
+
+    def _save_rotation(self) -> None:
+        """The record of the sky-PA checks and any override (docs/guider.md,
+        "Rotation"): a record, not an offset that updates itself."""
+        path = self.rotation_path()
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "scope": self.config.scope,
+            "port": self.config.port,
+            "rotator_offset_config": self._rotator_offset_config(),
+            **self.guider.rotation.as_json(),
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rec, indent=1))
+        os.replace(tmp, path)
+
+    def _load_rotation(self) -> None:
+        path = self.rotation_path()
+        if path is None or not path.exists():
+            return
+        try:
+            self.guider.rotation.load(
+                json.loads(path.read_text()), max_age_days=self.config.rotation_max_age_days
+            )
+        except Exception as exc:
+            log.warning("sky-PA record %s unreadable (%r): not used", path, exc)
+            return
+        ov = self.guider.rotation.override_info
+        if ov is not None:
+            log.warning("sky-PA OVERRIDE in force from %s: %s", path, ov)
+
+    async def _report_rotator_offset(self, cal: calib.Calibration) -> None:
+        """A measured mount calibration against the live sky PA's: the
+        rotator offset it implies (legacy calibrateRotator's ``rotatoroffset
+        = skypa - parang + rotpos``), for the operator; nothing is changed."""
+        try:
+            live = await self.sky_pa.calibration()
+        except Exception as exc:
+            log.warning("calibrate: no live sky PA to compare (%r)", exc)
+            return
+        if live is None:
+            return
+        a = np.asarray(cal.m) @ np.linalg.inv(np.asarray(live.m))
+        theta = math.degrees(math.atan2(a[1, 0] - a[0, 1], a[0, 0] + a[1, 1]))
+        cfg = self._rotator_offset_config()
+        measured = None if cfg is None else round((cfg + theta) % 360.0, 2)
+        cal.extra = {
+            **(cal.extra or {}),
+            "skypa_live": (live.extra or {}).get("skypa"),
+            "rotation_vs_live_deg": round(theta, 2),
+            "rotator_offset_config": cfg,
+            "rotator_offset_measured": measured,
+        }
+        log.warning(
+            "calibrate: the measured mount calibration is %+.2f deg from the live sky PA's:"
+            " rotator_offset %s measured (configured %s)",
+            theta,
+            measured,
+            cfg,
+        )
+
+    def _rotator_offset_config(self) -> float | None:
+        sp = self.config.sky_pa or {}
+        v = sp.get("rotator_offset")
+        return None if v is None else float(v)
+
+    def rotation_report(self) -> dict[str, Any]:
+        """The sky-PA check's status, with the configured rotator offset and
+        the one the last acquisition measured (live sky PA: a pixel-space
+        rotation theta is the sky PA's error, so offset + theta), and the
+        last record's age."""
+        out = self.guider.rotation_status()
+        cfg_off = self._rotator_offset_config()
+        last = out.get("last_measured")
+        out["rotator_offset_config"] = cfg_off
+        out["rotator_offset_measured"] = (
+            None
+            if cfg_off is None or not last
+            else round((cfg_off + last["theta_vs_config_deg"]) % 360.0, 2)
+        )
+        age = None
+        if last and last.get("utc"):
+            with contextlib.suppress(ValueError):
+                when = datetime.fromisoformat(last["utc"])
+                age = round((datetime.now(UTC) - when).total_seconds() / 86400.0, 3)
+        out["age_days"] = age
+        return out
+
     async def start(self) -> GuiderService:
         p = self.parts
         await p.camera.open()
@@ -524,6 +643,8 @@ class GuiderService:
             if dev is not None:
                 await dev.open()
         await self._start_sky_pa()
+        self._load_rotation()
+        self.guider.rotation.changed = self._save_rotation
         self._server = await asyncio.start_server(self._connection, self.host, self.port)
         self.port = self._server.sockets[0].getsockname()[1]
         if self.flux_reporter is not None:
@@ -600,6 +721,7 @@ class GuiderService:
             and _separation_arcsec(v["ra"], v["dec"], *self._offset_at) <= OFFSET_SAME_POINTING
         ):
             log.info("pointing_offset: already on at this pointing")
+            _note_offset(g, po)
             return
         east, north = altaz_offset_to_en(v["ha"], v["dec"], v["lat"], float(po[0]), float(po[1]))
         step = float(getattr(g.mount, "max_offset", 0) or 0) or max(abs(east), abs(north), 1.0)
@@ -614,6 +736,7 @@ class GuiderService:
         )
         for _ in range(n):
             await g.mount.move_by(east / n, north / n)
+        _note_offset(g, po)
         await asyncio.sleep(float(sp.get("pointing_offset_settle", 3.0)))
         try:
             v = await self.sky_pa.read()
@@ -708,10 +831,12 @@ class GuiderService:
         s["scope"] = self.config.scope
         s["port"] = self.config.port
         s["busy"] = self._busy
+        s["rotation"] = self.rotation_report()
         if self._sky is not None:
             s["sim_sky"] = self.sim_sky
         s["flux_report"] = None if self.flux_reporter is None else self.flux_reporter.status()
         s["guide_log"] = None if self.guide_log is None else self.guide_log.status()
+        s["fiber_focus"] = self._fiber_focus_state
         s["calibrations"] = {
             "tiptilt": None if self.guider.tt_cal is None else self.guider.tt_cal.as_json(),
             "mount": None if self.guider.mount_cal is None else self.guider.mount_cal.as_json(),
@@ -771,9 +896,9 @@ class GuiderService:
                 self._refuse_if_busy()
                 if g.running:
                     raise _HTTPError(409, "already guiding")
-                if "target" in args:
+                if "target" in args:  # the fiber pixel (plus fiber_offset)
                     x, y = (float(v) for v in args["target"])
-                    g.set_target(x, y)
+                    g.set_fiber(x, y)
                 if "mode" in args:
                     g.set_mode(str(args["mode"]))
                 # The target's exposure (acquisition_config.exposure_time,
@@ -787,6 +912,15 @@ class GuiderService:
                 if "dec" in args and g.mount is not None:
                     g.mount.dec_deg = float(args["dec"])
                 g.clear_offset()
+                # For this start's pointing sample (measured, never applied).
+                g.acq_context = {
+                    "port": self.config.port,
+                    "target_radec": None
+                    if args.get("target_radec") is None
+                    else [float(v) for v in args["target_radec"]],
+                    "pointing_offset_altaz": None,
+                    "rotator_offset": (self.config.sky_pa or {}).get("rotator_offset"),
+                }
                 if (self.config.sky_pa or {}).get("pointing_offset"):
                     # In the run, not here: the moves outlast the client's
                     # /start timeout (onsky 2026-12-11).
@@ -808,9 +942,29 @@ class GuiderService:
             if parts == ["target"]:
                 g.set_target(float(args["x"]), float(args["y"]))
                 return 200, {"target": list(g.config.target or ())}
+            if parts == ["fiber_offset"]:
+                # Where the star sits relative to the fiber pixel (FAU px);
+                # works while guiding (docs/guider.md, "Fiber offsets").
+                return 200, g.set_fiber_offset(float(args["dx"]), float(args["dy"]))
+            if parts == ["focus_offset"]:
+                # The FAU focuser to the last autofocus's best focus plus
+                # ``offset`` steps (the fiber-focus sweep); works while
+                # guiding: the guide star blurs, the loop keeps it.
+                self._refuse_if_busy()
+                async with self._hold("focus_offset"):
+                    return 200, await self.focus_offset(float(args["offset"]))
             if parts == ["gains"]:
                 g.set_gains({k: (None if v is None else float(v)) for k, v in args.items()})
                 return 200, {"gains": g.controller.gains.as_json()}
+            if parts == ["rotation", "homed"]:
+                # The sequencer homed the rotator: check the next acquisition.
+                g.rotator_homed()
+                return 200, {"rotation": self.rotation_report()}
+            if parts == ["rotation", "override"]:
+                # The operator: {"theta_deg": x} or {"clear": true}.
+                theta = None if args.get("clear") else float(args["theta_deg"])
+                g.rotation.set_override(theta, str(args.get("reason") or "operator"))
+                return 200, {"rotation": self.rotation_report()}
             if parts == ["roi"]:
                 g.set_roi_size(int(args["size"]))
                 return 200, {"roi_size": g.config.roi_size}
@@ -896,6 +1050,7 @@ class GuiderService:
             log.info("autofocus %s %s", what, json.dumps(detail, default=str)[:300])
 
         method = str(args.get("method") or spec.get("method", "vcurve"))
+        fiber_offset = self._focus_offset()  # a bad value refused before focusing
         # The star must be in the field before focusing on it (onsky
         # 2026-12-11: T2's first FAU autofocus ran 6' off, "0 usable points").
         await self._apply_pointing_offset()
@@ -933,8 +1088,105 @@ class GuiderService:
                 "start",
             )
         }
+        if res.success and res.focus is not None and math.isfinite(float(res.focus)):
+            # The guider's best focus stays the model's zero point (the
+            # store has it); the spectrum wants the fiber's focus: best plus
+            # ``fiber_focus_offset`` (docs/autofocus.md, "Fiber focus offset").
+            out.update(await self._fiber_focus(af, cfg, float(res.focus), fiber_offset))
         out["wall"] = round(time.monotonic() - t0, 1)
         return out
+
+    def _focus_offset(self) -> float:
+        """The configured fiber focus offset (focuser steps, default 0)."""
+        v = float((self.config.autofocus or {}).get("fiber_focus_offset", 0) or 0)
+        if not math.isfinite(v):
+            raise ValueError(f"fiber_focus_offset {v!r}: not finite")
+        return v
+
+    async def _fiber_focus(
+        self, af: Any, cfg: Any, best: float, offset: float, always: bool = False
+    ) -> dict[str, Any]:
+        """Move the focuser to ``best + offset`` (clamped to its travel, with
+        a warning) and remember it; the record for the result and status."""
+        want = best + offset
+        if offset == 0 and not always:
+            lo = hi = target = want  # nothing to move: the focus is where it was left
+        else:
+            lo, hi = await af._bounds()
+            target = float(min(max(want, lo), hi))
+        clamped = target != want
+        if clamped:
+            log.warning(
+                "guider %s: fiber focus %g + %g = %g outside the focuser's travel"
+                " [%g, %g]: clamped to %g",
+                self.config.scope,
+                best,
+                offset,
+                want,
+                lo,
+                hi,
+                target,
+            )
+        rec: dict[str, Any] = {
+            "fiber_focus_best": best,
+            "fiber_focus_offset": offset,
+            "fiber_focus_offset_mm": round(offset * cfg.optics.um_per_step / 1000.0, 4),
+            "fiber_focus_clamped": clamped,
+        }
+        if offset != 0 or clamped or always:
+            try:
+                await af.move(target)
+            except Exception as exc:  # stays at best focus: still a focus
+                log.warning("guider %s: fiber focus move to %g: %r", self.config.scope, target, exc)
+                rec["fiber_focus_error"] = repr(exc)
+                try:
+                    target = float(await af.focuser.get("Position"))
+                except Exception:
+                    target = math.nan
+        rec["focuser_position"] = round(target) if math.isfinite(target) else None
+        self._fiber_focus_state = dict(rec)
+        return rec
+
+    async def focus_offset(self, offset: float) -> dict[str, Any]:
+        """The focuser to the last best focus plus ``offset`` steps (the
+        fiber-focus sweep). Without a best focus from this service's
+        autofocus, from the focuser's position now (``base: "position"``)."""
+        from robofast.alpaca_client import AlpacaDevice
+        from robofast.autofocus import Autofocus, AutofocusConfig, FocusStore
+        from robofast.config import device_address
+
+        if not self.config.autofocus:
+            raise _HTTPError(409, "no autofocus config")
+        if not math.isfinite(offset):
+            raise ValueError("offset: not finite")
+        spec = dict(self.config.autofocus)
+        if self._af_focuser is None:
+            address, number = device_address(str(spec["focuser"]))
+            dev = AlpacaDevice(address, "focuser", number)
+            await dev.connect(timeout=30)
+            self._af_focuser = dev
+        cfg = AutofocusConfig.from_dict(dict(spec.get("config", {})))
+
+        async def no_exposures(t: float) -> np.ndarray:
+            raise RuntimeError("focus_offset takes no exposures")
+
+        focuser = _Timeouts(self._af_focuser, 30.0)
+        af = Autofocus(
+            self.config.scope,
+            cfg,
+            focuser,
+            exposer=no_exposures,
+            store=FocusStore(spec.get("store")),
+            key=FocusStore.key(self.config.scope, self.config.port, None),
+        )
+        prev = self._fiber_focus_state
+        if prev is not None and prev.get("fiber_focus_best") is not None:
+            best, base = float(prev["fiber_focus_best"]), "autofocus"
+        else:
+            best, base = float(await focuser.get("Position")), "position"
+        rec = await self._fiber_focus(af, cfg, best, float(offset), always=True)
+        log.info("guider %s: fiber focus offset %s", self.config.scope, rec)
+        return {**rec, "base": base}
 
     def _point_sky(self, ra: float, dec: float) -> None:
         """The simulated sky's star field around the target (``sim.sky``).
@@ -1155,12 +1407,29 @@ class GuiderService:
             if not m.valid:
                 raise GuiderError(f"no star to calibrate on: {m.reason}")
             centre = (m.x, m.y)
+        if "step" in args:
+            step = float(args["step"])
+        elif which == "mount" and c.plate_scale:
+            # As large as stays on the chip: 75% of the way to the nearest
+            # edge along the diagonal step (legacy cdk700.calibrateRotator:
+            # 75% of the distance to the frame edge). A 10" jog (~38 px)
+            # measured the angle to only ~2-3 deg.
+            w, h = g.camera.sensor
+            edge = min(centre[0], centre[1], w - centre[0], h - centre[1]) - 40.0
+            px = max(20.0, 0.75 * edge / math.sqrt(2.0))
+            step = px * float(c.plate_scale)
+            cap = getattr(dev, "max_offset", None)
+            if cap:
+                step = min(step, 0.45 * float(cap))  # moves go +step -> -step
+            size = max(size, int(2 * math.sqrt(2.0) * step / float(c.plate_scale) + 80))
+        else:
+            raise _HTTPError(400, "calibrate: give a step (no plate scale to choose one)")
         roi = ROI.centred(centre[0], centre[1], size, g.camera.sensor)
         cal = await calib.measure(
             g.camera,
             WindowedCOM(),
             dev,
-            step=float(args["step"]),
+            step=step,
             exposure=_positive(args.get("exposure", c.exposure * 5), 60.0),
             roi=roi,
             frames=int(args.get("frames", 10)),
@@ -1169,10 +1438,13 @@ class GuiderService:
             clock=self.clock,
             gain=c.gain,
         )
+        if which == "mount" and self.sky_pa is not None:
+            await self._report_rotator_offset(cal)
         if which == "tiptilt":
             g.tt_cal = cal
         else:
             g.mount_cal = cal
+            g.reset_rotation()  # measured just now: nothing left to correct
         if self.store is not None:
             path = self.store.save(cal)
             log.info("calibration of %s saved to %s", dev.name, path)
@@ -1347,6 +1619,14 @@ class GuiderRemote:
         }
         return await self._call("POST", "/autofocus", body, timeout=timeout)
 
+    async def focus_offset(self, offset: float, timeout: float = 120.0) -> dict[str, Any]:
+        """The FAU focuser to the last best focus plus ``offset`` steps."""
+        return await self._call("POST", "/focus_offset", {"offset": offset}, timeout=timeout)
+
+    async def fiber_offset(self, dx: float, dy: float) -> dict[str, Any]:
+        """The guide setpoint to the fiber pixel plus ``(dx, dy)`` FAU px."""
+        return await self._call("POST", "/fiber_offset", {"dx": dx, "dy": dy})
+
     async def start(self, **params: Any) -> dict[str, Any]:
         await self._call("POST", "/start", params)
         self.started = True
@@ -1378,15 +1658,21 @@ class GuiderRemote:
             if asyncio.get_running_loop().time() > deadline:
                 await self.stop("acquisition timed out")
                 cls = AcquisitionFailed if st["state"] == "acquiring" else GuiderError
+                # An acquisition still running has no reason yet: its progress.
+                what = st.get("reason") or st.get("progress") or "no progress reported"
                 raise cls(
                     f"guider {self.scope}: not guiding after {self.acquire_timeout} s"
-                    f" ({st['state']}: {st.get('reason')})"
+                    f" ({st['state']}: {what})"
                 )
             await asyncio.sleep(0.2)
         self._publish(st)
         if self.registry is not None:
             self._poll = asyncio.create_task(self._poll_loop(), name=f"guider-poll-{self.scope}")
         return st
+
+    async def rotator_homed(self) -> dict[str, Any]:
+        """Tell the guider its rotator was homed (docs/guider.md, "Rotation")."""
+        return await self._call("POST", "/rotation/homed", {})
 
     async def reconnect(self) -> dict[str, Any]:
         """Close and open the guide camera again (``POST /reconnect``; the

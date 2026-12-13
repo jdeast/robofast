@@ -191,6 +191,15 @@ sky.
 The mount is calibrated the same way (its units are arcseconds of offset).
 Its matrix depends on the port and, without a derotator, on the field
 rotation: calibrate per port, and recalibrate if the rotator angle changes.
+Without a `step`, the mount jogs large, as legacy's
+`cdk700.calibrateRotator` did (75% of the way to the frame edge): the
+step is 0.75 of the distance from the target to the chip edge, over
+sqrt(2) for the diagonals, capped at 0.45 of the mount's `max_offset`
+(the pattern moves from +step to -step), and the window grows to match.
+With a sky PA configured, the result also reports
+`rotation_vs_live_deg` and `rotator_offset_measured` (legacy's
+`rotatoroffset = skypa - parang + rotpos`) in the log and in
+`extra`; robofast does not write it into the config.
 
 ## Fiber acquisition
 
@@ -206,7 +215,94 @@ rotation: calibrate per port, and recalibrate if the rotator angle changes.
    pixels: offset the mount through its calibration, wait `coarse_settle`,
    repeat (up to `coarse_iterations`). A distance that grows is the legacy
    "acquisition not converging" alarm (usually a wrong mount calibration
-   or rotator angle) and fails the attempt.
+   or rotator angle) and fails the attempt. While it acquires, the status's
+   `progress` says which step it is on and how far the star is (the
+   `reason` stays empty until the attempt ends; the sequencer's acquire
+   timeout reports `progress`).
+
+   **Sky-PA check** (JDE 2026-12-11: the sky PA is a constant, not
+   something to learn): every coarse move predicts where the star goes;
+   where it actually went gives a similarity (rotation and scale, in
+   pixel space, so a mirrored field's parity is untouched). Each
+   acquisition combines its moves, weighting each by its size squared,
+   into one estimate `theta_deg` with a sigma (the larger of the formal
+   error, from `rotation_jitter_px` centroid jitter, and the scatter).
+   Only a move of at least `rotation_min_motion` pixels counts, a frame
+   with no star breaks the pairing, and a scale outside
+   `rotation_scale_range` is rejected (probably another star). With a
+   live sky PA, the pixel-space theta is the sky PA's error, so the
+   measured `rotator_offset` is the configured one + theta.
+
+   The estimate is measured, logged and recorded, never applied by
+   default. Every acquisition's log line says it ("sky PA check");
+   one that is significant (|theta| > `rotation_alarm`, legacy's 5 deg,
+   and > `rotation_sigmas` (3) sigma) raises `skypa_mismatch` at once,
+   with telescope, port, measured and configured angle, sigma and rotator
+   position. It is in the guider status (`rotation.last`) and on the
+   spectrum: sidecar `acquisition.rotation`, FITS `ACQDPA` / `ACQDPAER`
+   (measured error and sigma, deg), `ACQSKYPA` (measured sky PA) and
+   `ACQPAMIS` (significant). The recovery ladder is unchanged.
+
+   **Rescue** (`rotation_learn`, on by default): only when the current
+   acquisition is visibly failing (a move left more than
+   `rotation_rescue_ratio` of the distance, or went the wrong way) is the
+   estimate applied, to the rest of that acquisition and to its mount
+   guiding (alarm `rotation_rescue`). It is dropped when the next
+   acquisition begins.
+   Regression (onsky 2026-12-11): T4's rotator drifted ~8 deg/h from its
+   reported position, the live sky PA (legacy's formula, right in itself)
+   was 42-55 deg off by morning, and every acquisition spiralled until it
+   timed out; one move now rescues it, and the mismatch is reported.
+
+   **Evidence and rotator home** (the home search is fragile): `rotation_evidence_n`
+   (3) significant acquisitions in a row that agree (within max(5 deg,
+   3 sigma)) and whose mean is over 3 of its errors are evidence of a
+   rotator that has lost its position: alarm `rotator_drift`, status
+   `rotation.evidence`. With the sequencer's `rotator_home` (default off)
+   and the PWI server's `allow_rotator_home` (default off), that telescope
+   is parked between targets and its spectrum port's rotator homed
+   (`Action RotatorFindHome`: PWI2 `rotatorN derotatestop`, then
+   `findhome`; only while parked; bounded by `rotator_home_timeout`). At
+   most once a night per telescope (night state `rotator_home`, across
+   sequencer runs), never retried, never at startup, never a ladder rung.
+   A position-loss event is not a trigger: robofast cannot detect one
+   reliably.
+
+   **No homing loops, ever** (JDE 2026-12-11). After a home (`POST
+   /rotation/homed`) the next acquisition verifies it. If the home fails
+   (`rotator_home_failed`), or the next acquisition still disagrees
+   (`skypa_offset_changed`: the FAU moved or the formula is wrong;
+   recalibrate `rotator_offset`), or the evidence comes back before a home
+   was verified (`rotator_home_unverified`, e.g. a guider restart lost the
+   check), or a home was started and never finished
+   (`rotator_home_interrupted`), the sequencer raises an alarm-level
+   event and disables automatic homing for that telescope until a person
+   re-enables it. The disable is kept in the file of
+   `robofast.rotator_home_guard` (`rotator_home_state`, default
+   `<night state>.rotator-home.json`), which outlives restarts and nights;
+   without that file the sequencer never homes. The sequencer status
+   shows it per telescope (`rotator_home`: `disabled` with reason, alarm
+   and time; `in_progress`; `pending_verify`). Re-enable (logged, with
+   operator and reason): `python -m robofast.console.hold CONTROL_DIR
+   enable_rotator_home t4 --operator NAME --reason TEXT`, or
+   `python -m robofast.rotator_home_guard FILE enable t4 --operator NAME
+   --reason TEXT`. While disabled the guider still measures every
+   acquisition, raises `skypa_mismatch` and rescues a failing one; only
+   the home is off.
+
+   On `skypa_offset_changed` the guider also makes the measured value an
+   operator-visible override (status `rotation.override`), applied to
+   every acquisition until cleared. The configured `sky_pa.rotator_offset` is never
+   overwritten. `POST /rotation/override` takes `{"theta_deg": x}` or
+   `{"clear": true}`; a new measured mount calibration clears it.
+
+   The record is kept per telescope and port in
+   `<calibration_dir>/rotation__<port>.json` (the last 50 acquisitions and
+   the override, with times); an override older than
+   `rotation_max_age_days` (default 7) is ignored at start. `GET /status`
+   `rotation` shows `rotator_offset_config`, `rotator_offset_measured`,
+   `age_days`, the records and the evidence. This is the per-acquisition
+   version of legacy's `cdk700.calibrateRotator` (below).
 3. **Guide**: the fine loop in a `roi_size` window around the target. The
    annulus centroider learns the seeing FWHM from stars measured clear of
    the hole during acquisition (or takes `guide.fwhm`).
@@ -311,6 +407,36 @@ On T4's FAU (2026-12-11, HR 179, 2 s exposures, started 900 steps out):
 calibrate (17 points) 24397 +- 38 in 279 s; vcurve 24436 +- 153 in 75 s
 (3 exposures); donut 24273 +- 287 in 62 s (2 exposures).
 
+### Fiber offsets
+
+The guide camera's best focus and the fiber pixel need not be where the
+fiber takes the most light. Two settings correct for that (JDE
+2026-12-11); both default to zero, which changes nothing:
+
+- **`autofocus.fiber_focus_offset`** (focuser steps; at MINERVA's
+  `um_per_step` 1.0, um): after every successful FAU autofocus the focuser
+  goes to best focus plus the offset, clamped to the focuser's travel
+  (`min_position`, `max_position`, else `MaxStep`) with a warning. The
+  FocusStore and the temperature model keep the guider's best focus.
+  `POST /focus_offset {"offset": steps}` moves to the last best focus plus
+  `offset` (not cumulative; from the position now if this service has not
+  focused yet). `docs/autofocus.md`, "Fiber focus offset".
+- **`guide.fiber_offset`** `[dx, dy]` (FAU pixels, at most 50 each): the
+  guide setpoint is the fiber pixel (the configured `target`, the located
+  fiber, or `POST /start`'s `target`) plus the offset; offset guiding
+  measures its setpoint from that point. `POST /fiber_offset {"dx",
+  "dy"}` changes it, also while guiding (the setpoint moves, the
+  controller keeps its state). `POST /target` still sets the raw setpoint.
+
+Recorded: `GET /status` has `fiber_nominal`, `fiber_offset`, `plate_scale`
+and `fiber_focus` (best focus, offset in steps and mm, focuser position,
+whether it was clamped); the sequencer's `fau_autofocus` event has the
+offset and the focuser position; the spectrum sidecar's `guide.<tel>` has
+`fiber_nominal`, `fiber_offset` and `fiber_focus`; the KiwiSpec header has
+`XFIBERn`/`YFIBERn` (the fiber pixel), `XFIBOFFn`/`YFIBOFFn` (the offset)
+and `DEFOCUSn` (the focus offset, mm). To measure them on the sky:
+`docs/fiber_sweep.md`.
+
 ## Offloading
 
 The `Offloader` watches the tip/tilt's mean position over `window` seconds
@@ -391,7 +517,8 @@ built-in `robofast.devices` plug-in. In short:
 - `POST /start` (`target`, `mode`, `exposure`, `dec`; `offset_guide` to
   guide on an offset star: `docs/offset_guiding.md`), `/stop`, `/mode`
   (`closed`, or `open`: measure only, for commissioning), `/target` (moves
-  the setpoint, keeps the controller's state), `/gains`, `/roi`,
+  the setpoint, keeps the controller's state), `/fiber_offset` and
+  `/focus_offset` ("Fiber offsets"), `/gains`, `/roi`,
   `/exposure`, `/locate`, `/calibrate`;
 - `POST /reconnect`: stop guiding if it is, close the guide camera and open
   it again (state `idle`; 503 if it does not open): the recovery ladder's
@@ -416,8 +543,24 @@ headers of the frames taken meanwhile (stale values are marked as such).
 
 **Alarms**: `star_lost`, `tiptilt_limit`, `residual_high`
 (`residual_alarm` px rms), `offset_high` (`offset_alarm` arcsec, above),
-`acquisition_failed`, `not_converging`,
+`acquisition_failed`, `not_converging`, `device_blip` (a transient
+device error being ridden through, below),
 `device_error`; repeats within `alarm_repeat` seconds are counted.
+
+**Riding through a blip** (`device_grace`, default 60 s; `device_retry`,
+2 s; 0 turns it off). A camera, tip/tilt or mount that stops answering for
+a moment no longer fails the loop: a *transient* error (a timeout or a
+transport error, or a device server's 0x502 "my device timed out":
+`robofast.transient`) raises `device_blip`, leaves the state as it was
+(`guiding`, or `acquiring`) and retries the frame (or the acquisition)
+every `device_retry` s; a star lost meanwhile is reacquired as usual. Only
+once the errors have lasted `device_grace` s does the loop fail
+(`device_error`, `failed`), and a definite error (a driver fault, a
+refusal) still fails it at once. An outage ends only on a whole guide step
+(frame and correction), so a camera that answers does not hide a mount
+that does not. MINERVA 2026-12-11 04:54 MST: a ~30 s network blip timed
+out T2's mount offset and T4's camera `ImageReady`, failed both guiders and
+dropped both telescopes from their spectra (T4's 23 minutes into 30).
 
 **Redis (optional, off by default)**: `"redis": {"host", "port",
 "channel"}` publishes each telemetry summary in tres-guider's

@@ -412,6 +412,21 @@ with `-` for any):
 Also in the entry: `model` (above), `store` (the JSON file, relative to
 the config file) and `overrides`.
 
+### Fiber focus offset
+
+On a fiber-fed port the guide camera's best focus need not be the fiber's.
+The guider's `autofocus` section (not `AutofocusConfig`) takes
+`fiber_focus_offset` (focuser steps, default 0): after each successful FAU
+autofocus the focuser moves on to best focus plus the offset, from the
+configured side (backlash as for any move), clamped to the travel with a
+warning. The result and the FocusStore keep the best focus, so the
+temperature model's zero point stays the guide camera's; the result adds
+`fiber_focus_offset`, `fiber_focus_offset_mm` (offset x `um_per_step` /
+1000), `focuser_position` and `fiber_focus_clamped`. A failed autofocus
+gets no offset. The KiwiSpec header's `DEFOCUSn` carries it in mm.
+Measured with the fiber-focus sweep (`docs/fiber_sweep.md`); details in
+`docs/guider.md`, "Fiber offsets".
+
 ## 9. Accuracy: simulation and the sky
 
 Tests: `tests/core/test_autofocus.py`, `test_autofocus_sequencer.py`,

@@ -125,10 +125,15 @@ class Sample:
     mount_dec: float
     true_ra: float
     true_dec: float
-    #: ``"run"`` (a pointing run), ``"frame"`` (a solved light frame).
+    #: ``"run"`` (a pointing run), ``"frame"`` (a solved light frame),
+    #: ``"acquisition"`` (a guider acquisition: recorded, never fitted by
+    #: default; :mod:`robofast.acqpointing`).
     source: str = "frame"
     rms: float | None = None
     n_matched: int | None = None
+    #: Whatever else the measurement knows (an acquisition's pixels, sky PA,
+    #: rotator angle); None for the others.
+    extra: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1042,7 +1047,12 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--latitude", type=float, required=True)
     b.add_argument("--mount", default="equatorial")
     b.add_argument("--since", default=None, help="ISO time: only samples from then on")
-    b.add_argument("--source", action="append", help="run and/or frame (default both)")
+    b.add_argument(
+        "--source",
+        action="append",
+        help="run, frame and/or acquisition (default run and frame: acquisition "
+        "samples are the fiber's, see robofast.acqpointing)",
+    )
     b.add_argument("--terms", default=None, help="comma-separated: fix the terms")
     b.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("show", help="print the current model and its history")
@@ -1058,7 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if hist else 1
     log_ = SampleLog(root / "samples")
     since = _parse_time(a.since) if a.since else None
-    samples = log_.read(a.telescope, a.port, since=since, sources=a.source)
+    samples = log_.read(a.telescope, a.port, since=since, sources=a.source or ["run", "frame"])
     built = build(
         samples,
         mount=a.mount,

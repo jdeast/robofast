@@ -12,6 +12,11 @@
    ``coarse_iterations`` times. A distance that grows instead of shrinking
    is the legacy "acquisition not converging" alarm (usually a wrong
    calibration or rotator angle) and fails the acquisition.
+
+   **Rotation.** Each move also measures the camera's angle to the sky
+   (:mod:`robofast.guider.rotation`): logged and checked against the
+   configured angle every acquisition, applied only to rescue an
+   acquisition that is visibly failing (that acquisition and its guiding).
 3. **Guide** (state ``guiding``). A ``roi_size`` window around the target,
    ``exposure`` seconds per frame: centroid, controller, calibration,
    tip/tilt move, as fast as the camera delivers. Every frame records the
@@ -65,6 +70,7 @@ alarms within ``alarm_repeat`` seconds are counted, not duplicated.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import math
 import statistics
@@ -93,6 +99,8 @@ from robofast.guider.calibration import Calibration
 from robofast.guider.centroid import WindowedCOM, find_stars, make_centroider
 from robofast.guider.controller import Controller, Gains
 from robofast.guider.offload import Offloader
+from robofast.guider.rotation import RotationMonitor
+from robofast.transient import is_transient
 
 log = logging.getLogger(__name__)
 
@@ -119,6 +127,27 @@ def _hot_pixel(data: np.ndarray, col: int, row: int, bkg: float, fraction: float
     return total > 0 and float(data[pr, pc]) - bkg > fraction * total
 
 
+#: The largest fiber offset accepted (FAU pixels, each axis): a sweep is a
+#: few pixels; anything this big is a typo, and would lose the star.
+MAX_FIBER_OFFSET = 50.0
+
+
+def _fiber_offset(v: Any) -> tuple[float, float]:
+    """``[dx, dy]`` FAU pixels, finite and within :data:`MAX_FIBER_OFFSET`."""
+    if v is None:
+        return (0.0, 0.0)
+    dx, dy = (float(a) for a in v)
+    if not (math.isfinite(dx) and math.isfinite(dy)):
+        raise ValueError(f"fiber_offset {v!r}: not finite")
+    if max(abs(dx), abs(dy)) > MAX_FIBER_OFFSET:
+        raise ValueError(f"fiber_offset {v!r}: over {MAX_FIBER_OFFSET} px")
+    return (dx, dy)
+
+
+def _plus(p: tuple[float, float], d: tuple[float, float]) -> tuple[float, float]:
+    return (float(p[0]) + d[0], float(p[1]) + d[1])
+
+
 @dataclass
 class GuideConfig:
     #: Guide exposure (s) and camera gain (None: leave it).
@@ -130,6 +159,10 @@ class GuideConfig:
     acq_roi: tuple[int, int, int, int] | None = None
     #: The target pixel (the fiber); None until located.
     target: tuple[float, float] | None = None
+    #: Where to put the star relative to the fiber pixel (``target``, or the
+    #: located fiber), FAU pixels ``[dx, dy]``: the guide setpoint is the
+    #: fiber pixel plus this (docs/guider.md, "Fiber offsets"). Default none.
+    fiber_offset: tuple[float, float] = (0.0, 0.0)
     fiber_radius: float = 3.0
     #: The guide star's FWHM (pixels) for the annulus centroider's fit until
     #: it has measured it on a star clear of the hole (None: unknown).
@@ -143,6 +176,25 @@ class GuideConfig:
     capture_radius: float = 8.0
     coarse_iterations: int = 6
     coarse_settle: float = 2.0
+    #: The sky-PA check of every acquisition (robofast.guider.rotation):
+    #: moves of at least ``rotation_min_motion`` px are measured (scale
+    #: within ``rotation_scale_range``, else probably another star); seeing
+    #: of ``rotation_jitter_px`` px sets each move's weight and the
+    #: uncertainty; a disagreement over ``rotation_alarm`` deg and
+    #: ``rotation_sigmas`` sigma is significant (``skypa_mismatch``);
+    #: ``rotation_evidence_n`` significant acquisitions in a row that agree
+    #: are evidence for a rotator home (``rotator_drift``); a move that left
+    #: more than ``rotation_rescue_ratio`` of the distance (or went the wrong
+    #: way) rescues that acquisition with the measured rotation.
+    #: ``rotation_learn`` false: measure and report only, never rescue.
+    rotation_learn: bool = True
+    rotation_min_motion: float = 20.0
+    rotation_scale_range: tuple[float, float] = (0.5, 2.0)
+    rotation_alarm: float = 5.0
+    rotation_sigmas: float = 3.0
+    rotation_jitter_px: float = 1.5
+    rotation_evidence_n: int = 3
+    rotation_rescue_ratio: float = 0.5
     #: Acquisition picks the star nearest the target ("nearest"), the
     #: brightest ("brightest"), or the one at the target's catalog position
     #: in a plate solve of the acquisition frame ("catalog":
@@ -164,6 +216,15 @@ class GuideConfig:
     lost_frames: int = 10
     lost_flux_fraction: float = 0.2
     max_reacquire: int = 3
+    #: Ride-through (MINERVA 2026-12-11 04:54 MST: a ~30 s network blip
+    #: failed all three guiders, and with them a 23 min spectrum): a
+    #: transient device error (a timeout or transport error, robofast.
+    #: transient) on the camera, tip/tilt or mount is retried every
+    #: ``device_retry`` s, the state left as it was, for up to
+    #: ``device_grace`` s from the first; then the loop fails as before. A
+    #: definite error still fails at once. 0: off.
+    device_grace: float = 60.0
+    device_retry: float = 2.0
     #: Telemetry window (frames), alarm threshold on the residual rms
     #: (pixels), and the tip/tilt range fraction that raises a limit alarm.
     window: int = 200
@@ -207,6 +268,7 @@ class GuideConfig:
         c = cls(**d)
         if c.target is not None:
             c.target = (float(c.target[0]), float(c.target[1]))
+        c.fiber_offset = _fiber_offset(c.fiber_offset)
         if c.acq_roi is not None:
             c.acq_roi = tuple(int(v) for v in c.acq_roi)  # type: ignore[assignment]
         if c.mode not in ("closed", "open"):
@@ -349,7 +411,12 @@ class Guider:
         self.registry = registry
         self.publisher = publisher
         self.controller = Controller(Gains.from_dict(config.gains))
+        #: The fiber pixel (configured, located or set), without
+        #: ``fiber_offset``: the setpoint is this plus the offset.
+        self.fiber_nominal: tuple[float, float] | None = config.target
+        config.fiber_offset = _fiber_offset(config.fiber_offset)
         if config.target is not None:
+            config.target = _plus(config.target, config.fiber_offset)
             self.controller.set_target(*config.target)
         self.state = "idle"
         self.reason = ""
@@ -370,6 +437,15 @@ class Guider:
         self.frames = 0
         self.reacquisitions = 0
         self.acquired_at: float | None = None
+        #: The pointing sample of this start (docs/pointing_model.md,
+        #: "Acquisition samples"): the first acquisition frame with a star,
+        #: measured and never applied. ``acq_context`` is what the caller
+        #: knows that the loop does not (target RA/Dec, port, a pointing
+        #: offset), copied into it.
+        self.acq_sample: dict[str, Any] | None = None
+        self.acq_context: dict[str, Any] = {}
+        self._sample_open = False
+        self._acq_started: float | None = None
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._last_publish = -math.inf
@@ -390,6 +466,9 @@ class Guider:
         #: Where the last acquisition frame put the target (None: unsolved).
         self.identified: tuple[float, float] | None = None
         self._why = ""
+        #: Since when (guider clock) transient device errors are being
+        #: ridden through (GuideConfig.device_grace); None: none.
+        self._outage_since: float | None = None
         #: Offset guiding (:meth:`set_offset`): the setpoint model, the
         #: fiber pixel it is measured from, clock time -> UTC, the last
         #: solution and when the setpoint is next recomputed.
@@ -397,6 +476,10 @@ class Guider:
         self._utc_at: Callable[[float], datetime] | None = None
         self.offset_info: dict[str, Any] | None = None
         self._offset_due = math.inf
+        #: The sky-PA check (module doc, "Rotation"), and what an acquisition
+        #: is doing (the reason stays empty until it ends).
+        self.rotation = RotationMonitor(self.config, self.alarm)
+        self.progress = ""
 
     # -- configuration --------------------------------------------------------------
 
@@ -407,7 +490,31 @@ class Guider:
 
     @property
     def fine_cal(self) -> Calibration | None:
-        return self.tt_cal if self.tiptilt is not None else self.mount_cal
+        if self.tiptilt is not None:
+            return self.tt_cal
+        return self._corrected(self.mount_cal)
+
+    # -- the sky-PA check -------------------------------------------------------------
+
+    def rotation_status(self) -> dict[str, Any]:
+        return self.rotation.status()
+
+    def reset_rotation(self) -> None:
+        """A newly measured mount calibration: nothing measured before applies."""
+        self.rotation.clear()
+
+    def rotator_homed(self) -> None:
+        """The rotator was homed: check the next acquisition's angle."""
+        self.rotation.homed()
+
+    def _corrected(self, cal: Calibration | None) -> Calibration | None:
+        """``cal`` with what the sky-PA check applies (a rescue, an
+        override): the star moves by ``C @ M @ d`` for a device move ``d``."""
+        z = self.rotation.correction()
+        if cal is None or z == 1:
+            return cal
+        c = np.array([[z.real, -z.imag], [z.imag, z.real]])
+        return dataclasses.replace(cal, matrix=(c @ cal.m).tolist())
 
     def _make_centroider(self) -> Any:
         c = self.config
@@ -433,6 +540,40 @@ class Guider:
         self._centroider = self._make_centroider()
         if self._roi is not None and not self._roi.contains(x, y, margin=4):
             self._roi = ROI.centred(x, y, self.config.roi_size, self.camera.sensor)
+
+    def set_fiber(self, x: float, y: float) -> None:
+        """The fiber pixel is (x, y): the setpoint becomes it plus
+        ``fiber_offset`` (offset guiding: the base of its setpoint)."""
+        self.fiber_nominal = (float(x), float(y))
+        self._apply_fiber_offset()
+
+    def set_fiber_offset(self, dx: float, dy: float) -> dict[str, Any]:
+        """Put the star ``(dx, dy)`` FAU pixels from the fiber pixel (works
+        while guiding: the setpoint moves, the controller is kept)."""
+        self.config.fiber_offset = _fiber_offset((dx, dy))
+        if self.fiber_nominal is None:
+            raise GuiderError("no fiber pixel: configure it or locate the fiber")
+        self._apply_fiber_offset()
+        return self.fiber_state()
+
+    def _apply_fiber_offset(self) -> None:
+        if self.fiber_nominal is None:
+            return
+        fiber = _plus(self.fiber_nominal, self.config.fiber_offset)
+        if self.offset is not None:
+            self.fiber = fiber
+            self._update_offset(force=True)
+        else:
+            self.set_target(*fiber)
+
+    def fiber_state(self) -> dict[str, Any]:
+        """The fiber pixel, the offset and the setpoint (status, sidecar)."""
+        c = self.config
+        return {
+            "fiber_nominal": list(self.fiber_nominal) if self.fiber_nominal else None,
+            "fiber_offset": list(c.fiber_offset),
+            "target": list(c.target) if c.target else None,
+        }
 
     # -- offset guiding ----------------------------------------------------------------
 
@@ -546,6 +687,9 @@ class Guider:
             raise GuiderError(f"{self.fine.name} is not calibrated")
         self._stop.clear()
         self.reacquisitions = 0
+        self.acq_sample = None
+        self._sample_open = True
+        self._acq_started = self.clock.now()
         self._set_state("acquiring", "starting")
         self._task = asyncio.create_task(self._run(), name=f"guider-{self.config.scope}")
 
@@ -597,7 +741,7 @@ class Guider:
         except Exception as exc:
             self._set_state("idle", f"fiber not located: {exc}")
             raise
-        self.set_target(m.x, m.y)
+        self.set_fiber(m.x, m.y)
         self._set_state("idle", f"fiber at {m.x:.2f}, {m.y:.2f}")
         return (m.x, m.y)
 
@@ -619,7 +763,13 @@ class Guider:
                     log.warning("guider %s: before acquiring: %r", self.config.scope, exc)
             attempts = 0
             while not self._stop.is_set():
-                star = await self._acquire()
+                try:
+                    star = await self._acquire()
+                except Exception as exc:
+                    if await self._ride_through(exc):
+                        continue  # acquire again, the attempt not counted
+                    raise
+                self._device_ok()
                 if self._stop.is_set():
                     return
                 if star is None:
@@ -645,6 +795,45 @@ class Guider:
             log.exception("guider %s", self.config.scope)
             self.alarm("device_error", f"{type(exc).__name__}: {exc}")
             self._set_state("failed", f"{type(exc).__name__}: {exc}")
+
+    async def _ride_through(self, exc: BaseException) -> bool:
+        """Whether to ride through ``exc`` (GuideConfig.device_grace): a
+        transient device error within the grace waits ``device_retry`` and
+        says True (try again); anything else, or the grace spent, False."""
+        c = self.config
+        if self._stop.is_set() or c.device_grace <= 0 or not is_transient(exc):
+            return False
+        now = self.clock.now()
+        if self._outage_since is None:
+            self._outage_since = now
+            log.warning(
+                "guider %s: %s: %s; riding through for up to %.0f s",
+                self.config.scope,
+                self.state,
+                f"{type(exc).__name__}: {exc}",
+                c.device_grace,
+            )
+            self.alarm("device_blip", f"{type(exc).__name__}: {exc}")
+        elif now - self._outage_since > c.device_grace:
+            log.warning(
+                "guider %s: device errors for %.0f s (grace %.0f s)",
+                self.config.scope,
+                now - self._outage_since,
+                c.device_grace,
+            )
+            return False
+        await self.clock.sleep(c.device_retry)
+        return not self._stop.is_set()
+
+    def _device_ok(self) -> None:
+        """The devices answer again (after :meth:`_ride_through`)."""
+        if self._outage_since is not None:
+            log.warning(
+                "guider %s: devices answer again after %.1f s",
+                self.config.scope,
+                self.clock.now() - self._outage_since,
+            )
+            self._outage_since = None
 
     def _select(self, frame: Frame, hint: tuple[float, float] | None = None) -> Measurement | None:
         c = self.config
@@ -711,6 +900,40 @@ class Guider:
         return None if best is None else best[1]
 
     async def _acquire(self) -> Measurement | None:
+        """One acquisition attempt, then its sky-PA check."""
+        self.rotation.begin()
+        try:
+            return await self._acquire_steps()
+        finally:
+            extra = (self.mount_cal.extra if self.mount_cal is not None else None) or {}
+            rec = self.rotation.end(
+                {
+                    "scope": self.config.scope,
+                    "port": None if self.mount_cal is None else self.mount_cal.port,
+                    "skypa": extra.get("skypa"),
+                    "parang": extra.get("parang"),
+                    "rotator": extra.get("rotator"),
+                }
+            )
+            if rec is not None:
+                log.info(
+                    "guider %s: sky PA check: %+.2f +- %.2f deg (%d moves, largest %.0f px,"
+                    " scale %.3f)%s%s%s",
+                    self.config.scope,
+                    rec["theta_deg"],
+                    rec["sigma_deg"],
+                    rec["moves"],
+                    rec["largest_move_px"],
+                    rec["scale"],
+                    f"; measured {rec['skypa_measured_deg']} vs configured"
+                    f" {rec['skypa_config_deg']} deg, rotator {rec.get('rotator')}"
+                    if "skypa_config_deg" in rec
+                    else "",
+                    " SIGNIFICANT" if rec["significant"] else "",
+                    " (rescued)" if rec["rescued"] else "",
+                )
+
+    async def _acquire_steps(self) -> Measurement | None:
         c = self.config
         assert c.target is not None
         self._set_state("acquiring")
@@ -718,6 +941,9 @@ class Guider:
         worse = 0
         exposure = c.acq_exposure
         retried = False
+        self.progress = "first frame"
+        #: The star before the last move and where that move should take it.
+        moved: tuple[Measurement, np.ndarray] | None = None
         for i in range(c.coarse_iterations + 1):
             if self._stop.is_set():
                 return None
@@ -750,15 +976,46 @@ class Guider:
                 m = self._select(frame, hint)
             if m is None:
                 self.reason = self._why
+                self.progress = f"step {i}: {self._why}"
+                moved = None  # the next star found is not known to be this one
                 await self.clock.sleep(0)
                 continue
             off = np.array(c.target) - np.array([m.x, m.y])
             dist = float(np.hypot(*off))
+            refreshed = False
+            if self._sample_open and self.acq_sample is None:
+                # The live sky PA for the sample (read only). Its failure
+                # here fails nothing: the move below reads it again, as before.
+                try:
+                    await self._refresh_mount_cal()
+                    refreshed = True
+                except Exception as exc:
+                    log.warning("guider %s: sample sky PA: %r", c.scope, exc)
+                self._take_sample(i, frame, exposure, m, off)
+            rescued = None
+            if moved is not None:
+                before, predicted = moved
+                used = self.rotation.step(
+                    complex(predicted[0], predicted[1]), complex(m.x - before.x, m.y - before.y)
+                )
+                if used and prev is not None and prev > 0:
+                    rescued = self.rotation.maybe_rescue(dist / prev, dist > prev)
+            moved = None
+            est = self.rotation.estimate()
+            self.progress = f"step {i}: star {dist:.1f} px from the target" + (
+                f" (sky PA {est['theta_deg']:+.1f} +- {est['sigma_deg']:.1f} deg"
+                f"{', rescued' if self.rotation.rescued else ''})"
+                if est
+                else ""
+            )
             if dist <= c.capture_radius:
                 self._ref_flux = None
                 self.acquired_at = self.clock.now()
+                self._close_sample(i)
                 return m
-            if prev is not None and dist > 0.8 * prev:
+            if rescued is not None:
+                worse = 0  # that move used the calibration it has just corrected
+            elif prev is not None and dist > 0.8 * prev:
                 # Twice no real progress, or once clearly the wrong way.
                 worse += 2 if dist > 1.5 * prev else 1
                 if worse >= 2:
@@ -773,16 +1030,91 @@ class Guider:
             if self.mount is None or self.mount_cal is None or c.mode != "closed":
                 self.reason = f"star {dist:.1f} px from the target and no calibrated mount"
                 return None
-            if self.mount_cal_source is not None:
-                live = await self.mount_cal_source()
-                if live is not None:
-                    self.mount_cal = live
-            move = self.mount_cal.to_device(off)
-            log.info("acquire %d: star %.1f px away; mount %.2f, %.2f", i, dist, move[0], move[1])
+            if not refreshed:
+                await self._refresh_mount_cal()
+            cal = self._corrected(self.mount_cal)
+            assert cal is not None
+            move = cal.to_device(off)
+            notes = self.mount_cal.notes if (self.mount_cal.notes or "").startswith("live") else ""
+            log.info(
+                "acquire %d: star at %.1f, %.1f, %.1f px away (dx %.1f, dy %.1f); %s;"
+                " mount %.2f, %.2f%s",
+                i,
+                m.x,
+                m.y,
+                dist,
+                off[0],
+                off[1],
+                f"sky PA {est['theta_deg']:+.1f} +- {est['sigma_deg']:.1f} deg"
+                f"{' (rescue applied)' if self.rotation.rescued else ''}"
+                if est
+                else "sky PA not measured yet",
+                move[0],
+                move[1],
+                f"; {notes}" if notes else "",
+            )
             await self.mount.move_by(float(move[0]), float(move[1]))
+            moved = (m, off)  # the move is meant to take the star onto the target
             await self.clock.sleep(c.coarse_settle)
         self.reason = self.reason or "did not converge"
         return None
+
+    async def _refresh_mount_cal(self) -> None:
+        if self.mount_cal_source is not None:
+            live = await self.mount_cal_source()
+            if live is not None:
+                self.mount_cal = live
+
+    def _take_sample(
+        self, i: int, frame: Frame, exposure: float, m: Measurement, off: np.ndarray
+    ) -> None:
+        """The pointing sample of this start: where the first acquisition
+        frame put the star, and the correction it called for. Measured
+        only: nothing here moves anything. Never raises."""
+        try:
+            c = self.config
+            cal = self.mount_cal
+            move = None if cal is None else [float(v) for v in cal.to_device(off)]
+            ps = c.plate_scale or (None if cal is None else cal.plate_scale)
+            centre = None
+            if c.acq_roi is None:
+                h, w = frame.data.shape
+                centre = [frame.roi.x + w / 2.0, frame.roi.y + h / 2.0]
+            extra = {} if cal is None else dict(getattr(cal, "extra", None) or {})
+            assert c.target is not None
+            self.acq_sample = {
+                "when": datetime.now(UTC).isoformat(timespec="seconds"),
+                "scope": c.scope,
+                "frame_index": i,
+                "exposure": float(exposure),
+                "star_px": [float(m.x), float(m.y)],
+                "target_px": [float(c.target[0]), float(c.target[1])],
+                "offset_px": [float(off[0]), float(off[1])],
+                "chip_centre_px": centre,
+                "roi": [frame.roi.x, frame.roi.y, frame.roi.width, frame.roi.height],
+                "flux": float(m.flux),
+                "plate_scale": ps,
+                # The mount move that puts the star on the target pixel, in
+                # the calibration's units (arcsec east, north with a live
+                # sky PA): the pointing correction this frame measured.
+                "correction": move,
+                "correction_units": None if cal is None else cal.units,
+                "sky_pa": {k: extra[k] for k in extra if isinstance(extra[k], int | float)} or None,
+                **self.acq_context,
+            }
+        except Exception as exc:  # a sample is never worth a failed acquisition
+            log.warning("guider %s: pointing sample not taken: %r", self.config.scope, exc)
+
+    def _close_sample(self, i: int) -> None:
+        if not self._sample_open:
+            return
+        self._sample_open = False
+        if self.acq_sample is None:
+            return
+        self.acq_sample["converged"] = True
+        self.acq_sample["iterations"] = i
+        if self._acq_started is not None:
+            self.acq_sample["seconds_to_capture"] = round(self.clock.now() - self._acq_started, 2)
 
     async def _guide(self, star: Measurement) -> str | None:
         """Guide until stopped (None) or the star is lost (the reason)."""
@@ -799,42 +1131,56 @@ class Guider:
         fine, cal = self.fine, self.fine_cal
         assert fine is not None
         while not self._stop.is_set():
-            if self.offset is not None:
-                self._update_offset()  # proper motion, refraction, field rotation
-            frame = await self.camera.expose(c.exposure, self._roi, c.gain)
-            self.frames += 1
-            m = self._centroider.measure(frame, guess)
-            why = self._check(m)
-            if why is not None:
-                bad += 1
-                self._record(frame, m, None, math.nan, valid=False)
-                if bad >= c.lost_frames:
-                    return why
-                continue
-            bad = 0
-            guess = (m.x, m.y)
-            dt = frame.t_end - last_t if last_t is not None else c.exposure
-            last_t = frame.t_end
-            u = np.zeros(2)
-            latency = processing = math.nan
-            cal = self.fine_cal  # the mount's may be refreshed (field rotation)
-            if c.mode == "closed" and cal is not None:
-                u = self.controller.update((m.x, m.y), dt)
-                d = cal.to_device(u)
-                res = await fine.move_by(float(d[0]), float(d[1]))
-                latency = res.t_sent - frame.t_end
-                if frame.t_ready is not None:
-                    processing = res.t_sent - frame.t_ready
-                if res.at_limit:
-                    clipped_pix = cal.to_pixels(res.clipped)
-                    self.controller.saturated((np.sign(clipped_pix[0]), np.sign(clipped_pix[1])))
-                    self.alarm("tiptilt_limit", f"{fine.name} at its range limit")
-                if self.offloader is not None and fine is self.tiptilt:
-                    self.offloader.record()
-                    await self.offloader.maybe_offload()
-            self._record(frame, m, u, latency, processing=processing)
-            self._check_alarms()
-            self._publish()
+            try:
+                if self.offset is not None:
+                    self._update_offset()  # proper motion, refraction, field rotation
+                frame = await self.camera.expose(c.exposure, self._roi, c.gain)
+                self.frames += 1
+                m = self._centroider.measure(frame, guess)
+                why = self._check(m)
+                if why is not None:
+                    bad += 1
+                    self._record(frame, m, None, math.nan, valid=False)
+                    self._device_ok()  # the camera answered; nothing else was due
+                    if bad >= c.lost_frames:
+                        return why
+                    continue
+                bad = 0
+                guess = (m.x, m.y)
+                dt = frame.t_end - last_t if last_t is not None else c.exposure
+                last_t = frame.t_end
+                u = np.zeros(2)
+                latency = processing = math.nan
+                cal = self.fine_cal  # the mount's may be refreshed (field rotation)
+                if c.mode == "closed" and cal is not None:
+                    u = self.controller.update((m.x, m.y), dt)
+                    d = cal.to_device(u)
+                    res = await fine.move_by(float(d[0]), float(d[1]))
+                    latency = res.t_sent - frame.t_end
+                    if frame.t_ready is not None:
+                        processing = res.t_sent - frame.t_ready
+                    if res.at_limit:
+                        clipped_pix = cal.to_pixels(res.clipped)
+                        self.controller.saturated(
+                            (np.sign(clipped_pix[0]), np.sign(clipped_pix[1]))
+                        )
+                        self.alarm("tiptilt_limit", f"{fine.name} at its range limit")
+                    if self.offloader is not None and fine is self.tiptilt:
+                        self.offloader.record()
+                        await self.offloader.maybe_offload()
+                self._record(frame, m, u, latency, processing=processing)
+                self._check_alarms()
+                self._publish()
+                # Only a whole step (frame and move) ends an outage: a camera
+                # that answers must not hide a mount that does not.
+                self._device_ok()
+            except Exception as exc:
+                # A camera, tip/tilt or mount that stops answering for a
+                # moment (GuideConfig.device_grace): try the frame again.
+                if await self._ride_through(exc):
+                    last_t = None  # no controller step across the outage
+                    continue
+                raise
         return None
 
     def _check(self, m: Measurement) -> str | None:
@@ -1021,11 +1367,16 @@ class Guider:
         return {
             "state": self.state,
             "reason": self.reason,
+            "progress": self.progress,
+            "rotation": self.rotation_status(),
             "acquisition": None if self.acquirer is None else self.acquirer.summary(),
             "mode": c.mode,
             "target": list(c.target) if c.target else None,
             "guide_mode": "offset" if self.offset is not None else "target",
             "fiber": list(self.fiber) if self.fiber else (list(c.target) if c.target else None),
+            "fiber_nominal": list(self.fiber_nominal) if self.fiber_nominal else None,
+            "fiber_offset": list(c.fiber_offset),
+            "plate_scale": c.plate_scale,
             "offset_guide": None
             if self.offset is None
             else {**self.offset.describe(), "now": self.offset_info},
@@ -1048,6 +1399,7 @@ class Guider:
             else {"name": self.mount.name, "offset_total": list(self.mount.position)},
             "offloads": 0 if self.offloader is None else self.offloader.count,
             "reacquisitions": self.reacquisitions,
+            "acquisition_sample": self.acq_sample,
             "telemetry": self.summary(),
             "alarms": [asdict(a) for a in self.alarms],
         }

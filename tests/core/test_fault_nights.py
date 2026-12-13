@@ -1048,6 +1048,102 @@ async def test_the_spectrograph_server_hangs_mid_night(make_rig, tmp_path):
     assert rig.cams[0].exposures_started + rig.cams[1].exposures_started > images
 
 
+async def test_a_network_blip_mid_spectrum(make_rig, tmp_path):
+    """MINERVA 2026-12-11 04:52-04:54 MST: a ~30 s network blip (every
+    service behind the old gateway's tunnels timed out) dropped every
+    telescope from its spectrum: T1 on one ``Tracking`` read (a PWI
+    server's 0x502 ReadTimeout), T2 and T4 on their guiders, failed by a
+    mount and a camera timeout. With every member dropped the spectrum was
+    aborted: T4's 23 minutes into 30, and T1+T2's HIP49973.
+
+    Here, at the shipped timings (``spectrum_grace`` 60 s), MINERVA's RV
+    night: 1 h in, while a spectrum exposes, both mounts and both guiders
+    stop answering for 20 s. Nobody drops and the spectrum completes. Later
+    a blip longer than the grace (120 s) drops both, once the grace has run
+    out, the spectrum is aborted as before, and spectra resume after it."""
+    from tests.core.test_rv_spectra import _guider_blip
+
+    forever = {"min_interval": 0}
+    born = time.monotonic()
+    rv = _rv_group("rv", priority=2.0)
+    rv["requests"][0].setdefault("extra_params", {}).update(cadence=forever, max_attempts=10**6)
+    plan = make(
+        [rv],
+        limits=_limits(),
+        instruments=KIWISPEC,
+        clock=lambda: MIDNIGHT + timedelta(seconds=(time.monotonic() - born) / 100.0),
+    )
+    rig = make_rig(safety=SHIPPED_SAFETY, seq=SHIPPED_SEQ, command_timeout=5.0, telescopes=2,
+                   plan=plan)  # fmt: skip
+    rig.dome._travel = TRAVEL
+    for tel in rig.tels:
+        tel._slew_time, tel._park_time = 30.0, 40.0
+    seqr = rig.sequencer
+    spec = seqr.spectrograph = OutageSpectrograph(rig.timeline)
+    seqr.spectra = SpectrumRecorder(tmp_path / "spectra", "minerva", MTHOPKINS, "kiwispec")
+    rig.guiders = []
+    for name in ("t1", "t2"):
+        rig.guiders.append(CloudyGuider(rig.timeline, name))
+        seqr.units[name].guider = rig.guiders[-1]
+    tl = rig.timeline
+
+    async def exposing(for_s: float) -> dict:
+        """The next science job, once it has exposed ``for_s`` seconds."""
+        while (job := spec.running()) is None:
+            await asyncio.sleep(1.0)
+        await asyncio.sleep(for_s)
+        assert spec.running() is job, "the spectrum ended early"
+        return job
+
+    async def blip(seconds: float) -> float:
+        t = time.monotonic()
+        until = [t + seconds]
+        for tel, g in zip(rig.tels, rig.guiders, strict=True):
+            tel.hang()
+            g.check = g.__class__.check.__get__(g)  # undo an earlier blip
+            _guider_blip(g, until)
+        await asyncio.sleep(seconds)
+        for tel in rig.tels:
+            tel.unhang()
+        return t
+
+    serve = asyncio.create_task(plan.serve())
+    await rig.start()
+    t0 = time.monotonic()
+    try:
+        await asyncio.sleep(3600.0)
+        assert rig.dome_open() and tl.events("spectrum_done", "seq")
+        job = await exposing(120.0)
+        t_blip = await blip(20.0)
+        while job["state"] == "running":
+            await asyncio.sleep(1.0)
+        t_end = time.monotonic()
+        assert job["state"] == "done", job
+        assert not [e for e in tl.events("spectrum_dropped", "seq") if e.t >= t_blip], (
+            f"dropped in a 20 s blip at {t_blip - t0:.0f}s"
+        )
+        assert {e.detail["telescope"] for e in tl.events("spectrum_blip", "seq")} == {"t1", "t2"}
+        # A blip longer than the grace drops the feed, as before.
+        job2 = await exposing(60.0)
+        t_blip2 = await blip(120.0)
+        while job2["state"] == "running":
+            await asyncio.sleep(1.0)
+        await asyncio.sleep(1800.0)
+    finally:
+        serve.cancel()
+    assert t_end > t_blip
+    assert job2["state"] == "aborted", job2
+    drops = [e for e in tl.events("spectrum_dropped", "seq") if e.t >= t_blip2]
+    assert {e.detail["telescope"] for e in drops} == {"t1", "t2"}
+    grace, check = SPEC.spectrum_grace, SPEC.spectrum_check_interval
+    for e in drops:
+        # Once the grace ran out: a check interval and a read timeout later at most.
+        assert grace <= e.t - t_blip2 <= grace + check + 5.0 + 1.0, (e.t - t_blip2, e.detail)
+    assert [e for e in tl.events("spectrum_done", "seq") if e.t > t_blip2 + 120.0], (
+        "no spectrum after the long blip"
+    )
+
+
 #: A site mode that never opens (MINERVA's ``hold``: the supervisor grants no
 #: lease, by design), the plan running as in ``robotic``.
 HOLD = {

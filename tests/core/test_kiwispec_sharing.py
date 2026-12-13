@@ -59,11 +59,19 @@ async def test_the_wait_is_bounded_and_answers_busy(sim):  # noqa: F811
         assert 0.25 < time.monotonic() - t0 < 1.5
         # The queue is bounded: with one waiting, the next is refused at once.
         slow = asyncio.create_task(KiwiSpecRemote(server.url, queue_wait=5).expose(kind="bias"))
-        await asyncio.sleep(0.1)
+        # Wait until it is really queued (a fixed 0.1 s sleep flaked under load).
+        async with httpx.AsyncClient(base_url=server.url, timeout=2) as c:
+            for _ in range(100):
+                if len((await c.get("/status")).json().get("queue", [])) == 1:
+                    break
+                await asyncio.sleep(0.02)
+        # Refused at once, not after waiting: a long queue_wait makes the two
+        # outcomes far apart, so load cannot blur them.
+        patient = KiwiSpecRemote(server.url, client="aqawan2", queue_wait=5.0)
         t0 = time.monotonic()
         with pytest.raises(KiwiSpecBusy):
-            await b.expose(kind="bias")
-        assert time.monotonic() - t0 < 0.25
+            await patient.expose(kind="bias")
+        assert time.monotonic() - t0 < 2.0
         assert (await slow)["state"] in ("queued", "running")
         assert await a.abort("test")
     finally:

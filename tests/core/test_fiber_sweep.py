@@ -1,0 +1,124 @@
+"""The fiber sweeps' tool (robofast.sites.minerva.fiber_sweep) against its fakes:
+the interleaved points, the JSONL log, the wind gate, and the return to
+zero offset whatever happens."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from robofast.sites.minerva import fiber_sweep as fs
+
+
+def rows(path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_points_interleave_the_zero_and_name_the_frames():
+    pts = fs.focus_points(list(fs.FOCUS_UM), 1.0)
+    assert [p["offset_steps"] for p in pts] == [0, 600, 0, 900, 0, 300, 0, 1200, 0]
+    assert [p["offset_steps"] for p in fs.focus_points([0, 600], 2.0)] == [0, 300]
+    xy = fs.xy_points([0.5], 0.25)
+    assert [(p["dx_px"], p["dy_px"]) for p in xy] == [
+        (0, 0), (2, 0), (0, 0), (-2, 0), (0, 0), (0, 2), (0, 0), (0, -2), (0, 0),
+    ]  # fmt: skip
+    assert len(fs.xy_points([0.5, 1.0], 0.265)) == 17
+    assert fs.object_name(pts[1]) == "fibfoc+0600" and fs.object_name(pts[0]) == "fibfoc+0000"
+    assert fs.object_name(xy[3]) == "fibxy-050+000"
+    for p in pts + xy:
+        assert all(c.isalnum() or c in "_+-" for c in fs.object_name(p))
+    with pytest.raises(ValueError):
+        fs.focus_points([0], 0.0)
+
+
+async def test_dry_run_focus_sweep_logs_every_point_and_ends_at_zero(tmp_path):
+    g, k, w = fs.FakeGuider(), fs.FakeKiwiSpec(), fs.FakeWeather(8.0)
+    log = tmp_path / "f.jsonl"
+    code = await fs.amain(["focus", "--telescope", "T1", "--log", str(log)], fakes=(g, k, w))
+    assert code == 0
+    r = rows(log)
+    points = [x for x in r if x.get("event") == "point"]
+    assert [p["offset_um"] for p in points] == [0, 600, 0, 900, 0, 300, 0, 1200, 0]
+    assert [p["focuser_position"] for p in points][:2] == [24400, 25000]
+    p = points[1]
+    assert p["object"] == "fibfoc+0600" and p["frame"].startswith("n20261211.fibfoc+0600.test")
+    assert p["wind_mph"] == 8.0 and p["gust_mph"] == 12.0
+    assert p["guide"]["all_guiding"] and p["guide"]["flux"] < points[0]["guide"]["flux"]
+    assert p["guide"]["residual_rms"] == 0.15 and p["guide"]["fwhm"] > 4.0
+    # One spectrum per point, this telescope alone, 60 s, with its snapshot.
+    assert len(k.frames) == 9 and all(f["telescopes"] == ["T1"] for f in k.frames)
+    assert k.frames[1]["exptime"] == 60.0 and k.frames[1]["kind"] == "science"
+    snap = k.frames[1]["header"]["telescopes"]["T1"]
+    assert snap["defocus_mm"] == 0.6 and snap["fiber_x"] == 949.3
+    assert g.calls[-1] == ("focus_offset", 0) and g.position == g.best
+    assert r[-2]["event"] == "zeroed" and r[-1] == {**r[-1], "event": "end", "done": 9}
+
+
+async def test_dry_run_xy_sweep_uses_the_guider_plate_scale(tmp_path):
+    g, k, w = fs.FakeGuider(), fs.FakeKiwiSpec(), fs.FakeWeather(5.0)
+    log = tmp_path / "xy.jsonl"
+    args = ["xy", "--telescope", "T1", "--log", str(log), "--xy-arcsec", "0.53"]
+    assert await fs.amain(args, fakes=(g, k, w)) == 0
+    points = [x for x in rows(log) if x.get("event") == "point"]
+    assert len(points) == 9 and points[1]["dx_px"] == 2.0 and points[1]["setpoint"][0] == 951.3
+    assert g.calls[-1] == ("fiber_offset", (0.0, 0.0)) and g.offset == (0.0, 0.0)
+
+
+async def test_the_wind_gate_refuses_to_start(tmp_path):
+    g, k, w = fs.FakeGuider(), fs.FakeKiwiSpec(), fs.FakeWeather(25.0)
+    log = tmp_path / "w.jsonl"
+    code = await fs.amain(["focus", "--telescope", "T1", "--log", str(log)], fakes=(g, k, w))
+    assert code == 3 and not k.frames
+    assert [x["event"] for x in rows(log)][:2] == ["start", "refused"]
+    # Unknown wind is too windy unless allowed.
+    w = fs.FakeWeather(None)
+    code = await fs.amain(["focus", "--telescope", "T1", "--log", str(log)], fakes=(g, k, w))
+    assert code == 3
+    w = fs.FakeWeather(None)
+    args = ["focus", "--telescope", "T1", "--log", str(log), "--allow-unknown-wind"]
+    assert await fs.amain(args, fakes=(g, k, w)) == 0
+
+
+async def test_the_wind_gate_pauses_then_goes_on_or_stops_at_zero(tmp_path):
+    # Calm at the start and the first point, a gust over the limit, calm again.
+    g, k, w = fs.FakeGuider(), fs.FakeKiwiSpec(), fs.FakeWeather([8, 8, 8, 30, 30, 8])
+    log = tmp_path / "p.jsonl"
+    args = ["focus", "--telescope", "T1", "--log", str(log), "--max-wind", "20"]
+    assert await fs.amain(args, fakes=(g, k, w)) == 0
+    ev = [x["event"] for x in rows(log)]
+    assert ev.count("wind_pause") == 2 and ev.count("point") == 9
+    # Windy for longer than --wind-wait: stop, back to zero, no more frames.
+    g, k, w = fs.FakeGuider(), fs.FakeKiwiSpec(), fs.FakeWeather([8, 8, 8, 30])
+    log = tmp_path / "s.jsonl"
+    code = await fs.amain([*args, "--log", str(log), "--wind-wait", "60"], fakes=(g, k, w))
+    r = rows(log)
+    assert code == 2 and len(k.frames) == 2
+    stop = next(x for x in r if x["event"] == "stopped")
+    assert "wind 30.0 mph" in stop["why"] and stop["done"] == 2
+    assert r[-1]["event"] == "zeroed" and g.position == g.best
+
+
+async def test_an_error_still_returns_to_zero(tmp_path):
+    class Lost(fs.FakeGuider):
+        async def status(self):
+            st = await super().status()
+            if self.position != self.best:
+                st["state"] = "lost"
+            return st
+
+    g, k, w = Lost(), fs.FakeKiwiSpec(), fs.FakeWeather(8.0)
+    log = tmp_path / "e.jsonl"
+    args = ["focus", "--telescope", "T1", "--log", str(log), "--guide-wait", "5"]
+    assert await fs.amain(args, fakes=(g, k, w)) == 2
+    r = rows(log)
+    assert any(x["event"] == "stopped" and "lost" in x["why"] for x in r)
+    assert r[-1]["event"] == "zeroed" and g.position == g.best
+
+
+def test_the_command_line_dry_run(tmp_path, capsys):
+    log = tmp_path / "cli.jsonl"
+    assert fs.main(["focus", "--telescope", "T1", "--log", str(log), "--dry-run"]) == 0
+    assert sum(1 for x in rows(log) if x.get("event") == "point") == 9
+    with pytest.raises(SystemExit):
+        fs.main(["focus", "--telescope", "T1", "--log", str(log)])  # no URLs

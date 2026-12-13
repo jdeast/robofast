@@ -368,7 +368,7 @@ async def test_aggregation_from_fake_services(make_console):
     assert s["weather"]["bridge"]["alarms"] == [fault]
     assert (
         "t2 gave up for the night" in texts
-        and texts["t2 gave up for the night"]["level"] == "critical"
+        and texts["t2 gave up for the night"]["level"] == "alarm"  # carries on (JDE 12-11)
     )
     assert "sequencer needs an operator" in texts
     assert "t1 guider: residual_high" in texts
@@ -1131,3 +1131,21 @@ async def test_switching_the_operating_mode(make_console):
     # Shadow commands nothing: no manual control.
     r = await rig.act("manual", telescope="t1", op="take", reason="look", confirm=True)
     assert r.status_code == 409 and "commands nothing" in r.json()["error"]
+
+
+def test_regression_20261211_unreachable_supervisor_pages_only_with_the_roof_not_closed():
+    """JDE 12-11: an unreachable supervisor is critical only when the roof
+    was last seen not closed (nobody watches an open roof); with it last
+    seen CLOSED it is an alarm. Never seen: critical (unknown)."""
+    from robofast.console.aggregate import Aggregator
+
+    def level(last):
+        got: list[tuple] = []
+        Aggregator._enclosure_view(None, "timeout", lambda *a: got.append(a), last)
+        [(source, text, lvl, detail)] = got
+        assert source == "supervisor" and "unreachable" in text and detail == "timeout"
+        return lvl
+
+    assert level("CLOSED") == "alarm"
+    assert level("OPEN") == "critical"
+    assert level(None) == "critical"

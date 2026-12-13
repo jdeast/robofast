@@ -377,6 +377,12 @@ PWI2_COMMANDS: dict[tuple[str, str], bool] = {
     ("focuser2", "move"): True,
     ("focuser1", "stop"): True,
     ("focuser2", "stop"): True,
+    # Legacy cdk700.rotatorStopDerotating / rotatorHome; only the PWI
+    # server's guarded RotatorFindHome sends them (parked, allow_rotator_home).
+    ("rotator1", "derotatestop"): True,
+    ("rotator2", "derotatestop"): True,
+    ("rotator1", "findhome"): True,
+    ("rotator2", "findhome"): True,
     ("rotator1", "move"): True,
     ("rotator2", "move"): True,
     ("rotator1", "stop"): True,
@@ -508,6 +514,16 @@ class PWIClient:
 
     async def rotator_stop(self, port: int) -> PWIStatus:
         raise NotImplementedError
+
+    async def rotator_derotate_stop(self, port: int) -> PWIStatus:
+        """Stop the port's rotator derotating (PWI2 ``derotatestop``)."""
+        raise PWIError(f"{self.backend}: no rotator derotation control in robofast")
+
+    async def rotator_find_home(self, port: int) -> PWIStatus:
+        """Run the port's rotator home search (PWI2 ``findhome``; legacy
+        cdk700.rotatorHome). Fragile on MINERVA: only through the PWI
+        server's guarded RotatorFindHome."""
+        raise PWIError(f"{self.backend}: no rotator home in robofast")
 
 
 class PWI4Client(PWIClient):
@@ -660,6 +676,12 @@ class PWI2Client(PWIClient):
 
     async def rotator_stop(self, port: int) -> PWIStatus:
         return await self._cmd(f"rotator{int(port)}", "stop")
+
+    async def rotator_derotate_stop(self, port: int) -> PWIStatus:
+        return await self._cmd(f"rotator{int(port)}", "derotatestop")
+
+    async def rotator_find_home(self, port: int) -> PWIStatus:
+        return await self._cmd(f"rotator{int(port)}", "findhome")
 
 
 def version_at_least(version: str | None, minimum: tuple[int, ...]) -> bool:

@@ -18,6 +18,8 @@ calibrations, and its outlet power-cycled a second time):
 * the **incidents** go on numbering (``t2-camera-2``, not ``-1`` again),
   and the escalation agent's runs per device (``max_per_night``) and the
   faults it has been given count across the runs;
+* a **rotator home** (at most one a night per telescope, robofast's only
+  on evidence that the rotator lost its position) is not run again;
 * the **spectrograph restarts** (the sequencer's restart rung for the
   spectrograph PC's server: ``max_restarts`` a night, ``min_interval``
   between them) count across the runs.
@@ -79,6 +81,9 @@ class TelescopeNight:
         self.faults_escalated: dict[str, str] = {
             str(k): str(v) for k, v in (d.get("faults_escalated") or {}).items()
         }
+        #: The rotator home robofast ran tonight (at most one: its outcome
+        #: and when; None: none). docs/guider.md, "Rotation".
+        self.rotator_home: str | None = _str_or_none(d.get("rotator_home"))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -89,6 +94,7 @@ class TelescopeNight:
             "incidents": self.incidents,
             "agent_runs": dict(self.agent_runs),
             "faults_escalated": dict(self.faults_escalated),
+            "rotator_home": self.rotator_home,
         }
 
     def empty(self) -> bool:

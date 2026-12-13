@@ -601,3 +601,87 @@ async def test_without_the_interlock_a_routine_close_goes_ahead(make_rig):
     await wait_until(rig.dome_closed, 3)
     assert not rig.parked()
     assert rig.supervisor.status()["close_interlock"] is None
+
+
+async def _flicker(rig, seconds: float) -> None:
+    """The shutter read fails every other poll (a slow PAC)."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        rig.dome.status_override = "PAC: no answer within 4.5 s"
+        await asyncio.sleep(0.12)
+        rig.dome.status_override = None
+        await asyncio.sleep(0.12)
+
+
+HBSAFE = dict(attended_only=None, heartbeat_interval=0.1, heartbeat_timeout=5.0)
+
+
+async def test_regression_20261211_an_unreadable_read_recloses_a_closed_roof_rarely(make_rig):
+    """onsky1210: after the morning close, Aqawan 1's slow PAC failed a
+    ShutterStatus read now and then, and each failure made the supervisor
+    send CloseShutter to the shut roof (~300 times in 50 minutes). Unknown
+    still counts as not closed (one re-close), just not on every pass."""
+    rig = make_rig(safety=HBSAFE, heartbeat_timeout=5.0)
+    await rig.start(sequencer=False)
+    await wait_until(rig.dome_closed, 2, what="dome closed")
+    await asyncio.sleep(0.3)
+    before = len(_closes(rig))
+    await _flicker(rig, 2.0)
+    assert len(_closes(rig)) - before == 1
+
+
+async def test_an_unreadable_read_recloses_each_interval(make_rig):
+    rig = make_rig(safety={**HBSAFE, "unreadable_reclose_interval": 0.5}, heartbeat_timeout=5.0)
+    await rig.start(sequencer=False)
+    await wait_until(rig.dome_closed, 2, what="dome closed")
+    await asyncio.sleep(0.3)  # the supervisor has read it CLOSED
+    before = len(_closes(rig))
+    rig.dome.status_override = "dome server unreachable"
+    await asyncio.sleep(1.3)
+    assert 2 <= len(_closes(rig)) - before <= 4
+
+
+async def test_regression_20261211_a_roof_stuck_open_is_critical(make_rig):
+    """JDE 12-11: a person is paged only when one must act now, "like the
+    dome is stuck open". A close that has not reached CLOSED within
+    close_stuck_critical is in the supervisor's critical list (the console
+    and notifier raise it as critical); reaching CLOSED clears it."""
+    rig = make_rig(safety=dict(close_stuck_critical=3.0))
+    await rig.start(sequencer=False)
+    await _open(rig)
+    rig.dome.status_override = 3  # shutterClosing, and it never gets there
+    rig.weather.set_safe(False)
+    await wait_until(
+        lambda: any("ENCLOSURE NOT CLOSING" in c for c in rig.supervisor.critical()),
+        10,
+        what="stuck-open critical",
+    )
+    assert rig.timeline.first_event("close_stuck") is not None
+    rig.dome.status_override = None
+    await wait_until(rig.dome_closed, 5, what="closed at last")
+    await wait_until(lambda: not rig.supervisor.critical(), 2, what="critical cleared")
+
+
+async def test_regression_20261211_unreadable_shutter_is_not_a_stuck_roof(make_rig):
+    """A shutter that cannot be read is not known to be stuck: missed status
+    queries never page anyone (JDE 12-11)."""
+    rig = make_rig(safety=dict(close_stuck_critical=1.0))
+    await rig.start(sequencer=False)
+    lease = await _open(rig)
+    rig.dome.status_override = "dome server unreachable"
+    lease.release()
+    await asyncio.sleep(5.0)
+    assert not any("ENCLOSURE NOT CLOSING" in c for c in rig.supervisor.critical())
+
+
+async def test_regression_20261211_operator_conditions_page_only_with_the_roof_not_closed(make_rig):
+    """JDE 12-11: "An estop while closed is not an emergency." The
+    supervisor's critical list is empty while the shutter was last read
+    CLOSED, and back once it is not."""
+    rig = make_rig()
+    await rig.start(sequencer=False)
+    await wait_until(lambda: rig.supervisor.shutter == 1, 2, what="closed read")
+    rig.supervisor._estop = "E-STOP reported by the enclosure (test)"
+    assert rig.supervisor.critical() == []
+    rig.supervisor.shutter = 0  # open
+    assert rig.supervisor.critical() == ["E-STOP reported by the enclosure (test)"]

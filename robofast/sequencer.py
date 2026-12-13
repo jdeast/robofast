@@ -247,7 +247,12 @@ safe and backs off as after any error; a dropped leader keeps running the
 exposures and its error is handled once the spectrum ends): the spectrum
 goes on with the rest and its record says who dropped and why. If every
 telescope drops out, the spectrograph job is aborted and the observation
-fails. Only the leader's report changes the plan's request; a member's
+fails. A check that fails *transiently* (a read that times out, a device
+server's 0x502, a transport error: :mod:`robofast.transient`) is ridden
+through for ``spectrum_grace`` (60 s) from the first such failure
+(``spectrum_blip`` and ``spectrum_blip_over`` events) before the telescope
+drops out: a network blip of a few seconds must not cost a 30 min
+spectrum (MINERVA 2026-12-11). Only the leader's report changes the plan's request; a member's
 report only ends its part.
 
 Each spectrum's metadata -- the telescopes, each one's guide statistics,
@@ -487,11 +492,13 @@ from robofast.plan import Idle, Observation, PlanProvider, as_plan
 from robofast.pointmodel import PointingCorrector
 from robofast.recovery import MountAccess, RecoveryLadder, RecoveryResult, run_hook
 from robofast.registry import ValueRegistry
+from robofast.rotator_home_guard import RotatorHomeGuard
 from robofast.rotcal import RotatorSetup
 from robofast.safety import LeaseRevoked, OpenLease, RecoveryRefused, SafetySupervisor
 from robofast.skyflats import FlatConfig
 from robofast.spectra import SpectrumRecorder
 from robofast.timeline import Timeline
+from robofast.transient import is_transient
 
 __all__ = [
     "AllowAllSlews",
@@ -834,6 +841,8 @@ class TelescopeUnit:
     #: Why its camera is disabled for the night (a cooler that cannot reach
     #: its setpoint, module doc), or None: no more exposures on it.
     camera_disabled: str | None = field(default=None, init=False)
+    #: This run homed (or tried to home) its rotator: not again tonight.
+    rotator_home_done: bool = field(default=False, init=False)
     #: The incident being escalated (an agent working on one of its devices,
     #: robofast/escalation.py): out of the plan until it ends.
     escalation: Incident | None = field(default=None, init=False)
@@ -875,6 +884,24 @@ class SequencerConfig:
     #: How long a cancelled observing task gets to finish before quarantine.
     cancel_ack_timeout: float = 10.0
     park_timeout: float = 120.0
+    #: Rotator home on evidence (docs/guider.md, "Rotation"; JDE 2026-12-11:
+    #: the home search is fragile, so only when it is known to be needed):
+    #: when a telescope's guider reports evidence that the sky PA is off
+    #: (``rotation_evidence_n`` significant acquisitions in a row that
+    #: agree), the telescope is parked between targets and its spectrum port's
+    #: rotator homed (the telescope's ``Action RotatorFindHome``; the PWI
+    #: server refuses unless parked and ``allow_rotator_home``). At most
+    #: once a night per telescope (night state), no retry. No homing loops,
+    #: ever (:mod:`robofast.rotator_home_guard`, a file that outlives runs
+    #: and nights): a failed home, or a first acquisition after a home that
+    #: still disagrees, disables homing for that telescope until an
+    #: operator re-enables it. Never at startup, never a recovery-ladder
+    #: rung. Off unless a site turns it on; refused without a guard file.
+    rotator_home: bool = False
+    rotator_home_timeout: float = 460.0
+    #: The guard file; default ``<night state>.rotator-home.json`` next to
+    #: the night state file.
+    rotator_home_state: str | None = None
     #: Per-device abort policy: "abort" discards the frame, "stop" keeps it.
     abort_policy: str = "abort"
     #: After a telescope's error, wait this long before its next try; give up
@@ -936,6 +963,14 @@ class SequencerConfig:
     #: before it parks anyway.
     spectrum_ready_timeout: float = 300.0
     spectrum_check_interval: float = 2.0
+    #: During a spectrum, a feeding telescope's check that fails with a
+    #: *transient* error (a guider or mount read that times out, a device
+    #: server's 0x502, a transport error: robofast.transient) is tolerated
+    #: for this long from the first before the telescope drops out (module
+    #: doc, "Spectra"); a definite failure (not tracking, a failed guider)
+    #: still drops it at once. MINERVA 2026-12-11 04:54 MST: one Tracking
+    #: read timed out in a ~30 s network blip and dropped T1. 0: off.
+    spectrum_grace: float = 60.0
     spectrum_poll: float = 2.0
     spectrum_margin: float = 180.0
     #: Bound on the per-telescope header snapshot read as each spectrum
@@ -1234,6 +1269,7 @@ class Sequencer:
         night_rule: NightRule | None = None,
         night_state: str | Path | None = None,
         spectrograph_restart: SpectrographRestart | None = None,
+        acquisition_samples: str | Path | None = None,
     ) -> None:
         units = list(telescopes)
         if telescope is not None or camera is not None:
@@ -1314,6 +1350,21 @@ class Sequencer:
                 lambda when: (self.night_rule or NightRule()).name(when),
                 lambda: self.clock(),
             )
+        #: Where guider acquisitions are kept as pointing samples when the
+        #: telescope has no pointing model store (docs/pointing_model.md,
+        #: "Acquisition samples"); None: only there.
+        self.acquisition_samples = (
+            None if acquisition_samples is None else pointmodel.SampleLog(acquisition_samples)
+        )
+        #: The rotator home's persistent guard (None: no file, no homing).
+        self.rotator_home_guard: RotatorHomeGuard | None = None
+        guard_path = self.config.rotator_home_state
+        if guard_path is None and night_state is not None:
+            guard_path = str(Path(night_state).with_suffix(".rotator-home.json"))
+        if guard_path:
+            self.rotator_home_guard = RotatorHomeGuard(
+                guard_path, lambda: self.clock().isoformat(timespec="seconds")
+            )
         #: Every spectrum and spectrograph calibration frame taken tonight.
         self.spectrum_records: list[dict[str, Any]] = []
         #: Pointing models built tonight (docs/pointing_model.md).
@@ -1359,7 +1410,11 @@ class Sequencer:
             hook(self.preempt)
         hook = getattr(self.plan, "set_operator_hooks", None)
         if hook is not None:
-            hook(park=self.request_park, clear_spectrograph=self.clear_spectrograph)
+            hook(
+                park=self.request_park,
+                clear_spectrograph=self.clear_spectrograph,
+                enable_rotator_home=self.enable_rotator_home,
+            )
 
     def preempt(self, telescope: str, policy: str, reason: str = "") -> bool:
         """Ask ``telescope`` to stop its current observation (module doc).
@@ -1431,6 +1486,32 @@ class Sequencer:
         self._event("park_requested", telescope=telescope, reason=reason, pending=True)
         unit.wake.set()
         return True
+
+    def enable_rotator_home(self, telescope: str, operator: str, reason: str) -> bool:
+        """The operator's re-enable of automatic rotator homing for
+        ``telescope`` after a home that failed or did not fix the sky PA
+        (:mod:`robofast.rotator_home_guard`). Logged and on the timeline.
+        Returns whether it had been disabled."""
+        if telescope not in self.units:
+            raise ValueError(f"enable_rotator_home({telescope!r})")
+        guard = self.rotator_home_guard
+        if guard is None:
+            raise ValueError("rotator homing has no guard file (rotator_home_state)")
+        was = guard.enable(telescope, operator, reason)
+        log.warning(
+            "%s: rotator homing re-enabled by %s: %s (was disabled: %s)",
+            telescope, operator, reason, was,
+        )  # fmt: skip
+        self._event(
+            "rotator_home_enabled",
+            telescope=telescope,
+            operator=operator,
+            reason=reason,
+            was_disabled=was,
+            level="warning",
+        )
+        self.units[telescope].rotator_home_done = False
+        return was
 
     def clear_spectrograph(self, operator: str = "", reason: str = "") -> bool:
         """The operator's clear of a spectrograph marked down (module doc)."""
@@ -2110,6 +2191,8 @@ class Sequencer:
                 # plan's answer (a ToO is already queued there).
                 unit.preempt_policy = None
                 unit.wake.clear()
+                if self.config.rotator_home:
+                    await self._rotator_home_if_needed(state, unit, tel)
                 if not unit.capabilities_told:
                     await self._tell_capabilities(state, unit, tel)
                 try:
@@ -2230,6 +2313,154 @@ class Sequencer:
             unit.idle = unit.exposing = False
             unit.attempt = None
             state.leave(unit.name)
+
+    async def _rotator_home_if_needed(
+        self, state: _Generation, unit: TelescopeUnit, tel: Grant
+    ) -> bool:
+        """Home ``unit``'s rotator if its guider has confirmed that the
+        rotator lost its position (``rotator_home``); True if a home ran.
+        Never raises (but for cancellation and a revoked grant)."""
+        cfg = self.config
+        status = getattr(unit.guider, "status", None)
+        if unit.rotator_home_done or status is None:
+            return False
+        ns = self.night_state
+        if ns is not None and ns.telescope(unit.name).rotator_home is not None:
+            unit.rotator_home_done = True
+            return False
+        guard = self.rotator_home_guard
+        if guard is None:
+            if not unit.rotator_home_done:
+                log.warning("%s: rotator_home without a guard file: never homing", unit.name)
+            unit.rotator_home_done = True
+            return False
+        try:
+            st = await asyncio.wait_for(status(), 15.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False  # no evidence: nothing to do
+        rot = (st or {}).get("rotation") or {}
+        evidence = rot.get("evidence")
+        if not evidence:
+            return False
+        theta = evidence.get("theta_deg")
+        streak = evidence.get("acquisitions")
+        pending = guard.state(unit.name).get("pending_verify")
+        why = guard.blocked(unit.name)
+        if why is not None:
+            unit.rotator_home_done = True
+            if pending:
+                # The evidence is back and the home was never verified (a
+                # guider restart lost the check): it did not fix it.
+                self._rotator_home_disable(
+                    state.gen,
+                    unit,
+                    f"evidence again ({theta} deg) before the home of {pending.get('since')}"
+                    " was verified",
+                    "rotator_home_unverified",
+                )
+            else:
+                self._event(
+                    "rotator_home_blocked",
+                    gen=state.gen,
+                    telescope=unit.name,
+                    theta_deg=theta,
+                    why=why,
+                    level="warning",
+                )
+            return False
+        # Once a night, whatever happens next (a fragile mechanism: no retry).
+        unit.rotator_home_done = True
+        guard.started(unit.name)
+        self._night_rotator_home(unit, f"started {self.clock().isoformat(timespec='seconds')}")
+        self._event(
+            "rotator_home_start",
+            gen=state.gen,
+            telescope=unit.name,
+            theta_deg=theta,
+            acquisitions=streak,
+            port=unit.spectrum_port,
+            level="warning",
+        )
+        try:
+            if not await tel.get("AtPark"):
+                await tel.call("Park", timeout=cfg.park_timeout)
+                await self._wait_for(lambda: tel.get("AtPark"), bool, cfg.park_timeout)
+            out = await tel.call(
+                "Action",
+                "RotatorFindHome",
+                unit.spectrum_port or "",
+                timeout=cfg.rotator_home_timeout,
+            )
+        except (LeaseRevoked, GrantRevoked):
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._night_rotator_home(unit, f"failed: {exc!r}"[:500])
+            self._rotator_home_disable(
+                state.gen, unit, f"home failed: {exc!r}"[:500], "rotator_home_failed"
+            )
+            return False
+        guard.done(unit.name)
+        self._night_rotator_home(unit, f"done {self.clock().isoformat(timespec='seconds')}")
+        told = getattr(unit.guider, "rotator_homed", None)
+        if told is not None:
+            try:
+                await asyncio.wait_for(told(), 15.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("%s: telling the guider of the rotator home: %r", unit.name, exc)
+        self._event(
+            "rotator_home_done", gen=state.gen, telescope=unit.name, result=out, theta_deg=theta
+        )
+        return True
+
+    def _rotator_home_disable(self, gen: int, unit: TelescopeUnit, why: str, alarm: str) -> None:
+        """Disable automatic homing for ``unit`` until an operator
+        re-enables it (persistent), with an alarm-level event."""
+        guard = self.rotator_home_guard
+        if guard is not None:
+            guard.disable(unit.name, why, alarm)
+        self._event(alarm, gen=gen, telescope=unit.name, why=why, level="alarm")
+        self.alarm(
+            unit.name,
+            f"{alarm}: {why}; automatic rotator homing disabled until an operator"
+            " re-enables it (enable_rotator_home); observing goes on",
+        )
+
+    def _rotator_home_verify(self, unit: TelescopeUnit, rotation: dict[str, Any]) -> None:
+        """The first acquisition after a home decides whether it fixed the
+        sky PA: verified, or ``skypa_offset_changed`` and homing disabled."""
+        guard = self.rotator_home_guard
+        if guard is None or not guard.state(unit.name).get("pending_verify"):
+            return
+        gen = self._gen.gen if self._gen is not None else 0
+        if rotation.get("significant"):
+            self._rotator_home_disable(
+                gen,
+                unit,
+                f"sky PA still {rotation.get('theta_vs_config_deg')}"
+                f" +/- {rotation.get('sigma_deg')} deg off after the home: the FAU moved"
+                " or the formula is wrong; recalibrate rotator_offset",
+                "skypa_offset_changed",
+            )
+        else:
+            guard.verified(unit.name)
+            self._event(
+                "rotator_home_verified",
+                telescope=unit.name,
+                theta_deg=rotation.get("theta_vs_config_deg"),
+            )
+
+    def _night_rotator_home(self, unit: TelescopeUnit, what: str) -> None:
+        ns = self.night_state
+        if ns is None:
+            return
+        ns.telescope(unit.name).rotator_home = what
+        ns.save()
 
     def _spectrograph_refuses(self, unit: TelescopeUnit, obs: Observation) -> bool:
         """``obs`` needs the spectrograph and it is marked down (a member of
@@ -3335,7 +3566,11 @@ class Sequencer:
                     self._acquisition_failed(state, unit, obs, exc)
                 unit.acquisition_failed_targets.clear()
                 done = (st or {}).get("acquisition") if isinstance(st, dict) else None
-                self._acquired(unit, done)
+                rot = (
+                    ((st or {}).get("rotation") or {}).get("last") if isinstance(st, dict) else None
+                )
+                self._acquired(unit, done, rot)
+                self._acquisition_sample(unit, obs, port, st)
                 offset = (st or {}).get("offset_guide") if isinstance(st, dict) else None
                 self._event(
                     "guiding",
@@ -3360,6 +3595,43 @@ class Sequencer:
                 )
             run.ra, run.dec = ra, dec
         await handler.run(run)
+
+    def _acquisition_sample(
+        self, unit: TelescopeUnit, obs: Observation, port: str | None, st: Any
+    ) -> None:
+        """Keep the guider's acquisition as a pointing sample
+        (docs/pointing_model.md, "Acquisition samples"): measured, never
+        applied, and never a reason for the observation to fail."""
+        try:
+            d = st.get("acquisition_sample") if isinstance(st, dict) else None
+            if not d:
+                return
+            from robofast.acqpointing import sample_from_guider
+
+            sample = sample_from_guider(d, unit.name, port=port or d.get("port"))
+            sp = d.get("sky_pa") or {}
+            self._event(
+                "acquisition_sample",
+                telescope=unit.name,
+                target=obs.name,
+                port=port or d.get("port"),
+                star_px=d.get("star_px"),
+                target_px=d.get("target_px"),
+                correction=d.get("correction"),
+                rotator=sp.get("rotator"),
+                skypa=sp.get("skypa"),
+                iterations=d.get("iterations"),
+                seconds_to_capture=d.get("seconds_to_capture"),
+            )
+            if sample is None:
+                return
+            log_ = getattr(unit.pointing, "samples", None) if unit.pointing is not None else None
+            if log_ is None:
+                log_ = self.acquisition_samples
+            if log_ is not None:
+                log_.append(sample)
+        except Exception as exc:
+            log.warning("%s: acquisition sample not kept: %r", unit.name, exc)
 
     async def _slew(
         self,
@@ -4008,7 +4280,18 @@ class Sequencer:
             level="info" if res.get("success") else "warning",
             **{
                 k: res.get(k)
-                for k in ("success", "method", "focus", "focus_err", "seeing", "wall", "message")
+                for k in (
+                    "success",
+                    "method",
+                    "focus",
+                    "focus_err",
+                    "seeing",
+                    "wall",
+                    "message",
+                    "fiber_focus_offset",
+                    "fiber_focus_clamped",
+                    "focuser_position",
+                )
             },
         )
 
@@ -4040,10 +4323,37 @@ class Sequencer:
             ) from exc
         raise ObservationFailed(f"{obs.name}: {exc}") from exc
 
-    def _acquired(self, unit: TelescopeUnit, done: dict[str, Any] | None) -> None:
-        """How the guider identified the target: kept for the spectrum's
-        record and the FITS headers (ACQMETH, ACQSTARS)."""
+    def _acquired(
+        self,
+        unit: TelescopeUnit,
+        done: dict[str, Any] | None,
+        rotation: dict[str, Any] | None = None,
+    ) -> None:
+        """How the guider identified the target, and its acquisition's
+        sky-PA check (docs/guider.md, "Rotation"): kept for the spectrum's
+        record and the FITS headers (ACQMETH, ACQSTARS; ACQDPA, ACQDPAER,
+        ACQSKYPA, ACQPAMIS)."""
         unit.acquisition = done
+        if rotation:
+            unit.acquisition = {**(done or {}), "rotation": rotation}
+            try:
+                self._rotator_home_verify(unit, rotation)
+            except Exception:
+                log.exception("%s: rotator home verification", unit.name)
+            for name, value, kw, comment in (
+                ("acq.dpa", rotation.get("theta_vs_config_deg"), "ACQDPA",
+                 "Acq: measured - configured sky PA (deg)"),
+                ("acq.dpa_err", rotation.get("sigma_deg"), "ACQDPAER",
+                 "Acq: sky PA check uncertainty (deg)"),
+                ("acq.skypa", rotation.get("skypa_measured_deg"), "ACQSKYPA",
+                 "Acq: measured sky PA (deg)"),
+                ("acq.pa_mismatch", bool(rotation.get("significant")), "ACQPAMIS",
+                 "Acq: sky PA significantly off (skypa_mismatch)"),
+            ):  # fmt: skip
+                if value is not None:
+                    self.registry.publish(
+                        f"{unit.name}.{name}", value, max_age=None, keyword=kw, comment=comment
+                    )
         if not done:
             return
         for name, value, kw, comment in (
@@ -4979,6 +5289,7 @@ class Sequencer:
         cfg = self.config
         guider = unit.guider
         assert guider is not None
+        blip_since: float | None = None  # spectrum_grace: transient failures since
         try:
             while True:
                 tick = session.tick
@@ -4998,8 +5309,37 @@ class Sequencer:
                     return
                 if tick.is_set():
                     continue  # a change: look again before the periodic check
-                await guider.check()
-                if not await tel.get("Tracking"):
+                try:
+                    await guider.check()
+                    tracking = await tel.get("Tracking")
+                except Exception as exc:
+                    now = time.monotonic()
+                    if cfg.spectrum_grace <= 0 or not is_transient(exc):
+                        raise
+                    if blip_since is None:
+                        blip_since = now
+                        self._event(
+                            "spectrum_blip",
+                            gen=state.gen,
+                            telescope=unit.name,
+                            spectrum=session.id,
+                            error=repr(exc),
+                            grace=cfg.spectrum_grace,
+                            level="warning",
+                        )
+                    if now - blip_since > cfg.spectrum_grace:
+                        raise
+                    continue
+                if blip_since is not None:
+                    self._event(
+                        "spectrum_blip_over",
+                        gen=state.gen,
+                        telescope=unit.name,
+                        spectrum=session.id,
+                        seconds=round(time.monotonic() - blip_since, 1),
+                    )
+                    blip_since = None
+                if not tracking:
                     raise DeviceError(f"{unit.name} stopped tracking")
         except asyncio.CancelledError:
             session.drop(unit.name, "cancelled")
@@ -5307,9 +5647,18 @@ class Sequencer:
             try:
                 st = await status()
                 snap["guide_state"] = str(st.get("state"))
-                fib = st.get("fiber") or st.get("target")
+                # The fiber pixel itself (XFIBER), not the setpoint: the
+                # setpoint is it plus fiber_offset (XFIBOFF, YFIBOFF).
+                fib = st.get("fiber_nominal") or st.get("fiber") or st.get("target")
                 if isinstance(fib, list | tuple) and len(fib) == 2:
                     snap["fiber_x"], snap["fiber_y"] = float(fib[0]), float(fib[1])
+                off = st.get("fiber_offset")
+                if isinstance(off, list | tuple) and len(off) == 2:
+                    snap["fiber_dx"], snap["fiber_dy"] = float(off[0]), float(off[1])
+                ff = st.get("fiber_focus")
+                if isinstance(ff, dict) and ff.get("fiber_focus_offset_mm") is not None:
+                    snap["defocus_mm"] = float(ff["fiber_focus_offset_mm"])
+                    snap["fiber_focus_offset"] = float(ff["fiber_focus_offset"])
             except Exception as exc:
                 log.warning("%s: %s guider status for the header: %r", self.name, t, exc)
         if tel is None:
@@ -5529,6 +5878,9 @@ class Sequencer:
             out[name] = {
                 "state": st.get("state"),
                 "target": st.get("target"),
+                "fiber_nominal": st.get("fiber_nominal"),
+                "fiber_offset": st.get("fiber_offset"),
+                "fiber_focus": st.get("fiber_focus"),
                 "reacquisitions": st.get("reacquisitions"),
                 "telemetry": st.get("telemetry") or {},
             }

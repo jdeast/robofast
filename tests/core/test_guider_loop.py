@@ -204,11 +204,33 @@ async def test_acquisition_without_a_mount_fails_far_from_the_target():
 
 async def test_wrong_mount_calibration_is_not_converging():
     clock = VirtualClock()
-    g, _ = _rig(clock, star=(380.0, 200.0), mount=True, config={"max_reacquire": 0})
+    g, _ = _rig(
+        clock,
+        star=(380.0, 200.0),
+        mount=True,
+        config={"max_reacquire": 0, "rotation_learn": False},
+    )
     g.mount_cal = Calibration("mount", "fau", (-g.mount_cal.m).tolist())  # sign error
     g.start()
     await g.wait_state(("failed",), 60)
     assert "not_converging" in [a.kind for a in g.alarms]
+
+
+async def test_a_sign_error_in_the_mount_calibration_is_rescued_and_reported():
+    """The same sign error is a 180 deg rotation: the first move shows it,
+    the acquisition is rescued and the sky-PA check says so
+    (test_guider_rotation.py)."""
+    clock = VirtualClock()
+    g, _ = _rig(clock, star=(380.0, 200.0), mount=True, config={"max_reacquire": 0})
+    g.mount_cal = Calibration("mount", "fau", (-g.mount_cal.m).tolist())  # sign error
+    g.start()
+    await g.wait_state(("guiding", "failed"), 60)
+    assert g.state == "guiding", g.reason
+    rec = g.rotation.current
+    assert rec is not None and abs(abs(rec["theta_deg"]) - 180.0) < 5.0
+    kinds = [a.kind for a in g.alarms]
+    assert "rotation_rescue" in kinds and "skypa_mismatch" in kinds
+    await g.stop()
 
 
 async def test_star_lost_and_reacquired():
@@ -331,6 +353,115 @@ async def test_a_tiptilt_failure_fails_the_guider():
     await g.wait_state(("failed",), 5)
     assert "serial port gone" in g.reason
     assert [a.kind for a in g.alarms] == ["device_error"]
+
+
+def _blip(obj, method: str, until: list[float], clock, make_exc) -> None:
+    """``obj.method`` raises ``make_exc()`` while ``clock.now() < until[0]``."""
+    orig = getattr(obj, method)
+
+    async def wrapped(*a, **kw):
+        if clock.now() < until[0]:
+            raise make_exc()
+        return await orig(*a, **kw)
+
+    setattr(obj, method, wrapped)
+
+
+def _mount_timeout():
+    """As T2's mount offset failed on 2026-12-11 (tiptilt.MountOffset)."""
+    from robofast.guider.base import TipTiltError
+
+    try:
+        raise TimeoutError
+    except TimeoutError as exc:
+        try:
+            raise TipTiltError("mount: TimeoutError: ") from exc
+        except TipTiltError as e:
+            return e
+
+
+def _camera_timeout():
+    """As T4's camera failed on 2026-12-11."""
+    from robofast.owner import DeviceTimeout
+
+    return DeviceTimeout("camera/1@127.0.0.1:7154 GET ImageReady: no answer within 10.0 s")
+
+
+async def _states_during(g: Guider, clock, seconds: float) -> set[str]:
+    seen = set()
+    t0 = clock.now()
+    while clock.now() < t0 + seconds:
+        seen.add(g.state)
+        await clock.sleep(0.25)
+    return seen
+
+
+@pytest.mark.parametrize("device", ["camera", "tiptilt"])
+async def test_a_device_blip_shorter_than_the_grace_is_ridden_through(device):
+    """MINERVA 2026-12-11 04:54 MST: a ~30 s network blip timed out T4's
+    camera (ImageReady) and T2's mount offset; both guiders failed at once
+    and dropped their telescopes from their spectra. A transient error now
+    leaves the loop guiding, retried for ``device_grace``."""
+    clock = VirtualClock()
+    g, _ = _rig(clock, jitter=_seeing(rms=0.1, shake=()))
+    await _guide_for(g, clock, 1.0)
+    until = [clock.now() + 20.0]
+    if device == "camera":
+        _blip(g.camera, "expose", until, clock, _camera_timeout)
+    else:
+        _blip(g.tiptilt, "move_by", until, clock, _mount_timeout)
+    frames = g.frames
+    assert await _states_during(g, clock, 25.0) == {"guiding"}, g.reason
+    assert g.state == "guiding"
+    assert g.frames > frames + 10  # guiding again after the blip
+    kinds = [a.kind for a in g.alarms]
+    assert "device_blip" in kinds and "device_error" not in kinds
+    await g.stop()
+
+
+async def test_a_device_outage_longer_than_the_grace_fails_the_guider():
+    clock = VirtualClock()
+    g, _ = _rig(clock, config={"device_grace": 30.0})
+    await _guide_for(g, clock, 0.5)
+    t0 = clock.now()
+    _blip(g.camera, "expose", [t0 + 1e9], clock, _camera_timeout)
+    await g.wait_state(("failed",), 60)
+    assert 30.0 <= clock.now() - t0 <= 30.0 + 2 * g.config.device_retry + 1
+    assert "ImageReady" in g.reason
+    assert [a.kind for a in g.alarms] == ["device_blip", "device_error"]
+
+
+async def test_a_camera_that_answers_does_not_hide_a_mount_that_does_not():
+    """The outage ends only on a whole guide step (frame and correction)."""
+    clock = VirtualClock()
+    g, _ = _rig(clock, config={"device_grace": 20.0})
+    await _guide_for(g, clock, 0.5)
+    t0 = clock.now()
+    _blip(g.tiptilt, "move_by", [t0 + 1e9], clock, _mount_timeout)
+    await g.wait_state(("failed",), 60)
+    assert clock.now() - t0 <= 20.0 + 2 * g.config.device_retry + 1
+    assert "mount: TimeoutError" in g.reason
+
+
+async def test_a_transient_error_while_acquiring_is_retried():
+    clock = VirtualClock()
+    g, _ = _rig(clock)
+    _blip(g.camera, "expose", [clock.now() + 10.0], clock, _camera_timeout)
+    g.start()
+    await g.wait_state(("guiding", "failed"), 60)
+    assert g.state == "guiding", g.reason
+    assert "device_error" not in [a.kind for a in g.alarms]
+    await g.stop()
+
+
+async def test_device_grace_zero_fails_at_once():
+    clock = VirtualClock()
+    g, _ = _rig(clock, config={"device_grace": 0})
+    await _guide_for(g, clock, 0.5)
+    t0 = clock.now()
+    _blip(g.camera, "expose", [t0 + 20.0], clock, _camera_timeout)
+    await g.wait_state(("failed",), 5)
+    assert clock.now() - t0 < 1.0
 
 
 async def test_start_refused_without_target_or_calibration():
@@ -914,3 +1045,71 @@ async def test_regression_20261211_the_pointing_offset_runs_in_the_guider_not_in
     await _guide_for(g, clock, 1.0)
     assert order[0] == "hook" and order.count("hook") == 1
     assert g.pre_acquire is None and order[1] == "frame"
+
+
+def _skypa_cal(good):
+    from dataclasses import replace
+
+    return replace(
+        good,
+        units="arcsec",
+        extra={"ra": 9.5, "dec": 51.7, "ha": -1.2, "lat": 31.68, "parang": -40.0,
+               "rotator": 2.0, "skypa": 109.4, "source": "live"},
+    )  # fmt: skip
+
+
+async def _acquire_with_sample(sample_on: bool):
+    clock = VirtualClock()
+    g, _ = _rig(clock, star=(380.0, 200.0), mount=True, config={"capture_radius": 5.0})
+    live = _skypa_cal(g.mount_cal)
+
+    async def source():
+        return live
+
+    g.mount_cal_source = source
+    g.acq_context = {"port": "fau", "target_radec": [142.5, 51.7], "pointing_offset_altaz": None}
+    if not sample_on:
+        g._take_sample = lambda *a, **kw: None
+    await _guide_for(g, clock, 1.0)
+    await g.stop()
+    return g
+
+
+async def test_every_acquisition_is_a_pointing_sample_that_moves_nothing():
+    # docs/pointing_model.md, "Acquisition samples": the first acquisition
+    # frame's star, target pixel, sky PA and correction, kept in the status.
+    g = await _acquire_with_sample(True)
+    s = g.acq_sample
+    assert s is not None and g.status()["acquisition_sample"] is s
+    assert s["frame_index"] == 0 and s["converged"] and s["iterations"] >= 1
+    assert abs(s["star_px"][0] - 380.0) < 3 and abs(s["star_px"][1] - 200.0) < 3
+    assert s["target_px"] == list(TARGET)
+    off = np.array(TARGET) - np.array(s["star_px"])
+    assert np.allclose(s["offset_px"], off)
+    assert np.allclose(s["correction"], g.mount_cal.to_device(off))
+    assert s["correction_units"] == "arcsec"
+    assert s["sky_pa"]["rotator"] == 2.0 and "source" not in s["sky_pa"]
+    assert s["port"] == "fau" and s["target_radec"] == [142.5, 51.7]
+    assert s["seconds_to_capture"] > 0 and s["roi"] == [160, 120, 320, 240]
+    # Measuring changes no command: the same mount moves without it.
+    plain = await _acquire_with_sample(False)
+    assert plain.acq_sample is None
+    assert np.allclose(np.array(plain.mount.sent), np.array(g.mount.sent))
+
+
+async def test_a_failing_sample_never_fails_the_acquisition():
+    clock = VirtualClock()
+    g, _ = _rig(clock, star=(380.0, 200.0), mount=True, config={"capture_radius": 5.0})
+    calls = []
+
+    async def source():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("rotator read failed")  # only the sample's read
+        return g.mount_cal
+
+    g.mount_cal_source = source
+    g.acq_context = {"bad": object()}
+    await _guide_for(g, clock, 1.0)
+    assert g.state == "guiding" and g.acq_sample is not None
+    await g.stop()

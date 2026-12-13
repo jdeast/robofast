@@ -1103,6 +1103,7 @@ support is often worse. So:
 | `lease_renew_interval` | 10 s | sequencer renewal period |
 | `orphan_timeout` | 10 min | alarm if a revoked lease is still unreleased |
 | `shutter_timeout` | 120 s | shutter move before re-command and alarm |
+| `close_stuck_critical` | 600 s | a wanted close not CLOSED this long after the shutter was first read not closed: critical (the roof is stuck open; unreadable reads neither start nor stop the clock; null: never) |
 | `cancel_ack_timeout` | 10 s | wait for a cancelled task before quarantine |
 | `error_backoff` | 300 s | a telescope's wait after a device error |
 | `max_consecutive_errors` | 3 | then that telescope gives up for the night and alarms |

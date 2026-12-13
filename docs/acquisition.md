@@ -63,7 +63,10 @@ pass/fail, reason, flag): in the guider's `GET /status` (`acquisition`),
 the sequencer's `guiding` timeline event (`acq_method`, `acq_stars`,
 `acq_trace`), the spectrum's sidecar (`acquisition` per feeding
 telescope), and the FITS headers of later frames (`ACQMETH`, `ACQSTARS`) --
-so the morning report can count how often each branch is used.
+so the morning report can count how often each branch is used. The
+acquisition's sky-PA check (docs/guider.md, "Sky-PA check") is in the
+sidecar's `acquisition.rotation` and in `ACQDPA`, `ACQDPAER`, `ACQSKYPA`
+and `ACQPAMIS`.
 
 ## Vetting
 

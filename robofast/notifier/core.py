@@ -308,10 +308,14 @@ class Settings:
     poll_timeout: float = 20.0
     #: An alarm missing this long is cleared (a flapping one is not resent).
     clear_after: float = 120.0
+    #: An alarm is raised only once it has been present in every poll for
+    #: this long (0: at once): a missed status query or one failed poll of a
+    #: source is not worth waking anyone over.
+    raise_after: float = 0.0
     #: Escalate an unacknowledged alarm at ``escalate_level`` or above this
     #: long after it was raised (None: never); then every
     #: ``escalate_repeat`` seconds (None: once).
-    escalate_after: float | None = 600.0
+    escalate_after: float | None = None
     escalate_repeat: float | None = None
     escalate_level: str = "critical"
     #: The daily digest, ``"HH:MM"`` local time (None: none), in
@@ -387,6 +391,8 @@ class Notifier:
         self.state_path = None if state is None else Path(state)
         self._ignore = [re.compile(p) for p in self.settings.ignore]
         self.active: dict[str, Tracked] = {}
+        #: Alarms seen but not yet raised (``raise_after``): id -> first seen.
+        self._pending: dict[str, float] = {}
         self.history: list[Tracked] = []
         self.last_digest: float | None = None
         self.next_digest: float | None = None
@@ -479,9 +485,15 @@ class Notifier:
                 _level(prev.get("level"))
             ):
                 seen[a["id"]] = a
+        for aid in [k for k in self._pending if k not in seen]:
+            del self._pending[aid]  # gone before it lasted raise_after
         for aid, a in seen.items():
             t = self.active.get(aid)
             if t is None:
+                since = self._pending.setdefault(aid, now)
+                if now - since < self.settings.raise_after:
+                    continue
+                del self._pending[aid]
                 t = Tracked(
                     id=aid,
                     enclosure=str(a.get("enclosure", "")),
@@ -489,7 +501,7 @@ class Notifier:
                     level=_level(a.get("level")),
                     text=str(a.get("text", "")),
                     detail=str(a.get("detail", "")),
-                    first_seen=now,
+                    first_seen=since,
                     last_seen=now,
                 )
                 self.active[aid] = t

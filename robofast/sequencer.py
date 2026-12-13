@@ -180,6 +180,34 @@ reported ``complete`` only once its frames are on disk, with their paths
 telescope gives up for the night (an alarm); the others observe on. See
 :mod:`robofast.imaging`.
 
+Telemetry between events
+------------------------
+The frame pipeline reads the mount, focuser and rotator only when a light
+exposure starts. :meth:`Sequencer.publish_pwi_status` (a background task of
+the sequencer service, beside the registry's
+:class:`~robofast.registry.Telemetry`) reads each telescope's PWI
+``Action("Status")`` every ``pwi_status_interval`` (15 s; 0: off), whether
+the telescope is idle, slewing or guiding, and publishes ``tel.alt``,
+``tel.az``, ``tel.tracking``, ``mount.alt_rms_error_arcsec``,
+``mount.azm_rms_error_arcsec`` (PWI2), ``focuser.position``,
+``rotator.pwi_mechanical`` and ``ota.*`` (docs/telemetry.md), with the
+FITS keywords the frame pipeline gives the same values (none for the
+rest: headers do not change). It is a read on
+its own *passive* grant on the telescope's owner (robofast.owner; no lease
+is needed to read, and none is taken): it never commands, and it never
+changes the device's state -- a read that times out or fails does not drop
+the owner's driver or reconnect anything (on site PWI2 stalls around
+focuser moves; a reconnect mid-observation for a telemetry read is not
+acceptable), and while the owner has no connected driver the round is
+skipped rather than connecting. It also skips a round while the owner has
+a command queued or running, so it does not delay the observing task's
+commands (one that arrives during the read waits for it, at most
+``pwi_status_timeout``). A telescope without the action (not robofast's
+PWI server) is not read. After a failure that telescope backs off: the
+wait doubles, up to 120 s, and is back to the interval after a read that
+works (:func:`pwi_backoff`). A failure is logged at most once a minute per
+telescope and changes nothing else.
+
 Camera cooling
 --------------
 A telescope with a ``cooling`` entry (:class:`~robofast.cooling.CameraCooling`;
@@ -452,7 +480,14 @@ from robofast.lamps import LampSetup, lamps_off, switch_status
 from robofast.modes import ModeGate
 from robofast.night_state import NightState
 from robofast.orbit import Orbit
-from robofast.owner import DeviceError, DeviceOwner, Grant, GrantRevoked, Unsupported
+from robofast.owner import (
+    DeviceError,
+    DeviceOwner,
+    Grant,
+    GrantRevoked,
+    NotConnectedYet,
+    Unsupported,
+)
 from robofast.plan import Idle, Observation, PlanProvider, as_plan
 from robofast.pointmodel import PointingCorrector
 from robofast.recovery import MountAccess, RecoveryLadder, RecoveryResult, run_hook
@@ -891,9 +926,11 @@ class SequencerConfig:
     #: at the focus it had.
     fau_autofocus: bool = True
     #: The FAU autofocus exposes as the target's acquisition does
-    #: (``acquisition_config.exposure_time``); a target needing longer than
-    #: this is too faint to focus on quickly: skipped, the focus kept.
-    fau_autofocus_max_exptime: float = 5.0
+    #: (``acquisition_config.exposure_time``). None (the default): every
+    #: target is focused, however long its exposure (JDE 2026-12-12: focus,
+    #: especially the night's first, is worth the time). A number: a target
+    #: needing longer exposures is skipped and the focus kept.
+    fau_autofocus_max_exptime: float | None = None
     #: Bound on one call to the plan provider's ``next_observation``.
     plan_timeout: float = 30.0
     #: At startup, how often to re-check a predecessor's lease or retry its
@@ -971,6 +1008,27 @@ class SequencerConfig:
     target_retry_window: float = 60.0
     target_retry_backoff: float = 30.0
     target_retry_max: float = 600.0
+    #: Telemetry between events (module doc, "Telemetry between events"):
+    #: read each telescope's PWI ``Action("Status")`` this often (s) and
+    #: publish it to the value registry; 0 disables. Each read is bounded
+    #: by ``pwi_status_timeout``.
+    pwi_status_interval: float = 15.0
+    pwi_status_timeout: float = 5.0
+
+
+#: The longest wait between PWI status reads for a telescope whose reads
+#: keep failing (module doc, "Telemetry between events").
+PWI_BACKOFF_MAX = 120.0
+
+
+def pwi_backoff(delay: float, outcome: str, interval: float) -> float:
+    """The wait before a telescope's next PWI status read: ``interval``
+    after a read that worked or was skipped; after a failure, the last wait
+    doubled (at least ``2 * interval``), capped at :data:`PWI_BACKOFF_MAX`
+    (but never below ``interval``)."""
+    if outcome != "failed":
+        return interval
+    return max(interval, min(max(2 * delay, 2 * interval), PWI_BACKOFF_MAX))
 
 
 #: Job states that mean the spectrograph is exposing (no restart then).
@@ -4188,7 +4246,7 @@ class Sequencer:
             return
         exptime = ((obs.spectrum or {}).get("acquisition") or {}).get("exposure")
         limit = self.config.fau_autofocus_max_exptime
-        if exptime is not None and exptime > limit:
+        if exptime is not None and limit is not None and exptime > limit:
             # onsky 2026-12-11: V = 10.8 (15 s) at 2 s: 0 stars at every point.
             self._event(
                 "fau_autofocus_skipped",
@@ -5661,28 +5719,146 @@ class Sequencer:
                 if isinstance(v, int | float) and not isinstance(v, bool):
                     snap.setdefault(key, float(v))
 
-    async def _pwi_status(self, t: str, tel: Any) -> dict[str, Any]:
+    async def _pwi_status(
+        self, t: str, tel: Any, *, timeout: float | None = None, quiet: bool = False
+    ) -> dict[str, Any]:
         """robofast's PWI server's ``Action("Status")`` (read only), when the
-        telescope offers it (``SupportedActions``, asked once); {} otherwise."""
+        telescope offers it (``SupportedActions``, asked once); {} otherwise.
+        ``quiet``: a failed read raises instead of being logged and
+        answered with {} (the periodic publisher logs, rate-limited)."""
         if t not in self._status_action:
             try:
-                actions = await tel.get("SupportedActions")
+                actions = await tel.get("SupportedActions", timeout=timeout)
                 self._status_action[t] = isinstance(actions, list) and "Status" in actions
             except (GrantRevoked, asyncio.CancelledError):
                 raise
             except Exception:
+                if quiet:
+                    raise
                 return {}
         if not self._status_action[t]:
             return {}
         try:
-            text = await tel.call("Action", "Status", "")
+            text = await tel.call("Action", "Status", "", timeout=timeout)
             out = json.loads(text) if isinstance(text, str) else text
             return out if isinstance(out, dict) else {}
         except (GrantRevoked, asyncio.CancelledError):
             raise
         except Exception as exc:
+            if quiet:
+                raise
             log.warning("%s: %s PWI status for the header: %r", self.name, t, exc)
             return {}
+
+    # -- telemetry between events (module doc) ------------------------------------
+
+    async def publish_pwi_status(self) -> None:
+        """Every ``pwi_status_interval``, each telescope's PWI status into
+        the registry (module doc, "Telemetry between events"). Runs until
+        cancelled; returns at once when the interval is 0."""
+        interval = self.config.pwi_status_interval
+        if not interval or interval <= 0:
+            return
+        failed_at: dict[str, float] = {}
+
+        async def one(name: str, unit: TelescopeUnit) -> None:
+            # Passive: a failed read never drops the driver or reconnects.
+            grant = unit.telescope.grant(f"{self.name}/telemetry/{name}", passive=True)
+            delay = interval
+            while True:
+                outcome = await self._pwi_publish_once(name, grant, failed_at)
+                delay = pwi_backoff(delay, outcome, interval)
+                await asyncio.sleep(delay)
+
+        await asyncio.gather(*(one(name, unit) for name, unit in self.units.items()))
+
+    async def _pwi_publish_once(self, t: str, grant: Grant, failed_at: dict[str, float]) -> str:
+        """One telescope's read and publish (never raises but for a
+        cancellation): ``"ok"``, ``"skipped"`` (owner busy, not connected,
+        no Status action) or ``"failed"`` (logged at most once a minute)."""
+        unit = self.units[t]
+        if unit.telescope.busy:
+            return "skipped"  # an observing command first; the next round reads
+        if not unit.telescope.connected:
+            return "skipped"  # never connect for telemetry: the observing task does
+        cfg = self.config
+        try:
+            async with asyncio.timeout(cfg.pwi_status_timeout + 1.0):
+                report = await self._pwi_status(
+                    t, grant, timeout=cfg.pwi_status_timeout, quiet=True
+                )
+        except asyncio.CancelledError:
+            raise
+        except NotConnectedYet:
+            return "skipped"
+        except Exception as exc:
+            now = time.monotonic()
+            if now - failed_at.get(t, -1e9) >= 60.0:
+                failed_at[t] = now
+                log.warning("%s: %s: PWI status for telemetry: %r", self.name, t, exc)
+            return "failed"
+        if not report:
+            return "skipped"
+        self._publish_pwi_report(t, report)
+        return "ok"
+
+    def _publish_pwi_report(self, t: str, report: dict[str, Any]) -> None:
+        """The PWI server's status report (:meth:`PWIMount.report
+        <robofast.devices.pwi_server.PWIMount.report>`) as registry values:
+        the names and FITS keywords the frame pipeline uses where it
+        publishes the same quantity (robofast.imaging)."""
+        age = 3 * self.config.pwi_status_interval
+
+        def num(v: Any) -> float | None:
+            if isinstance(v, bool) or not isinstance(v, int | float):
+                return None
+            return float(v) if math.isfinite(v) else None
+
+        def put(name: str, value: Any, unit: str = "", kw: str | None = None, c: str = "") -> None:
+            if value is not None:
+                self.registry.publish(
+                    f"{t}.{name}", value, max_age=age, unit=unit, keyword=kw, comment=c
+                )
+
+        pwi = report.get("pwi") if isinstance(report.get("pwi"), dict) else {}
+        if pwi.get("connected") is not False:
+            # (PWI not connected to the mount: its position is not one.)
+            put("tel.alt", num(pwi.get("alt_deg")), "deg", "ALT", "Altitude at exposure start")
+            put("tel.az", num(pwi.get("az_deg")), "deg", "AZ", "Azimuth at exposure start")
+            if isinstance(pwi.get("tracking"), bool):
+                put("tel.tracking", pwi["tracking"], "", "TRACKING", "Mount tracking")
+        # FOCPOS only where the frame pipeline reads a focuser at each light
+        # exposure's start anyway: elsewhere a header would gain a position
+        # up to an interval old (after an autofocus, the wrong one).
+        aux = {kind for _, _, kind in getattr(self.imaging, "_aux", {}).get(t, [])}
+        put(
+            "focuser.position",
+            num(pwi.get("focuser_position")),
+            "um",
+            "FOCPOS" if "focuser" in aux else None,
+            "Focuser position",
+        )
+        # Not rotator.mechanical: the PA calibration reads that name, and
+        # a telescope without a rotator device has it calibrated at 0.
+        put(
+            "rotator.pwi_mechanical", num(pwi.get("rotator_mech_deg")), "deg", c="PWI rotator angle"
+        )
+        rms = report.get("rms_error_arcsec")
+        if isinstance(rms, dict):
+            for axis, name in (("alt", "alt"), ("az", "azm")):
+                put(
+                    f"mount.{name}_rms_error_arcsec",
+                    num(rms.get(axis)),
+                    "arcsec",
+                    c=f"PWI2 {axis} encoder RMS error",
+                )
+        ota = report.get("ota")
+        if isinstance(ota, dict):
+            for key, value in ota.items():
+                if key == "fans_on":
+                    put("ota.fans_on", value if isinstance(value, bool) else None, c="OTA fans on")
+                else:
+                    put(f"ota.{key}", num(value), "C", c=f"OTA {key.replace('_', ' ')}")
 
     async def _guide_stats(self, telescopes: list[str]) -> dict[str, Any]:
         """Each feeding telescope's guide telemetry now (residual rms, flux,

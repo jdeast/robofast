@@ -43,7 +43,11 @@ errors the site configured as non-critical, such as sensors broken for
 years) is not a fault: it is logged once per change and shown in
 :meth:`SafetySupervisor.status` as ``enclosure_errors_noncritical``, and
 the enclosure operates. A ``fault``, an E-stop, or an error not so marked
-is a fault as before. :meth:`SafetySupervisor.clear_faults` is for an
+is a fault as before. A ``pac`` mapping in the reply (the Aqawan's
+controller readings: temperatures, humidity, doors, ...) is kept as it is
+and shown in :meth:`SafetySupervisor.status` as ``pac``, with its age, for
+the sequencer's telemetry (docs/telemetry.md); nothing acts on it.
+:meth:`SafetySupervisor.clear_faults` is for an
 operator (logged with their name), and goes out on the supervisor's
 privileged grant, since ``Action:ClearFaults`` is in
 :data:`ENCLOSURE_MEMBERS`.
@@ -203,6 +207,7 @@ import enum
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -631,6 +636,12 @@ class SafetySupervisor:
         self._alarmed_at: dict[str, float] = {}
         #: Since when the fault channel has failed to read (None: it reads).
         self._fault_unreadable_since: float | None = None
+        #: The enclosure controller's readings the fault channel carries
+        #: (its ``pac``: temperatures, humidity, doors, ...), and when they
+        #: were measured (``time.monotonic()``): passed on in :meth:`status`
+        #: for telemetry, never acted on.
+        self._pac: dict[str, Any] | None = None
+        self._pac_at = 0.0
         #: The enclosure reports an emergency stop (never cleared by the
         #: supervisor; the Aqawan's routine CLEAR_FAULTS clears its latch once
         #: it is released).
@@ -1108,6 +1119,9 @@ class SafetySupervisor:
             "alarms": list(self.alarms),
             "enforced_ago": None if self._enforced_at is None else now - self._enforced_at,
             "pinged_ago": None if self._pinged_at is None else now - self._pinged_at,
+            # The enclosure controller's readings from the last good fault
+            # read (telemetry; None: none), ``age`` s old.
+            "pac": self._pac_status(now),
         }
 
     # -- leases -----------------------------------------------------------
@@ -1440,6 +1454,7 @@ class SafetySupervisor:
             problem: str | None = f"cannot read enclosure faults: {exc}"
         else:
             self._fault_unreadable_since = None
+            self._note_pac(data)
             self._note_routine_clear(data)
             if error and self._error_noncritical(data):
                 error = False  # operates; noted, not a fault
@@ -1489,6 +1504,22 @@ class SafetySupervisor:
         self._note_estop(faulted)
         if self._fault_auto_clear():
             await self._auto_clear(faulted)
+
+    def _note_pac(self, data: dict[str, Any]) -> None:
+        """Keep the fault channel's controller readings (``pac``), if any,
+        for :meth:`status` (telemetry only)."""
+        pac = data.get("pac")
+        if not isinstance(pac, dict):
+            return
+        age = pac.get("age")
+        age = float(age) if isinstance(age, int | float) and math.isfinite(age) else 0.0
+        self._pac = {k: v for k, v in pac.items() if k != "age"}
+        self._pac_at = time.monotonic() - max(0.0, age)
+
+    def _pac_status(self, now: float) -> dict[str, Any] | None:
+        if self._pac is None:
+            return None
+        return {**self._pac, "age": round(now - self._pac_at, 3)}
 
     def _error_noncritical(self, data: dict[str, Any]) -> bool:
         """The channel marks its error non-critical (and nothing in it names

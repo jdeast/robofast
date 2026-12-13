@@ -177,6 +177,14 @@ ds9 t1.fits                      # or, to a running DS9: xpaset -p ds9 fits $PWD
 message with the downloaded file's `file://` URL; the console itself does
 not speak SAMP, since the browser cannot reach a desktop's SAMP hub.)
 
+## Recorded for the night
+
+The telemetry recorder (`python -m robofast.telemetry`, docs/telemetry.md)
+runs this page's aggregator every 10 s and keeps a compact line of what it
+gathers, and the weather every 60 s, in per-night files. It reads this
+console's config (its `telemetry` section) and is a separate service, so
+stopping either one does not affect the other.
+
 ## What an observer can do
 
 Each action is a `POST /console/api/<action>` with a JSON body, needs the

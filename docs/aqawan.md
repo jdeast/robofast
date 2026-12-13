@@ -57,6 +57,13 @@ idempotent, is never re-sent (and the server never sends it).
   blocks opening. If the enclosure is not closed, a second, louder alarm is
   raised and the supervisor closes it. A fault while closed only alarms: no
   close is re-sent.
+  The reply's `pac` carries the same STATUS's readings for telemetry
+  (`temperatures` in C, keyed `panel_exhaust`, `encl`, `encl_exhaust`,
+  `encl_intake`; `humidity`; `doors` `entry1`, `entry2`, `panel`; `fault`,
+  `error`, `op_mode`, `lights_on`; and `age`, the reading's age in s). The
+  supervisor shows them in `GET /status` as `pac`, and the sequencer
+  publishes them as `enclosure.*` (docs/telemetry.md). They cost the PAC no
+  extra request.
 - `Action("ClearFaults", note)` sends `CLEAR_FAULTS` then `CLEAR_ERRORS`, is
   logged with the note, and is refused unless both shutters report
   `CLOSED`. It is privileged at the dome owner (`"Action:ClearFaults"` in

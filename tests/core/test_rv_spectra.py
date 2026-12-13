@@ -1069,8 +1069,9 @@ async def test_regression_20261211_each_target_s_fau_exposure_is_used(make_rig, 
     """onsky 2026-12-11: the target's acquisition exposure (legacy
     fauexptime) never reached the guider, and the FAU autofocus exposed 2 s
     for a V 10.8 star (0 stars at every point). The guider gets the
-    target's exposure; the autofocus uses it, or is skipped when it is
-    longer than fau_autofocus_max_exptime."""
+    target's exposure and the autofocus uses it. By default there is no cap
+    (onsky 2026-12-12: the night's first target, at 15 s, went unfocused
+    under the 12 s cap)."""
     plan = StaticPlan(
         [
             spectrum_target("bright", acquisition={"exposure": 0.2}),
@@ -1084,10 +1085,27 @@ async def test_regression_20261211_each_target_s_fau_exposure_is_used(make_rig, 
     for g in rig.guiders:
         starts = rig.timeline.events("start", f"guider.{g.scope}")
         assert [e.detail.get("exposure") for e in starts] == [0.2, 15.0, None]
-        assert g.focus_kw == [{"target_exptime": 0.2}, {}]  # the faint one skipped
-    skipped = events(rig, "fau_autofocus_skipped")
-    assert len(skipped) == 2 and all("15 s" in e.detail["why"] for e in skipped)
+        assert g.focus_kw == [{"target_exptime": 0.2}, {"target_exptime": 15.0}, {}]
+    assert events(rig, "fau_autofocus_skipped") == []
     assert len(rig.spec.science()) == 3
+
+
+async def test_a_configured_fau_exposure_cap_skips_fainter_targets(make_rig, tmp_path):
+    plan = StaticPlan(
+        [
+            spectrum_target("bright", acquisition={"exposure": 0.2}),
+            spectrum_target("faint", acquisition={"exposure": 15.0}),
+        ],
+        ["t1", "t2"],
+    )
+    rig = _focus_rig(make_rig, tmp_path, plan)
+    rig.sequencer.config.fau_autofocus_max_exptime = 12.0
+    await run_to_end(rig)
+    for g in rig.guiders:
+        assert g.focus_kw == [{"target_exptime": 0.2}]
+    skipped = events(rig, "fau_autofocus_skipped")
+    assert len(skipped) == 2 and all("15 s > 12 s" in e.detail["why"] for e in skipped)
+    assert len(rig.spec.science()) == 2
 
 
 async def test_a_failed_fau_focus_does_not_stop_the_spectrum(make_rig, tmp_path):

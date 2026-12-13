@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from robofast import sequencer_service
+from robofast.sequencer import SequencerConfig
 
 
 class _Seq:
@@ -18,6 +19,7 @@ class _Seq:
         self.plan = SimpleNamespace()
         self.imaging = None
         self.units: dict = {}
+        self.config = SequencerConfig(pwi_status_interval=0)
         self.ran = False
 
     async def run(self) -> None:

@@ -21,7 +21,9 @@ Publishers:
 * :class:`Telemetry` (a background task): the weather bridge's
   ObservingConditions (read-only), the enclosure and the weather verdict from
   the safety supervisor's status (with the enclosure's operating mode,
-  ``OBSMODE``), the Sun and Moon (astropy); and the
+  ``OBSMODE``) and the enclosure controller's readings it passes on
+  (``enclosure.temp.*``, ``enclosure.humidity``, ``enclosure.door.*``, ...),
+  the Sun and Moon (astropy); and the
   static values (site, software version).
 """
 
@@ -365,6 +367,45 @@ class Telemetry:
                 max_age=age,
                 keyword="OBSMODE",
                 comment="Enclosure operating mode (docs/modes.md)",
+            )
+        pac = status.get("pac")
+        if isinstance(pac, dict):
+            self._publish_pac(pac, age)
+
+    def _publish_pac(self, pac: dict[str, Any], max_age: float) -> None:
+        """The enclosure controller's readings, as the supervisor passes
+        them on from its fault channel (the Aqawan PAC's STATUS: no read of
+        its own), measured ``age`` s before the supervisor answered.
+        Status only (no FITS keywords)."""
+        a = pac.get("age")
+        a = float(a) if isinstance(a, int | float) and math.isfinite(a) and a > 0 else 0.0
+        measured = datetime.fromtimestamp(utcnow().timestamp() - a, UTC)
+        values: list[tuple[str, Any, str]] = []
+        for key, unit in (("temperatures", "C"), ("doors", "")):
+            group = pac.get(key)
+            if isinstance(group, dict):
+                prefix = "temp" if key == "temperatures" else "door"
+                values += [(f"{prefix}.{k}", v, unit) for k, v in group.items()]
+        values += [
+            (k, pac.get(k), u)
+            for k, u in (
+                ("humidity", "%"),
+                ("fault", ""),
+                ("error", ""),
+                ("op_mode", ""),
+                ("lights_on", ""),
+            )
+        ]
+        for name, value, unit in values:
+            if value is None or isinstance(value, dict | list):
+                continue
+            self.registry.publish(
+                f"enclosure.{name}",
+                value,
+                max_age=max_age,
+                measured=measured,
+                unit=unit,
+                comment="Enclosure controller",
             )
 
     async def poll_sky(self) -> None:

@@ -16,6 +16,9 @@
     "and its alarms (a drop below the baseline, a sudden step down) on the page and so through the notifier.",
     "diskwatch: the disk watch's status file (deploy/diskwatch.example.json; docs/diskwatch.md): a Disks table",
     "for the whole site and an alarm per disk low, full or unreadable, and when the file goes stale.",
+    "telemetry: the night telemetry recorder's settings (python -m robofast.telemetry --config this file;",
+    "docs/telemetry.md); the console ignores them. Every 10 s one line of the state the console sees, every",
+    "60 s one line of the weather, to <night_dir>/telemetry-<night>.jsonl.gz and weather-<night>.jsonl.",
     "Every address is a 127.0.0.1 placeholder."
   ],
   "listen": "127.0.0.1:8400",
@@ -33,5 +36,6 @@
       "throughput": "/var/lib/robofast/throughput/status.json"
     }
   },
-  "refresh": 2.0
+  "refresh": 2.0,
+  "telemetry": {"night_dir": "/var/lib/robofast/nights", "interval": 10, "weather_interval": 60}
 }

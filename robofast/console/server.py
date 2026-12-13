@@ -183,6 +183,9 @@ class ConsoleConfig:
     sky_cache: float = 10.0
     record_lines: int = 40
     timeline_entries: int = 60
+    #: The night telemetry recorder's settings (robofast/telemetry.py,
+    #: docs/telemetry.md), which reads this file; the console ignores them.
+    telemetry: dict[str, Any] | None = None
 
 
 # -- responses ------------------------------------------------------------------------

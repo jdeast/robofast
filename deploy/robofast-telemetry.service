@@ -1,0 +1,37 @@
+# Example systemd unit for the night telemetry recorder (robofast/telemetry.py,
+# docs/telemetry.md). Not installed anywhere; copy and adapt. Paths below are
+# placeholders.
+#
+#   systemctl enable --now robofast-telemetry
+#
+# Every 10 s it gathers what the observer console shows (the same reads,
+# through the console's aggregator: status GETs and status files only) and
+# appends one line to <night_dir>/telemetry-<night>.jsonl.gz, and every 60 s
+# the weather to <night_dir>/weather-<night>.jsonl. It never commands
+# anything, and nothing waits for it. Check the config with
+#
+#   sudo -u robofast-console /opt/robofast/current/venv/bin/python -m robofast.telemetry \
+#       --config /etc/robofast/console.json --once
+
+[Unit]
+Description=robofast night telemetry recorder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The console's user: it reads the same configs and status files.
+User=robofast-console
+WorkingDirectory=/opt/robofast/current
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+ExecStart=/opt/robofast/current/venv/bin/python -m robofast.telemetry --config /etc/robofast/console.json
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/robofast
+
+[Install]
+WantedBy=multi-user.target

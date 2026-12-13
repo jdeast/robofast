@@ -25,6 +25,14 @@ A :class:`DeviceOwner` is the only path to one physical device. It:
   ``AtPark`` with NotConnected, so the park-before-open check refused every
   lease and T1 sat idle for the rest of the night.
 
+A *passive* grant (:meth:`DeviceOwner.grant`; background telemetry reads)
+never changes that state: with no connected driver its command raises
+:class:`NotConnectedYet` rather than connecting, and its timeouts and
+errors (NotConnected too) only raise -- the driver is kept, nothing
+reconnects, ``on_connect`` does not run. A stalled server (PWI2 around a
+focuser move) then costs the read, never a reconnect of the observing
+task's device.
+
 Components never hold the device object itself, only a :class:`Grant`.
 Revoking a grant is how a cancelled task is fenced off: any command it still
 has queued or tries later is rejected before it reaches the wire.
@@ -69,6 +77,10 @@ class DeviceTimeout(DeviceError):
     """A command did not complete within its timeout."""
 
 
+class NotConnectedYet(DeviceError):
+    """A passive grant's read found no connected driver (it never connects)."""
+
+
 class Unsupported(DeviceError):
     """The device (or the telescope) cannot do what was asked: an
     observation's filter or M3 port, a camera that cannot set its CCD
@@ -95,10 +107,15 @@ class Grant:
 
     _ids = itertools.count(1)
 
-    def __init__(self, owner: DeviceOwner, holder: str, privileged: bool) -> None:
+    def __init__(
+        self, owner: DeviceOwner, holder: str, privileged: bool, passive: bool = False
+    ) -> None:
         self.owner = owner
         self.holder = holder
         self.privileged = privileged
+        #: A passive grant's commands never change the owner's state
+        #: (:meth:`DeviceOwner.grant`).
+        self.passive = passive
         self.id = next(self._ids)
         self._lock = threading.Lock()
         self.revoked_at: float | None = None
@@ -212,7 +229,17 @@ class DeviceOwner:
 
     # -- grants -----------------------------------------------------------
 
-    def grant(self, holder: str, *, privileged: bool = False) -> Grant:
+    def grant(self, holder: str, *, privileged: bool = False, passive: bool = False) -> Grant:
+        """A grant for ``holder``. ``passive`` (background telemetry reads):
+        its commands never change the owner's or the device's connection
+        state. With no connected driver one raises :class:`NotConnectedYet`
+        instead of connecting; a timeout or an error (NotConnected
+        included) only raises: the driver is not dropped, nothing
+        reconnects, ``on_connect`` does not run."""
+        if passive and privileged:
+            raise ValueError("a passive grant cannot be privileged")
+        if passive:
+            return Grant(self, holder, False, passive=True)
         if privileged:
             if self._privileged_grant is not None:
                 raise NotAuthorized(
@@ -290,6 +317,8 @@ class DeviceOwner:
         t_sent = time.monotonic()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
+        if grant.passive:
+            return await self._send_passive(grant, op, member, args, timeout, t_sent)
         try:
             async with asyncio.timeout_at(deadline):
                 driver = await self._get_driver(timeout)
@@ -349,6 +378,31 @@ class DeviceOwner:
         )
         return result
 
+    async def _send_passive(
+        self, grant: Grant, op: str, member: str, args: tuple, timeout: float, t_sent: float
+    ) -> Any:
+        """A passive grant's command (:meth:`grant`): the connected driver
+        as it is; any failure only raises."""
+        driver = self._driver
+        if driver is None:
+            self.timeline.command(grant.holder, self.name, member, "not_connected")
+            raise NotConnectedYet(f"{self.name}.{member}: not connected (passive read skipped)")
+        try:
+            async with asyncio.timeout(timeout):
+                result = await _send_op(driver, op, member, args, timeout)
+        except (TimeoutError, DeviceTimeout):
+            self.timeline.command(grant.holder, self.name, member, "timeout", timeout=timeout)
+            raise DeviceTimeout(
+                f"{self.name}.{member} did not complete within {timeout} s (passive read)"
+            ) from None
+        except Exception as exc:
+            self.timeline.command(
+                grant.holder, self.name, member, "error", error=f"{type(exc).__name__}: {exc}"
+            )
+            raise DeviceError(f"{self.name}.{member}: {type(exc).__name__}: {exc}") from exc
+        self.timeline.command(grant.holder, self.name, member, "ok", dt=time.monotonic() - t_sent)
+        return result
+
     async def _execute(
         self,
         grant: Grant,
@@ -377,6 +431,9 @@ class DeviceOwner:
                         " (previous command still running)"
                     )
                 timeout -= time.monotonic() - t0
+            if grant.passive and self._driver is None:
+                self.timeline.command(grant.holder, self.name, member, "not_connected")
+                raise NotConnectedYet(f"{self.name}.{member}: not connected (passive read skipped)")
             try:
                 t_sent = grant._stamp_if_live()
             except GrantRevoked:

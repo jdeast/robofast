@@ -171,9 +171,16 @@ console alike:
   every `pwi_status_interval` (15 s; 0 turns it off; each read bounded by
   `pwi_status_timeout`, 5 s; both in the enclosure config's `sequencer`
   section), whether the telescope is idle, slewing or guiding. It is a read
-  on its own grant: no lease, no command, and it skips a round while the
-  telescope has a command queued or running. A failure is logged at most
-  once a minute per telescope. It publishes, per telescope, with
+  on its own *passive* grant (`robofast/owner.py`): no lease, no command,
+  and it never changes the device's state. A read that times out or fails
+  does not drop the owner's driver and reconnects nothing, now or at the
+  observing task's next command (PWI2 stalls around focuser moves on site).
+  While the owner has no connected driver, the round is skipped rather than
+  connecting. It also skips a round while the telescope has a command
+  queued or running. After a failure that telescope backs off: the wait
+  doubles (from twice the interval) up to 120 s, and is back to the
+  interval after a read that works. A failure is logged at most once a
+  minute per telescope. It publishes, per telescope, with
   `max_age` three intervals:
 
   | Name | From the report | Unit | FITS keyword |

@@ -193,13 +193,20 @@ the telescope is idle, slewing or guiding, and publishes ``tel.alt``,
 ``rotator.pwi_mechanical`` and ``ota.*`` (docs/telemetry.md), with the
 FITS keywords the frame pipeline gives the same values (none for the
 rest: headers do not change). It is a read on
-its own non-privileged grant on the telescope's owner (no lease is needed
-to read, and none is taken): it never commands, and it skips a round while
-the owner has a command queued or running, so it does not delay the
-observing task's commands (one that arrives during the read waits for it,
-at most ``pwi_status_timeout``). A telescope without the action (not
-robofast's PWI server) is not read. A failure is logged at most once a
-minute per telescope and changes nothing else.
+its own *passive* grant on the telescope's owner (robofast.owner; no lease
+is needed to read, and none is taken): it never commands, and it never
+changes the device's state -- a read that times out or fails does not drop
+the owner's driver or reconnect anything (on site PWI2 stalls around
+focuser moves; a reconnect mid-observation for a telemetry read is not
+acceptable), and while the owner has no connected driver the round is
+skipped rather than connecting. It also skips a round while the owner has
+a command queued or running, so it does not delay the observing task's
+commands (one that arrives during the read waits for it, at most
+``pwi_status_timeout``). A telescope without the action (not robofast's
+PWI server) is not read. After a failure that telescope backs off: the
+wait doubles, up to 120 s, and is back to the interval after a read that
+works (:func:`pwi_backoff`). A failure is logged at most once a minute per
+telescope and changes nothing else.
 
 Camera cooling
 --------------
@@ -468,7 +475,14 @@ from robofast.lamps import LampSetup, lamps_off, switch_status
 from robofast.modes import ModeGate
 from robofast.night_state import NightState
 from robofast.orbit import Orbit
-from robofast.owner import DeviceError, DeviceOwner, Grant, GrantRevoked, Unsupported
+from robofast.owner import (
+    DeviceError,
+    DeviceOwner,
+    Grant,
+    GrantRevoked,
+    NotConnectedYet,
+    Unsupported,
+)
 from robofast.plan import Idle, Observation, PlanProvider, as_plan
 from robofast.pointmodel import PointingCorrector
 from robofast.recovery import MountAccess, RecoveryLadder, RecoveryResult, run_hook
@@ -965,6 +979,21 @@ class SequencerConfig:
     #: by ``pwi_status_timeout``.
     pwi_status_interval: float = 15.0
     pwi_status_timeout: float = 5.0
+
+
+#: The longest wait between PWI status reads for a telescope whose reads
+#: keep failing (module doc, "Telemetry between events").
+PWI_BACKOFF_MAX = 120.0
+
+
+def pwi_backoff(delay: float, outcome: str, interval: float) -> float:
+    """The wait before a telescope's next PWI status read: ``interval``
+    after a read that worked or was skipped; after a failure, the last wait
+    doubled (at least ``2 * interval``), capped at :data:`PWI_BACKOFF_MAX`
+    (but never below ``interval``)."""
+    if outcome != "failed":
+        return interval
+    return max(interval, min(max(2 * delay, 2 * interval), PWI_BACKOFF_MAX))
 
 
 #: Job states that mean the spectrograph is exposing (no restart then).
@@ -5381,23 +5410,28 @@ class Sequencer:
         interval = self.config.pwi_status_interval
         if not interval or interval <= 0:
             return
-        grants = {
-            name: unit.telescope.grant(f"{self.name}/telemetry/{name}")
-            for name, unit in self.units.items()
-        }
         failed_at: dict[str, float] = {}
-        while True:
-            await asyncio.gather(
-                *(self._pwi_publish_once(name, grant, failed_at) for name, grant in grants.items())
-            )
-            await asyncio.sleep(interval)
 
-    async def _pwi_publish_once(self, t: str, grant: Grant, failed_at: dict[str, float]) -> bool:
+        async def one(name: str, unit: TelescopeUnit) -> None:
+            # Passive: a failed read never drops the driver or reconnects.
+            grant = unit.telescope.grant(f"{self.name}/telemetry/{name}", passive=True)
+            delay = interval
+            while True:
+                outcome = await self._pwi_publish_once(name, grant, failed_at)
+                delay = pwi_backoff(delay, outcome, interval)
+                await asyncio.sleep(delay)
+
+        await asyncio.gather(*(one(name, unit) for name, unit in self.units.items()))
+
+    async def _pwi_publish_once(self, t: str, grant: Grant, failed_at: dict[str, float]) -> str:
         """One telescope's read and publish (never raises but for a
-        cancellation). False: not read (skipped, unsupported, failed)."""
+        cancellation): ``"ok"``, ``"skipped"`` (owner busy, not connected,
+        no Status action) or ``"failed"`` (logged at most once a minute)."""
         unit = self.units[t]
         if unit.telescope.busy:
-            return False  # an observing command first; the next round reads
+            return "skipped"  # an observing command first; the next round reads
+        if not unit.telescope.connected:
+            return "skipped"  # never connect for telemetry: the observing task does
         cfg = self.config
         try:
             async with asyncio.timeout(cfg.pwi_status_timeout + 1.0):
@@ -5406,16 +5440,18 @@ class Sequencer:
                 )
         except asyncio.CancelledError:
             raise
+        except NotConnectedYet:
+            return "skipped"
         except Exception as exc:
             now = time.monotonic()
             if now - failed_at.get(t, -1e9) >= 60.0:
                 failed_at[t] = now
                 log.warning("%s: %s: PWI status for telemetry: %r", self.name, t, exc)
-            return False
+            return "failed"
         if not report:
-            return False
+            return "skipped"
         self._publish_pwi_report(t, report)
-        return True
+        return "ok"
 
     def _publish_pwi_report(self, t: str, report: dict[str, Any]) -> None:
         """The PWI server's status report (:meth:`PWIMount.report

@@ -2,18 +2,23 @@
 events"; docs/telemetry.md): the sequencer reads each telescope's PWI
 ``Action("Status")`` every ``pwi_status_interval`` and publishes it to the
 value registry. It publishes on its interval, survives failures and
-timeouts (logged at most once a minute), does nothing with the interval 0,
-skips a round while the telescope's owner is busy, and leaves an observing
-rig alone."""
+timeouts (logged at most once a minute) and backs off after them, does
+nothing with the interval 0, skips a round while the telescope's owner is
+busy, and leaves an observing rig alone. It never changes the device's
+state: a failed read keeps the owner's driver (no reconnect, now or at the
+next observing command), and with no connected driver it does not
+connect."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
+import time
 from typing import Any
 
 from robofast.registry import Telemetry, ValueRegistry
+from robofast.sequencer import PWI_BACKOFF_MAX, pwi_backoff
 from robofast.testing.checks import wait_until
 from robofast.testing.fakes import FakeDeviceError, FakePWI
 
@@ -29,6 +34,7 @@ class PWIReport(FakePWI):
     def __init__(self) -> None:
         super().__init__()
         self.reads = 0
+        self.read_at: list[float] = []
         self.fail: str | None = None
         self.alt: float | None = 61.25
 
@@ -53,6 +59,7 @@ class PWIReport(FakePWI):
     def action(self, name: str, parameters: str = "") -> str:
         if name.lower() == "status":
             self.reads += 1
+            self.read_at.append(time.monotonic())
             if self.fail:
                 raise FakeDeviceError(self.fail)
         return super().action(name, parameters)
@@ -62,6 +69,11 @@ def with_report(rig, i: int = 0) -> PWIReport:
     report = PWIReport()
     rig.tels[i].pwi = report
     return report
+
+
+async def connect(rig, i: int = 0) -> None:
+    """The observing task's first command connects the owner's driver."""
+    await rig.owners[f"t{i + 1}.telescope"].grant("observer").get("Connected")
 
 
 async def run_publisher(seq):
@@ -83,6 +95,7 @@ async def test_publishes_on_its_interval(make_rig):
     rig = make_rig(seq={"pwi_status_interval": INTERVAL, "pwi_status_timeout": 0.3})
     report = with_report(rig)
     seq = rig.sequencer
+    await connect(rig)
     task = await run_publisher(seq)
     try:
         await wait_until(lambda: report.reads >= 1, 2, what="the first read")
@@ -146,12 +159,13 @@ async def test_interval_zero_does_nothing(make_rig):
 
 async def test_not_a_pwi_server_is_not_read(make_rig):
     rig = make_rig(seq={"pwi_status_interval": INTERVAL})
+    await connect(rig)
     task = await run_publisher(rig.sequencer)
     try:
         await asyncio.sleep(4 * INTERVAL)
     finally:
         await stop(task)
-    sent = rig.timeline.commands(outcome="sent")
+    sent = [e for e in rig.timeline.commands(outcome="sent") if e.source != "observer"]
     assert [e.what for e in sent] == ["SupportedActions"]  # asked once
     assert rig.sequencer.registry.get("t1.tel.alt") is None
 
@@ -161,25 +175,40 @@ async def test_survives_errors_and_logs_once_a_minute(make_rig, caplog):
     rig = make_rig(seq={"pwi_status_interval": INTERVAL, "pwi_status_timeout": 0.3})
     report = with_report(rig)
     report.fail = "PWI2 not answering"
+    await connect(rig)
     task = await run_publisher(rig.sequencer)
     try:
-        await wait_until(lambda: report.reads >= 4, 3, what="several failed reads")
+        await wait_until(lambda: report.reads >= 4, 5, what="several failed reads")
         logged = [r for r in caplog.records if "PWI status for telemetry" in r.getMessage()]
         assert len(logged) == 1 and "PWI2 not answering" in logged[0].getMessage()
         assert not task.done()
+        # Backing off: each wait twice the last (2, 4, 8 intervals).
+        gaps = [b - a for a, b in zip(report.read_at, report.read_at[1:], strict=False)]
+        for gap, want in zip(gaps, (2, 4, 8), strict=False):
+            assert want * INTERVAL * 0.9 < gap < want * INTERVAL + 0.15, gaps
         report.fail = None
         await wait_until(
-            lambda: rig.sequencer.registry.get("t1.tel.alt") is not None, 2, what="recovered"
+            lambda: rig.sequencer.registry.get("t1.tel.alt") is not None, 5, what="recovered"
         )
+        # A read that works: back to the interval.
+        n = report.reads
+        await asyncio.sleep(4 * INTERVAL)
+        assert report.reads - n >= 3
     finally:
         await stop(task)
 
 
-async def test_survives_a_timeout(make_rig, caplog):
+async def test_a_timed_out_read_keeps_the_driver(make_rig, caplog):
+    """A stalled PWI server (PWI2 around a focuser move): the telemetry
+    read times out, but the owner keeps its driver, and the observing
+    task's next command goes out on it, with no reconnect."""
     caplog.set_level(logging.WARNING, logger="robofast.sequencer")
     rig = make_rig(seq={"pwi_status_interval": INTERVAL, "pwi_status_timeout": 0.2})
     report = with_report(rig)
     seq = rig.sequencer
+    owner = rig.owners["t1.telescope"]
+    await connect(rig)
+    generation = owner._generation
     task = await run_publisher(seq)
     try:
         await wait_until(lambda: value(seq, "t1.tel.alt") is not None, 2, what="first read")
@@ -190,12 +219,71 @@ async def test_survives_a_timeout(make_rig, caplog):
             what="the timeout logged",
         )
         assert "DeviceTimeout" in caplog.text and not task.done()
+        assert owner.connected and owner._generation == generation
         rig.tel.unhang()
+        # The observing task's next command: the same driver, no reconnect.
+        assert await owner.grant("observer").get("Altitude") is not None
+        assert owner._generation == generation
+        assert not rig.timeline.events("driver_discarded")
+        assert not [
+            e
+            for e in rig.timeline.commands()
+            if e.what == "Connected" and e.outcome == "sent" and e.source != "observer"
+        ]
         report.alt = 10.0
         await wait_until(lambda: value(seq, "t1.tel.alt") == 10.0, 3, what="reads again")
     finally:
         rig.tel.unhang()
         await stop(task)
+    assert owner._generation == generation and not rig.timeline.events("reconnected")
+
+
+async def test_never_connects_a_disconnected_driver(make_rig):
+    """No connected driver (nothing has connected the telescope yet): the
+    publisher skips its rounds and sends nothing, not even Connected."""
+    rig = make_rig(seq={"pwi_status_interval": INTERVAL})
+    report = with_report(rig)
+    owner = rig.owners["t1.telescope"]
+    task = await run_publisher(rig.sequencer)
+    try:
+        await asyncio.sleep(4 * INTERVAL)
+    finally:
+        await stop(task)
+    assert not owner.connected and report.reads == 0
+    assert not rig.timeline.commands()  # nothing sent, nothing attempted
+
+
+async def test_a_restarted_server_is_not_reconnected_by_telemetry(make_rig):
+    """The device server restarted (Alpaca NotConnected): the observing
+    task's commands would connect it again; a telemetry read only fails,
+    and sends no Connected=True."""
+    rig = make_rig(seq={"pwi_status_interval": INTERVAL, "pwi_status_timeout": 0.3})
+    report = with_report(rig)
+    owner = rig.owners["t1.telescope"]
+    await connect(rig)
+    grant = owner.grant("seq/telemetry/t1", passive=True)
+    rig.tel.restart()  # Connected false; members raise NotConnected
+    assert await rig.sequencer._pwi_publish_once("t1", grant, {}) == "failed"
+    assert rig.tel.Connected is False and report.reads == 0
+    assert not [
+        e for e in rig.timeline.commands() if e.what == "Connected" and e.source != "observer"
+    ]
+    assert not rig.timeline.events("reconnected") and owner.connected
+
+
+def test_backoff_schedule():
+    """After a failure the wait doubles (from twice the interval) up to
+    120 s; a read that works, or a skipped round, resets it."""
+    d, waits = 15.0, []
+    for _ in range(5):
+        d = pwi_backoff(d, "failed", 15.0)
+        waits.append(d)
+    assert waits == [30.0, 60.0, 120.0, 120.0, 120.0] and PWI_BACKOFF_MAX == 120.0
+    assert pwi_backoff(120.0, "ok", 15.0) == 15.0
+    assert pwi_backoff(60.0, "skipped", 15.0) == 15.0
+    assert pwi_backoff(15.0, "ok", 15.0) == 15.0
+    # An interval above the cap is never shortened.
+    assert pwi_backoff(200.0, "failed", 200.0) == 200.0
 
 
 async def test_skips_a_busy_telescope(make_rig):
@@ -209,15 +297,15 @@ async def test_skips_a_busy_telescope(make_rig):
     held = asyncio.create_task(other.get("Altitude"))
     try:
         await wait_until(lambda: rig.owners["t1.telescope"].busy, 1, what="owner busy")
-        grant = rig.owners["t1.telescope"].grant("seq/telemetry/t1")
-        assert await seq._pwi_publish_once("t1", grant, {}) is False
+        grant = rig.owners["t1.telescope"].grant("seq/telemetry/t1", passive=True)
+        assert await seq._pwi_publish_once("t1", grant, {}) == "skipped"
         assert report.reads == 0
         assert not [e for e in rig.timeline.commands(outcome="sent") if e.source != "observer"]
     finally:
         rig.tel.unhang()
         await held
     assert not rig.owners["t1.telescope"].busy
-    assert await seq._pwi_publish_once("t1", grant, {}) is True and report.reads == 1
+    assert await seq._pwi_publish_once("t1", grant, {}) == "ok" and report.reads == 1
 
 
 async def test_does_not_disturb_an_observing_rig(make_rig):

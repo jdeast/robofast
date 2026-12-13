@@ -20,7 +20,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from robofast.console.aggregate import Aggregator, ConsoleEnclosure
+from robofast.console.aggregate import Aggregator
 from robofast.telemetry import (
     Recorder,
     TelemetryConfig,
@@ -168,7 +168,7 @@ async def rig(tmp_path):
 
     def build(**kw):
         path = write_config(tmp_path, **kw)
-        config, enclosures, timeout, disk = load(path)
+        config, enclosures, timeout, _disk = load(path)
         sources = Sources()
         http = httpx.AsyncClient(transport=httpx.MockTransport(sources.handler))
         made.append(http)
@@ -269,7 +269,7 @@ async def test_slow_source_is_bounded(rig, tmp_path):
     server = await asyncio.start_server(slow, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     try:
-        rec, sources, _ = rig(guider=f"http://127.0.0.1:{port}")
+        rec, _sources, _ = rig(guider=f"http://127.0.0.1:{port}")
         # The guider goes over a real socket; the rest stays on the fakes.
         real = httpx.AsyncClient(trust_env=False)
         fake = rec.aggregator.http
@@ -330,7 +330,7 @@ async def test_night_rollover(rig, tmp_path):
 
 
 async def test_gzip_append_survives_reopen_and_crash(rig, tmp_path):
-    rec, _, clock = rig()
+    rec, _, _clock = rig()
     for i in range(3):
         await rec.tick(mono=10.0 * i)
     path = telemetry_file(tmp_path)
@@ -355,7 +355,7 @@ async def test_gzip_append_survives_reopen_and_crash(rig, tmp_path):
 
 
 async def test_weather_cadence(rig, tmp_path):
-    rec, sources, _ = rig()
+    rec, _sources, _ = rig()
     for i in range(19):  # 0..180 s every 10 s
         await rec.tick(mono=10.0 * i)
     wx = read_lines(tmp_path / "nights" / "weather-n20261211.jsonl")
@@ -412,7 +412,7 @@ def test_load_one_enclosure_config(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path.parent)  # a relative path to the config
     _, enclosures, _, _ = load(Path(tmp_path.name) / "aqawan1.json", {"night_dir": "n"})
     assert enclosures["aqawan1"].status_file == tmp_path / "seq-status.json"
-    config, enclosures, timeout, _ = load(
+    config, enclosures, _timeout, _ = load(
         tmp_path / "aqawan1.json", {"night_dir": str(tmp_path / "n")}
     )
     assert list(enclosures) == ["aqawan1"] and config.interval == 10.0

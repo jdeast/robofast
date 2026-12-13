@@ -44,10 +44,10 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from robofast.clock import NightRule
 
@@ -136,9 +136,9 @@ class _Inputs:
 
 def _in_night(t: datetime, night: str, rule: NightRule | None, zone: Any) -> bool:
     """Whether a log timestamp (naive, in ``zone``) belongs to ``night``."""
-    if rule is not None:
-        return rule.name(t.replace(tzinfo=zone if zone is not None else rule.zone)) == night
-    return f"n{(t - timedelta(hours=12)):%Y%m%d}" == night
+    if rule is None:
+        return True
+    return rule.name(t.replace(tzinfo=zone if zone is not None else rule.zone)) == night
 
 
 def gather(
@@ -155,10 +155,8 @@ def gather(
 
     Service logs run across nights, so only their events of ``night`` are
     kept: those that ``night_rule`` names ``night``, their timestamps read in
-    ``log_zone`` (default: the rule's zone). Without a rule, an event belongs
-    to the night whose local evening date is its timestamp less 12 h (the
-    default rule, ``local_evening`` with a noon rollover, in the logs' own
-    time)."""
+    ``log_zone`` (default: the rule's zone). Without a rule every event is
+    kept (a simulated night's logs carry host times, not the night's)."""
     root = Path(data_root)
     inp = _Inputs(night)
     for p in sorted(root.rglob(f"{night}/*.frames.jsonl")):
@@ -174,7 +172,9 @@ def gather(
     for p in plan_records:
         inp.plan += _read_jsonl(Path(p))
     for p in logs:
-        inp.events += [e for e in parse_timeline_log(p) if _in_night(e["t"], night, night_rule, log_zone)]
+        inp.events += [
+            e for e in parse_timeline_log(p) if _in_night(e["t"], night, night_rule, log_zone)
+        ]
     inp.events.sort(key=lambda e: e["t"])
     if history is not None:
         for p in sorted(Path(history).glob("report-*.json")):
@@ -616,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--site-config",
         default=None,
-        help="a config with the site's 'site' section: its night rule picks the logs' events of --night",
+        help="a config with the site's 'site' section: keep only --night's log events",
     )
     ap.add_argument(
         "--log-timezone",
@@ -627,7 +627,9 @@ def main(argv: list[str] | None = None) -> int:
         "--throughput", default=None, help="throughput config: ingest the night, add its section"
     )
     args = ap.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
     rule = None
     if args.site_config:
         rule = NightRule.from_site(json.loads(Path(args.site_config).read_text()).get("site"))

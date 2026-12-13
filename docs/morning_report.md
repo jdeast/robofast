@@ -22,9 +22,8 @@ exits 1.
 Service logs run across nights, so the report keeps only the log events of
 `--night`. With `--site-config` (any config with the site's `site` section),
 the site's night rule decides (`robofast/clock.py`, `NightRule`), reading the
-logs' timestamps in `--log-timezone` (default: the site's zone). Without it,
-an event belongs to the night whose evening date is its timestamp less 12 h,
-in the logs' own time.
+logs' timestamps in `--log-timezone` (default: the site's zone). Without it
+every event of the logs is kept (give a site config for a real site).
 
 | Section | From |
 |---|---|

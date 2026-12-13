@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sys
 
+from robofast.clock import NightRule
 from robofast.morning import QAConfig, build_report, gather, main, render_markdown
 
 NIGHT = "n20261109"
@@ -143,8 +144,8 @@ def test_regression_20261211_repeated_alarms_are_one_line_each(tmp_path):
 def test_regression_20261213_report_keeps_only_its_nights_log_events(tmp_path):
     """12-13: the service logs run across nights, and the report for
     n20261212 listed 22 openings and a telescope that gave up, all from
-    earlier nights. Only the events of the report's night are kept: by the
-    site's night rule with --site-config, else by local evening date."""
+    earlier nights. With the site's night rule (--site-config), only the
+    events of the report's night are kept."""
     plan, log = write_night(tmp_path)
     earlier = [
         "2026-11-09 01:00:00,000 INFO robofast.timeline: aqawan1: enclosure_open {'lease': 0}",
@@ -153,7 +154,10 @@ def test_regression_20261213_report_keeps_only_its_nights_log_events(tmp_path):
     ]
     later = ["2026-11-10 12:00:00,000 INFO robofast.timeline: aqawan1: enclosure_open {'lease': 9}"]
     log.write_text("\n".join(earlier) + "\n" + log.read_text() + "\n".join(later) + "\n")
-    rep = build_report(gather(NIGHT, tmp_path / "data", plan_records=[plan], logs=[log]))
+    rule = NightRule.from_site({"timezone": "America/Phoenix"})
+    rep = build_report(
+        gather(NIGHT, tmp_path / "data", plan_records=[plan], logs=[log], night_rule=rule)
+    )
     assert rep["enclosure"]["openings"] == 1
     assert not any(a["what"] == "giving_up" for a in rep["alarms"])
     assert "a telescope gave up for the night" not in rep["qa"]["look_at"]
@@ -171,7 +175,10 @@ def test_regression_20261213_report_keeps_only_its_nights_log_events(tmp_path):
     site.write_text(json.dumps({"site": {"timezone": "America/Phoenix"}}))
     out = tmp_path / "reports"
     args = ["--night", NIGHT, "--data-root", str(tmp_path / "data"), "--out", str(out)]
-    assert main([*args, "--log", str(utc_log), "--site-config", str(site), "--log-timezone", "UTC"]) == 0
+    assert (
+        main([*args, "--log", str(utc_log), "--site-config", str(site), "--log-timezone", "UTC"])
+        == 0
+    )
     rep = json.loads((out / f"report-{NIGHT}.json").read_text())
     assert rep["enclosure"]["openings"] == 1
     assert [c["time"] for c in rep["enclosure"]["closes"]] == ["2026-11-10T18:59:00"]

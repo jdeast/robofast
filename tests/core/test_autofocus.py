@@ -358,11 +358,44 @@ async def test_a_hung_focuser_times_out_through_the_owner(calibrated):
     rig.focuser.unhang()
 
 
-async def test_positions_beyond_the_focuser_range_fail_without_moving(calibrated):
+async def test_positions_beyond_the_focuser_range_are_never_sent(calibrated):
+    # The V-curve's points fall past the travel: it falls back to a sweep
+    # that fits the travel (here it finds no star: focus is far outside).
     rig = Rig(scene(2.0), position=1000, max_step=3000)
     res = await rig.autofocus(store=calibrated).run("vcurve", start=1000)
-    assert not res.success and "outside" in res.message
-    assert rig.focuser.moves == []
+    assert not res.success
+    assert "outside the focuser's travel" in res.fallbacks[0]
+    assert rig.focuser.moves and all(0 <= m <= 3000 for m in rig.focuser.moves)
+
+
+async def test_regression_20261211_vcurve_points_past_the_travel_fall_back_to_a_sweep(
+    calibrated,
+):
+    """onsky 2026-12-11 22:27 MST: T4's first robotic FAU V-curve failed at
+    once, 'focus position 30347 outside [100, 30000]' (its far point), with
+    focus at 24300 well inside the travel. Now the method falls back to a
+    sweep that slides to fit the travel, and nothing past a limit is sent."""
+    af0 = Rig(scene(2.0)).autofocus(store=calibrated)
+    near, far = af0.offsets()
+    top = round(TRUE_FOCUS + (near + far) / 2)  # between the near and far points
+    rig = Rig(scene(2.0, seed=5), max_step=60000)
+    cfg = config(max_position=top)
+    res = await rig.autofocus(cfg, store=calibrated).run("vcurve", start=TRUE_FOCUS)
+    assert res.success and res.used == "sweep", res.message
+    assert "outside the focuser's travel" in res.fallbacks[0]
+    assert all(m <= top for m in rig.focuser.moves)
+    assert abs(res.focus - TRUE_FOCUS) < tolerance(2.0)
+
+
+async def test_a_calibration_sweep_slides_inside_the_travel(calibrated):
+    rig = Rig(scene(2.0, seed=11))
+    half = 1.2 * rig.autofocus().offsets()[1]  # the default calibration half-width
+    top = round(TRUE_FOCUS + 150 + 0.8 * half)  # the window's top end is past it
+    res = await rig.autofocus(config(max_position=top)).calibrate(start=TRUE_FOCUS + 150)
+    assert all(m <= top for m in rig.focuser.moves)
+    assert max(rig.focuser.moves) >= top - 1  # slid down to the limit, not cut
+    assert res.success, res.message
+    assert abs(res.focus - TRUE_FOCUS) < tolerance(2.0)
 
 
 # -- the temperature model -----------------------------------------------------------

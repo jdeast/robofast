@@ -330,6 +330,27 @@ def test_request_acquisition_config_round_trips():
     assert Configuration.from_dict(c, "c").acquisition == {}
 
 
+def test_regression_20261211_the_acquisition_exposure_is_kept():
+    """onsky 2026-12-11: acquisition_config.exposure_time (legacy fauexptime,
+    0.01-30 s by brightness) was accepted and dropped, so every target was
+    acquired at the guider's 3 s: HIP28035 (V 10.8, 15 s) was never found."""
+    from robofast.request_model import Configuration
+
+    from .test_dispatch import group
+
+    g = group("acq", ics=[{"exposure_time": 30.0, "exposure_count": 1}])
+    c = g["requests"][0]["configurations"][0]
+    c["acquisition_config"] = {"exposure_time": 15.0}
+    conf = Configuration.from_dict(c, "c")
+    assert conf.acquisition == {"exposure": 15.0}
+    assert Configuration.from_dict(conf.to_dict(), "c").acquisition == conf.acquisition
+    c["acquisition_config"] = {"mode": "WCS", "exposure_time": 0.01}
+    assert Configuration.from_dict(c, "c").acquisition == {"mode": "SOLVE", "exposure": 0.01}
+    c["acquisition_config"] = {"exposure_time": 0}
+    with pytest.raises(ValueError, match="exposure_time"):
+        Configuration.from_dict(c, "c")
+
+
 def test_vetting_predicts_the_acquisition_branch(nu):
     from robofast.vetting import PortGeometry, vet
 

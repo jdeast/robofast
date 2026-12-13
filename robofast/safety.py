@@ -690,6 +690,10 @@ class SafetySupervisor:
         #: closing roof (request_open).
         self._close_committed = False
         self._enforced_at: float | None = None
+        #: While the loop waits (bounded, ``park_wait``) for the telescopes to
+        #: park before a routine close, it is busy, not stuck: the heartbeat
+        #: goes on (:meth:`_park_all`).
+        self._parking_at: float | None = None
         self._pinged_at: float | None = None
         #: Set as :meth:`run` stops: the loops end on it even if their cancel
         #: was lost inside an httpx request (:mod:`robofast.cancel`), and
@@ -1903,8 +1907,28 @@ class SafetySupervisor:
         """Roll-off roofs: give the sequencer's cleanup a bounded chance to
         park, then park every telescope ourselves (in parallel); the close
         goes ahead regardless."""
-        cfg = self.config
         lease = self._lease
+        alive = asyncio.ensure_future(self._parking_keepalive())
+        try:
+            await self._park_all_waits(lease)
+        finally:
+            alive.cancel()
+            await asyncio.gather(alive, return_exceptions=True)
+            self._parking_at = None
+
+    async def _parking_keepalive(self) -> None:
+        """Mark the loop busy, not stuck, while it waits for the park: a
+        routine close at lease release waited ~36 s for the parks, the loop
+        counted as stuck after 15 s and the heartbeat was withheld (onsky
+        2026-12-11), so the PAC's own timer could have closed the roof on
+        telescopes still parking -- the collision the wait is there for."""
+        beat = min(0.5, self.config.heartbeat_max_loop_age / 3)
+        while True:
+            self._parking_at = time.monotonic()
+            await asyncio.sleep(beat)
+
+    async def _park_all_waits(self, lease: Any) -> None:
+        cfg = self.config
         if lease is not None and not lease.released.is_set():
             try:
                 await asyncio.wait_for(lease.released.wait(), cfg.park_wait / 2)
@@ -2111,6 +2135,8 @@ class SafetySupervisor:
         # pings would keep the hardware from closing by itself.
         while not self._stopping:
             enforced = self._enforced_at
+            if enforced is not None and self._parking_at is not None:
+                enforced = max(enforced, self._parking_at)
             age = None if enforced is None else time.monotonic() - enforced
             if age is not None and age <= cfg.heartbeat_max_loop_age:
                 try:

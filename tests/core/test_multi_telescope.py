@@ -106,9 +106,10 @@ async def test_one_telescope_errors_repeatedly_gives_up_the_other_continues(make
 
 
 async def test_both_fail_the_enclosure_closes_during_the_backoff(make_rig):
-    """With no telescope left working, the generation ends: the lease is
-    released (closing the enclosure) and the next waits a full backoff."""
-    rig = make_rig(telescopes=2, safety=dict(reopen_hold=0.1))
+    """backoff_keeps_open False: with no telescope left working, the
+    generation ends: the lease is released (closing the enclosure) and the
+    next waits a full backoff."""
+    rig = make_rig(telescopes=2, safety=dict(reopen_hold=0.1), seq={"backoff_keeps_open": False})
     await _both_observing(rig)
     for cam in rig.cams:
         cam.fail("camera gone")
@@ -121,6 +122,29 @@ async def test_both_fail_the_enclosure_closes_during_the_backoff(make_rig):
     assert gap >= 0.5
     assert tl.events("night_over")
     await wait_until(lambda: rig.dome_closed() and rig.parked(), 2)
+    assert_generations_disjoint(tl, "seq")
+
+
+async def test_regression_20261210_both_backing_off_keeps_the_enclosure_open(make_rig):
+    """onsky 2026-12-10 21:53 MST: T1 and T2 both in error backoff ended the
+    generation and closed Aqawan 1 under a clear sky; legacy kept the roof
+    open between targets. By default a telescope waiting out its backoff
+    keeps the generation open: one generation, the enclosure open through
+    the backoffs, closed only when every telescope has given up."""
+    rig = make_rig(telescopes=2, safety=dict(reopen_hold=0.1))
+    await _both_observing(rig)
+    for cam in rig.cams:
+        cam.fail("camera gone")
+    tl = rig.timeline
+    await wait_until(
+        lambda: len(tl.events("telescope_backoff")) >= 2, BOUND, what="both backing off"
+    )
+    assert rig.dome_open() and not tl.events("lease_released")
+    await wait_until(lambda: rig.sequencer.gave_up, BOUND, what="every telescope gave up")
+    await wait_until(lambda: tl.events("lease_released"), BOUND, what="lease released")
+    assert len(tl.events("observe_start")) == 1
+    assert tl.events("night_over")
+    await wait_until(lambda: rig.dome_closed() and rig.parked(), BOUND)
     assert_generations_disjoint(tl, "seq")
 
 

@@ -438,6 +438,10 @@ class GuiderService:
         #: Where the mount pointed (RA hours, Dec deg) right after the last
         #: pointing offset: the offset is not put on twice at one pointing.
         self._offset_at: tuple[float, float] | None = None
+        #: The exposure a /start without one uses: the config's, or the last
+        #: set by POST /exposure. A target's own exposure lasts one /start.
+        self._default_exposure = self.guider.config.exposure
+        self._default_acq_exposure = self.guider.config.acq_exposure
         self.sky_pa: Any = None
         self._sky_pa_task: asyncio.Task[None] | None = None
 
@@ -772,8 +776,14 @@ class GuiderService:
                     g.set_target(x, y)
                 if "mode" in args:
                     g.set_mode(str(args["mode"]))
-                if "exposure" in args:
-                    g.config.exposure = _positive(args["exposure"], 60.0)
+                # The target's exposure (acquisition_config.exposure_time,
+                # legacy fauexptime) for acquiring and guiding, else the
+                # defaults: never the previous target's.
+                if args.get("exposure") is not None:
+                    g.config.exposure = g.config.acq_exposure = _positive(args["exposure"], 60.0)
+                else:
+                    g.config.exposure = self._default_exposure
+                    g.config.acq_exposure = self._default_acq_exposure
                 if "dec" in args and g.mount is not None:
                     g.mount.dec_deg = float(args["dec"])
                 g.clear_offset()
@@ -806,6 +816,7 @@ class GuiderService:
                 return 200, {"roi_size": g.config.roi_size}
             if parts == ["exposure"]:
                 g.config.exposure = _positive(args["exposure"], 60.0)
+                self._default_exposure = g.config.exposure
                 if "gain" in args:
                     g.config.gain = None if args["gain"] is None else float(args["gain"])
                 return 200, {"exposure": g.config.exposure, "gain": g.config.gain}
@@ -864,7 +875,14 @@ class GuiderService:
             dev = AlpacaDevice(address, "focuser", number)
             await dev.connect(timeout=30)
             self._af_focuser = dev
-        exptime = float(args.get("exptime") or spec.get("exptime", 2.0))
+        # An explicit exptime, else the config's, lengthened to the target's
+        # guide exposure for a faint star (never shortened: the defocused
+        # points spread a bright star's light; onsky 2026-12-11, HIP35191 at
+        # 0.01 s found nothing).
+        exptime = float(
+            args.get("exptime")
+            or max(float(spec.get("exptime", 2.0)), float(args.get("target_exptime") or 0.0))
+        )
         cfg = AutofocusConfig.from_dict({**spec.get("config", {}), "exptime": exptime})
         roi, gain = g._acq_roi(), g.config.gain
 
@@ -1307,12 +1325,26 @@ class GuiderRemote:
         return await self._call("GET", "/status")
 
     async def autofocus(
-        self, *, method: str | None = None, exptime: float | None = None, timeout: float = 900.0
+        self,
+        *,
+        method: str | None = None,
+        exptime: float | None = None,
+        target_exptime: float | None = None,
+        timeout: float = 900.0,
     ) -> dict[str, Any]:
         """Focus with the guide camera (the service's ``autofocus``); the
-        result. Raises :class:`GuiderError` if the service cannot (409 "no
-        autofocus config": not configured)."""
-        body = {k: v for k, v in (("method", method), ("exptime", exptime)) if v is not None}
+        result. ``target_exptime``: the target's guide exposure (the focus
+        frames are at least that long). Raises :class:`GuiderError` if the
+        service cannot (409 "no autofocus config": not configured)."""
+        body = {
+            k: v
+            for k, v in (
+                ("method", method),
+                ("exptime", exptime),
+                ("target_exptime", target_exptime),
+            )
+            if v is not None
+        }
         return await self._call("POST", "/autofocus", body, timeout=timeout)
 
     async def start(self, **params: Any) -> dict[str, Any]:

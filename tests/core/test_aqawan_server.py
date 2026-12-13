@@ -56,6 +56,7 @@ from robofast.devices.aqawan_server import (
 from robofast.devices.aqawan_sim import AqawanSim, InProcessPAC
 from robofast.lease_client import RemoteSupervisor
 from robofast.modes import modes_from_config
+from robofast.registry import Telemetry, ValueRegistry
 from robofast.safety import AUTO_CLEAR_PREFIX, ENCLOSURE_MEMBERS, mentions_estop
 from robofast.supervisor_service import SupervisorServer
 from robofast.testing.alpaca_server import FakeAlpacaServer
@@ -357,6 +358,8 @@ async def test_fault_is_a_separate_axis_from_position(make_rig):
     actions = await dome.get("SupportedActions")
     assert "Faults" in actions and "ClearFaults" in actions
     f = json.loads(await dome.call("Action", "Faults", ""))
+    pac = f.pop("pac")  # the same STATUS's readings, for telemetry (below)
+    assert pac["temperatures"]["encl"] == 12.0 and pac["fault"] is False
     assert f == {
         "fault": False,
         "error": False,
@@ -737,6 +740,51 @@ async def test_supervisor_open_and_fault_alarms_and_closes(make_rig):
         assert s.timeline.events("faults_cleared") and s.timeline.events("enclosure_fault_cleared")
         lease.release()
         await wait_until(s.sup.open_allowed, 3, what="open allowed")
+    finally:
+        await s.stop()
+
+
+async def test_pac_readings_ride_on_the_fault_channel(make_rig):
+    """The PAC's temperatures, humidity, doors and flags reach the
+    supervisor's GET /status (``pac``) and the sequencer's registry
+    (``enclosure.*``) from the STATUS the fault channel reads anyway: the
+    PAC gets no extra request for them."""
+    rig = make_rig({"heartbeat_timeout": 2.0})
+    rig.sim.doors["EntryDoor2"] = "OPEN"
+    f = json.loads(await rig.dome().call("Action", "Faults", ""))
+    assert f["pac"] == {
+        "temperatures": {
+            "panel_exhaust": 21.5,
+            "encl": 12.0,
+            "encl_exhaust": 12.5,
+            "encl_intake": 11.5,
+        },
+        "humidity": 35.0,
+        "doors": {"entry1": "CLOSED", "entry2": "OPEN", "panel": "CLOSED"},
+        "fault": False,
+        "error": False,
+        "op_mode": "AUTO",
+        "lights_on": rig.sim.lights_on,
+        "age": f["pac"]["age"],
+    }
+    assert 0 <= f["pac"]["age"] < 1.0
+    s = start_supervisor(rig)
+    server = SupervisorServer(s.sup)
+    try:
+        await wait_until(lambda: s.sup.status()["pac"] is not None, 3, what="pac in status")
+        code, body = await server._respond("GET", "/status", b"")
+        assert code == 200
+        pac = body["pac"]
+        assert pac["temperatures"]["encl_intake"] == 11.5 and pac["humidity"] == 35.0
+        assert pac["doors"]["entry2"] == "OPEN" and pac["op_mode"] == "AUTO"
+        assert 0 <= pac["age"] < 2.0
+        reg = ValueRegistry()
+        await Telemetry(reg, supervisor=s.sup).poll_enclosure()  # no device read of its own
+        assert reg.get("enclosure.temp.encl").value == 12.0
+        assert reg.get("enclosure.door.entry2").value == "OPEN"
+        assert reg.get("enclosure.humidity").value == 35.0
+        assert reg.get("enclosure.op_mode").value == "AUTO"
+        assert reg.get("enclosure.fault").value is False
     finally:
         await s.stop()
 

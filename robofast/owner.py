@@ -237,6 +237,13 @@ class DeviceOwner:
         """It holds a connected driver (the next command does not connect)."""
         return self._driver is not None
 
+    @property
+    def busy(self) -> bool:
+        """A command is queued or running (a background reader that does
+        not want to delay anyone skips its read then)."""
+        prior = self._inflight
+        return self._lock.locked() or (prior is not None and not prior.done())
+
     def reconnect(self, why: str) -> None:
         """Drop the device's client; the next command connects afresh (the
         recovery ladder's first rung, robofast/recovery.py)."""

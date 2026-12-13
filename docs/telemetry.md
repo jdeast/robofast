@@ -126,10 +126,12 @@ readout modes), the supervisor and sequencer timelines, the plan record, the
 request queue, the throughput trend and the disk watch rows. An alarm's text
 is written once per file, and only its id after that.
 
-A registry value keeps its last reading until it goes stale. Most of the
+A registry value keeps its last reading until it goes stale. Many of the
 per-telescope values are published at events (a light exposure starting, a
 frame ending, an autofocus, while guiding), not on a timer, so between
-events they show as `stale`.
+events they show as `stale`. The mount's position, the focuser and the PWI
+report's values are also published on a timer ("Published between events",
+below).
 
 Example (one enclosure, 1705 bytes of JSON, the fake sources of
 `tests/core/test_telemetry.py`):
@@ -159,21 +161,62 @@ Example (533 bytes):
 {"t":"2026-12-12T03:00:00+00:00","night":"n20261211","v":1,"enc":{"aqawan1":{"safe":true,"reason":"weather safe","bridge":{"ok":true,"time":"2026-11-15T07:00:00+00:00","safe":true,"state":"safe","limits":"close","reasons":["would close: rain (shadow)"],"would_close":["rain (shadow)"],"rain_until":null,"alarms":["rain sensor fault? rain held since T while redis.humidity < 40%"],"sources":{"ridge":{"state":"safe","required":true,"fresh":true,"age":12.0,"reasons":[],"values":{"humidity":31.0,"wind_speed":4.5,"zz_other":1.0}}}}}}}
 ```
 
+## Published between events
+
+Two publishers keep values fresh between events, for the recorder and the
+console alike:
+
+* **The PWI status** (`robofast/sequencer.py`, "Telemetry between events").
+  The sequencer service reads each telescope's PWI server `Action("Status")`
+  every `pwi_status_interval` (15 s; 0 turns it off; each read bounded by
+  `pwi_status_timeout`, 5 s; both in the enclosure config's `sequencer`
+  section), whether the telescope is idle, slewing or guiding. It is a read
+  on its own grant: no lease, no command, and it skips a round while the
+  telescope has a command queued or running. A failure is logged at most
+  once a minute per telescope. It publishes, per telescope, with
+  `max_age` three intervals:
+
+  | Name | From the report | Unit | FITS keyword |
+  |---|---|---|---|
+  | `tel.alt`, `tel.az` | `pwi.alt_deg`, `pwi.az_deg` | deg | `ALT`, `AZ` (as the frame pipeline) |
+  | `tel.tracking` | `pwi.tracking` | | `TRACKING` |
+  | `mount.alt_rms_error_arcsec`, `mount.azm_rms_error_arcsec` | `rms_error_arcsec.alt`, `.az` (PWI2 only) | arcsec | none |
+  | `focuser.position` | `pwi.focuser_position` | um | `FOCPOS` only with a focuser device in `images` |
+  | `rotator.pwi_mechanical` | `pwi.rotator_mech_deg` | deg | none |
+  | `ota.m1_temp`, `ota.m2_temp`, `ota.m3_temp`, `ota.ambient_temp`, `ota.backplate_temp`, `ota.fans_on` | `ota.*` (where PWI reports them) | C | none |
+
+  While PWI reports itself not connected to the mount controller, the
+  `tel.*` values are not published (its position is then not the mount's).
+  The rotator angle is not `rotator.mechanical`: the PA calibration reads
+  that name, and a telescope without a rotator device has its calibration
+  at mechanical angle 0. A telescope whose mount is not robofast's PWI
+  server (no `Status` action) is not read.
+
+* **The enclosure controller** (`robofast/registry.py`, `Telemetry`). The
+  Aqawan server's fault channel (`Action("Faults")`, which the safety
+  supervisor already reads every pass) carries the PAC STATUS's readings as
+  `pac`; the supervisor shows them in its `GET /status` as `pac`, with their
+  age, and the sequencer's 10 s enclosure poll publishes them, status only,
+  measured when the PAC was read. No new request reaches the PAC.
+
+  | Name | Unit |
+  |---|---|
+  | `enclosure.temp.panel_exhaust`, `enclosure.temp.encl`, `enclosure.temp.encl_exhaust`, `enclosure.temp.encl_intake` | C |
+  | `enclosure.humidity` | % |
+  | `enclosure.door.entry1`, `enclosure.door.entry2`, `enclosure.door.panel` | |
+  | `enclosure.fault`, `enclosure.error` (the PAC's own flags; the supervisor's verdict is `sup.fault`) | |
+  | `enclosure.op_mode` (the PAC's mode, e.g. `AUTO`; robofast's is `enclosure.mode`) | |
+  | `enclosure.lights_on` | |
+
 ## Not recorded yet
 
 These quantities exist in robofast, but nothing the aggregator reads
 publishes them. Each one has to be added to the sequencer's value registry,
 or to a status endpoint, before the recorder can keep it:
 
-* the mount's encoder RMS error (PWI2 `mount.alt_rms_error_arcsec`,
-  `mount.azm_rms_error_arcsec`, in the PWI server's `Action("Status")`
-  report), and the OTA temperatures in the same report;
-* the rotator angle between exposures (the PWI report's
-  `pwi.rotator_mech_deg`; `rotator.position` is published only when a
-  light exposure starts, and only with a rotator device);
-* the Aqawan PAC's temperatures, humidity, doors and fault bits (the dome
-  server's `Action("Status")`; the supervisor keeps only the fault text);
 * the PDU outlet states (the PDU server's `Action("Status")`) and the lamp
   switch (the Pulizzi server's `Action("status")`);
-* the mount position, focuser and focuser temperature between events. These
-  are in the registry, but published only at events.
+* the focuser temperature and the rotator's sky angle (`rotator.position`)
+  between events: the PWI report has neither, so they are still published
+  only when a light exposure starts (and only with a focuser or rotator
+  device), and the focuser temperature at an autofocus.

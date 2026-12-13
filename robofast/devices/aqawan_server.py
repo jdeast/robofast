@@ -53,6 +53,11 @@ Members
   safety supervisor polls it (``SafetyConfig.fault_action``) and alarms.
   With ``noncritical_errors`` configured it also carries
   ``"errors_noncritical": bool`` and ``"error_names": [...]`` (below).
+  ``"pac"`` carries the same STATUS's readings for telemetry
+  (:func:`pac_values`: temperatures, humidity, doors, the Fault/Error
+  flags, the operating mode, the lights, and the reading's ``age`` in s):
+  the supervisor passes them on in its ``GET /status``, so the PAC is not
+  asked again for them.
 * ``Action("ClearFaults", note)`` sends ``CLEAR_FAULTS`` then
   ``CLEAR_ERRORS``, logged with ``note`` (who and why). It is refused unless
   both shutters are reported ``CLOSED`` and no open sequence runs. It is for
@@ -727,6 +732,7 @@ class Aqawan:
             out["error_names"] = list(parse_error_names(errors) or ()) if errors is not None else []
         if self.gate is not None:
             out["emergency_close"] = self.gate.latched
+        out["pac"] = pac_values(st, time.monotonic() - self._status_at)
         return out
 
     async def clear_faults(self, note: str, *, auto: bool = False) -> str:
@@ -1020,6 +1026,35 @@ NOT_IMPLEMENTED_PUT = frozenset(
         "commandstring",
     }
 )
+
+
+def _snake(name: str) -> str:
+    """``EnclExhaustTemp`` -> ``encl_exhaust`` (a trailing ``Temp`` dropped)."""
+    name = name[:-4] if name.endswith("Temp") and len(name) > 4 else name
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower()
+
+
+def pac_values(st: PACStatus, age: float) -> dict[str, Any]:
+    """A STATUS's readings for telemetry (the ``Faults`` reply's ``pac``):
+    the enclosure's sensors and switches, not its shutters (the shutter
+    state is the Dome's own) nor its bookkeeping (version, uptime,
+    heartbeat countdown)."""
+    return {
+        "temperatures": {_snake(k): v for k, v in st.temperatures.items()},
+        "humidity": st.humidity,
+        "doors": {
+            "entry1": st.entry_door1,
+            "entry2": st.entry_door2,
+            "panel": st.panel_door,
+        },
+        "fault": st.fault,
+        "error": st.error,
+        "op_mode": st.op_mode,
+        "lights_on": st.lights_on,
+        "age": round(max(0.0, age), 3),
+    }
+
+
 ACTIONS = ("Heartbeat", "Status", "Faults", "GetFaults", "GetErrors", "ClearFaults")
 MAX_BODY = 1 << 16
 UINT32_MAX = 2**32 - 1

@@ -801,6 +801,10 @@ async def run(
     background = [asyncio.create_task(serve(), name="plan-serve")] if serve else []
     if seq.imaging is not None:
         background.append(asyncio.create_task(seq.imaging.telemetry.run(), name="telemetry"))
+    if seq.config.pwi_status_interval > 0:
+        # Each telescope's PWI status between events (robofast.sequencer,
+        # "Telemetry between events").
+        background.append(asyncio.create_task(seq.publish_pwi_status(), name="pwi-telemetry"))
     if status_file is not None:
         background.append(
             asyncio.create_task(

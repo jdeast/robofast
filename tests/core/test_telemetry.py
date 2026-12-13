@@ -21,6 +21,7 @@ import httpx
 import pytest
 
 from robofast.console.aggregate import Aggregator
+from robofast.registry import Telemetry
 from robofast.telemetry import (
     Recorder,
     TelemetryConfig,
@@ -64,7 +65,7 @@ def registry(now: datetime) -> dict:
     }
 
 
-def write_status(path: Path, now: datetime) -> None:
+def write_status(path: Path, now: datetime, values: dict | None = None) -> None:
     path.write_text(
         json.dumps(
             {
@@ -86,7 +87,7 @@ def write_status(path: Path, now: datetime) -> None:
                     "t2": {"state": "idle", "exposing": False, "alarms": [], "incidents": []},
                 },
                 "timeline": [{"t": "x", "kind": "noise"}] * 50,
-                "values": registry(now),
+                "values": registry(now) if values is None else values,
             }
         )
     )
@@ -234,6 +235,49 @@ async def test_line_format(rig, tmp_path):
     second = await rec.tick(mono=10.0)
     assert second["enc"]["aqawan1"]["alarms"] == enc["alarms"]
     assert "alarm_text" not in second
+
+
+async def test_values_published_between_events_are_recorded(rig, tmp_path, make_rig):
+    """The PWI report (the sequencer's periodic read) and the PAC's
+    readings (from the supervisor's status) reach the telemetry line through
+    the sequencer's registry."""
+    rec, _, _ = rig()
+    seq = make_rig().sequencer
+    seq._publish_pwi_report(
+        "t1",
+        {
+            "pwi": {"alt_deg": 50.0, "az_deg": 90.0, "tracking": True, "rotator_mech_deg": 12.5},
+            "rms_error_arcsec": {"alt": 0.4, "az": 0.9},
+            "ota": {"m1_temp": 4.5, "fans_on": True},
+        },
+    )
+
+    class Sup:
+        def status(self) -> dict:
+            pac = {"temperatures": {"encl": 12.0}, "humidity": 35.0, "doors": {"panel": "OPEN"}}
+            return {"shutter": "CLOSED", "safe": True, "pac": {**pac, "op_mode": "AUTO", "age": 1}}
+
+    await Telemetry(seq.registry, supervisor=Sup()).poll_enclosure()
+    write_status(tmp_path / "seq-status.json", EVENING, seq.registry.as_json(EVENING))
+    enc = (await rec.tick(mono=0.0))["enc"]["aqawan1"]
+    assert enc["tel"]["t1"]["values"] == {
+        "tel.alt": 50.0,
+        "tel.az": 90.0,
+        "tel.tracking": True,
+        "mount.alt_rms_error_arcsec": 0.4,
+        "mount.azm_rms_error_arcsec": 0.9,
+        "rotator.pwi_mechanical": 12.5,
+        "ota.m1_temp": 4.5,
+        "ota.fans_on": True,
+    }
+    assert enc["values"] == {
+        "enclosure.shutter": "CLOSED",
+        "enclosure.safe": True,
+        "enclosure.temp.encl": 12.0,
+        "enclosure.humidity": 35.0,
+        "enclosure.door.panel": "OPEN",
+        "enclosure.op_mode": "AUTO",
+    }
 
 
 async def test_unreachable_source_is_recorded(rig, tmp_path):

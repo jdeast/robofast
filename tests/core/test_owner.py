@@ -228,3 +228,45 @@ async def test_not_connected_reconnects_and_retries_once():
     with pytest.raises(DeviceError, match="not connected"):
         await owner2.grant("safety").get("AtPark")
     assert [e.detail["member"] for e in tl.events("reconnected", source="stub")] == ["AtPark"]
+
+
+async def test_passive_grant_never_connects_drops_or_reconnects():
+    """A passive grant (background telemetry): no driver, no connect; a
+    timeout or NotConnected only raises; the driver stays, nothing
+    reconnects, on_connect does not run."""
+    from robofast.owner import NotConnectedYet
+
+    tl = Timeline()
+    tel = FakeTelescope()
+    built: list[FakeTelescope] = []
+    hooks: list[object] = []
+
+    def factory() -> FakeTelescope:
+        built.append(tel)
+        return tel
+
+    async def on_connect(driver, timeout):
+        hooks.append(driver)
+
+    owner = DeviceOwner("t1", factory, tl, default_timeout=0.2, on_connect=on_connect)
+    passive, active = owner.grant("telemetry", passive=True), owner.grant("seq")
+    with pytest.raises(ValueError):
+        owner.grant("x", passive=True, privileged=True)
+    with pytest.raises(NotConnectedYet):
+        await passive.get("Altitude")
+    assert not built and not owner.connected
+    assert not [e for e in tl.commands() if e.outcome == "sent"]
+    await active.get("Altitude")  # the observing task connects
+    assert len(built) == 1 and len(hooks) == 1
+    tel.hang()
+    with pytest.raises(DeviceTimeout):
+        await passive.get("Altitude")
+    tel.unhang()
+    assert owner.connected and not tl.events("driver_discarded")
+    tel.restart()  # a restarted server: NotConnected
+    with pytest.raises(DeviceError, match="not connected"):
+        await passive.get("Altitude")
+    assert tel.Connected is False and not tl.events("reconnected")
+    assert len(built) == 1 and len(hooks) == 1  # never rebuilt, hook not rerun
+    assert await active.get("Altitude") is not None  # the observing task reconnects
+    assert tel.Connected is True and tl.events("reconnected")

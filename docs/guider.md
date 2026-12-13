@@ -334,6 +334,38 @@ beamsplitter, so this is the light reaching the fiber's position, not the
 light coupled into the fiber: a relative flux. With offset guiding the
 fiber must be inside the guide window (`roi_size`) to be measured.
 
+### Guide stamps
+
+With
+
+    "guide_stamps": {"dir": "/data/minerva/t1", "size": 64, "interval": 5.0,
+                     "site": {"timezone": "America/Phoenix"}}
+
+in the service config (`robofast/guider/guide_stamps.py`), every guide frame,
+valid or not, is saved as a `size` x `size` stamp centred on the fiber, one
+FITS file each, in the night's directory next to the telescope's other
+frames: `<dir>/<night>/<night>.<scope>.guide.<NNNNNN>.fits`, numbered from 1
+each night (a restart continues after the last). The stamp is cut from the
+guide window the camera returned and clipped to it.
+
+Each header says where the stamp sat on the detector: `XORGSUBF`/`YORGSUBF`
+(the detector pixel of stamp column 0, row 0; robofast's 0-based, unbinned
+pixels, as the guide log's positions), `LTV1`/`LTV2` (the same for IRAF and
+ds9's physical coordinates) and the whole guide window (`WINX0`, `WINY0`,
+`WINNX`, `WINNY`). With it: `DATE-OBS`/`DATE-END`, `EXPTIME`, `VALID`, the
+star (`STARX`, `STARY`, `STARFLUX`, `STARFWHM`), the setpoint (`SETPTX`,
+`SETPTY`), the fiber (`FIBERX`, `FIBERY`, `FIBERRAD`, `FIBCNTS`), the
+controller's correction (`CORRX`, `CORRY`), `PLTSCALE` and `EGAIN`.
+
+Why: m/s RVs need the light that entered the fiber frame by frame -- the
+exposure meter rebuilt from an aperture at the fiber, the flux-weighted
+midpoint, contamination and x/y focus-offset studies -- and only the pixels
+let those be measured again. At 64 px a stamp is about 14 kB; a night of
+2,000 guide frames is about 30 MB. Files are written by a worker thread, so
+the guide loop never waits on the disk. Focuser and rotator positions are not
+in the stamp headers; the telemetry recorder has them every 10 s
+(docs/telemetry.md).
+
 ### Guide log, offset alarm and header collection
 
 Three findings from the 2016-2020 MINERVA RVs (legacy minerva-control):

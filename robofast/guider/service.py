@@ -76,7 +76,8 @@ Config (JSON; every key optional except as noted)::
              stars (robofast.testing.skysim.GuiderSky; docs/demo.md)...},
      "redis": null | {"host", "port", "channel"},
      "flux_report": null | {"url", "telescope", "interval"?, "timeout"?},
-     "guide_log": null | {"dir", "interval"?, "site"?}}
+     "guide_log": null | {"dir", "interval"?, "site"?},
+     "guide_stamps": null | {"dir", "size"?, "interval"?, "site"?}}
 
 Each ``kind`` is a backend registered in :mod:`robofast.guider.hardware`
 (a plug-in adds more: docs/plugins.md). MINERVA's FAU backlight is
@@ -93,6 +94,11 @@ on ``guide.fiber_flux``). ``GET /status`` shows it (``flux_report``).
 positions, the star's flux and the fiber counts -- to a per-telescope,
 per-night CSV file at the guide rate (:mod:`robofast.guider.guide_log`;
 it turns on ``guide.guide_log``). ``GET /status`` shows it (``guide_log``).
+
+``guide_stamps`` saves a ``size``-pixel cut of every guide frame around the
+fiber as its own FITS file in ``<dir>/<night>/``, with the stamp's detector
+origin in the header (:mod:`robofast.guider.guide_stamps`; it turns on
+``guide.guide_stamps``). ``GET /status`` shows it (``guide_stamps``).
 
 Safety
 ------
@@ -156,6 +162,7 @@ from robofast.guider.base import (
 from robofast.guider.centroid import WindowedCOM
 from robofast.guider.flux_report import FluxReportConfig, FluxReporter
 from robofast.guider.guide_log import GuideLog, GuideLogConfig
+from robofast.guider.guide_stamps import GuideStamps, GuideStampsConfig
 from robofast.guider.loop import (
     Backlight,
     GuideConfig,
@@ -224,6 +231,9 @@ class GuiderServiceConfig:
     flux_report: dict[str, Any] | None = None
     #: Log every guide frame to a file (:class:`~robofast.guider.guide_log.GuideLogConfig`).
     guide_log: dict[str, Any] | None = None
+    #: Save a stamp of every guide frame around the fiber
+    #: (:class:`~robofast.guider.guide_stamps.GuideStampsConfig`).
+    guide_stamps: dict[str, Any] | None = None
     #: The mount calibration from the live sky PA (an alt-az port whose
     #: field turns: :mod:`robofast.guider.skypa`): ``{"rotator_offset":
     #: degrees (legacy ROTATOROFFSET of this port), "plate_scale"?:
@@ -393,6 +403,14 @@ class GuiderService:
         log_cfg = None if config.guide_log is None else GuideLogConfig.from_dict(config.guide_log)
         if log_cfg is not None:
             gcfg.guide_log = True
+        stamp_cfg = (
+            None
+            if config.guide_stamps is None
+            else GuideStampsConfig.from_dict(config.guide_stamps)
+        )
+        if stamp_cfg is not None:
+            gcfg.guide_stamps = True
+            gcfg.stamp_size = stamp_cfg.size
         self.pa_cal = self._pa_calibration()
         publisher = None
         if redis_client is not None or config.redis:
@@ -425,6 +443,7 @@ class GuiderService:
         )
         self.flux_reporter = None if flux_cfg is None else FluxReporter(self.guider, flux_cfg)
         self.guide_log = None if log_cfg is None else GuideLog(self.guider, log_cfg)
+        self.guide_stamps = None if stamp_cfg is None else GuideStamps(self.guider, stamp_cfg)
         self._load_calibrations()
         self._catalog: Any = None
         self._solver: Any = None
@@ -651,6 +670,8 @@ class GuiderService:
             self.flux_reporter.start()
         if self.guide_log is not None:
             self.guide_log.start()
+        if self.guide_stamps is not None:
+            self.guide_stamps.start()
         return self
 
     async def _start_sky_pa(self) -> None:
@@ -780,6 +801,8 @@ class GuiderService:
             await self.flux_reporter.stop()
         if self.guide_log is not None:
             await self.guide_log.stop()
+        if self.guide_stamps is not None:
+            await self.guide_stamps.stop()
         p = self.parts
         for dev in (p.tiptilt, p.mount, p.camera):
             if dev is not None:
@@ -836,6 +859,7 @@ class GuiderService:
             s["sim_sky"] = self.sim_sky
         s["flux_report"] = None if self.flux_reporter is None else self.flux_reporter.status()
         s["guide_log"] = None if self.guide_log is None else self.guide_log.status()
+        s["guide_stamps"] = None if self.guide_stamps is None else self.guide_stamps.status()
         s["fiber_focus"] = self._fiber_focus_state
         s["calibrations"] = {
             "tiptilt": None if self.guider.tt_cal is None else self.guider.tt_cal.as_json(),

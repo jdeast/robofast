@@ -351,8 +351,10 @@ guide window the camera returned and clipped to it.
 Each header says where the stamp sat on the detector: `XORGSUBF`/`YORGSUBF`
 (the detector pixel of stamp column 0, row 0; robofast's 0-based, unbinned
 pixels, as the guide log's positions), `LTV1`/`LTV2` (the same for IRAF and
-ds9's physical coordinates) and the whole guide window (`WINX0`, `WINY0`,
-`WINNX`, `WINNY`). With it: `DATE-OBS`/`DATE-END`, `EXPTIME`, `VALID`, the
+ds9's physical coordinates), `DETSEC` (the NOAO section of the detector the
+stamp covers, 1-based `[x1:x2,y1:y2]`), `DATASEC` (the guide window read, in
+the same form, as legacy MINERVA's cameras wrote it: "Region of CCD read")
+and the whole guide window (`WINX0`, `WINY0`, `WINNX`, `WINNY`). With it: `DATE-OBS`/`DATE-END`, `EXPTIME`, `VALID`, the
 star (`STARX`, `STARY`, `STARFLUX`, `STARFWHM`), the setpoint (`SETPTX`,
 `SETPTY`), the fiber (`FIBERX`, `FIBERY`, `FIBERRAD`, `FIBCNTS`), the
 controller's correction (`CORRX`, `CORRY`), `PLTSCALE` and `EGAIN`.

@@ -234,12 +234,21 @@ telescope the plan gave the spectrum to; ``obs.spectrum["leader"]``, or the
 first to start it) opens a session; the others (members) join it once they
 are guiding. The leader waits until every expected member is guiding -- or
 ``spectrum_ready_timeout``, then starts with those that are (a member that
-is late does not join a spectrum already exposing) -- and asks the
+is late does not join a spectrum already exposing; past the timeout it
+waits on, up to ``spectrum_partner_wait`` from its readiness, for a member
+still preparing the spectrum -- slewing, focusing, acquiring -- and never
+for one whose observation of it has ended) -- and asks the
 spectrograph for each frame (``expose``: the telescopes feeding it, and
 the instrument's own parameters, ``obs.spectrum["params"]`` -- KiwiSpec's
 ``iodine``, and ``target_counts`` for exposure-meter termination with
 ``exptime`` the maximum). Never without guiding: a spectrum starts only
-with at least one telescope guiding on the fiber.
+with at least one telescope guiding on the fiber. A member waits for the
+leader to open the spectrum in the same way: ``spectrum_ready_timeout``,
+or up to ``spectrum_partner_wait`` while the leader is still preparing it,
+and not at all once the leader's observation has ended without it
+(``spectrum_missed``, ``why="leader_failed"``). MINERVA n20261213: one
+telescope's 6-13 min autofocus made the other leave after 5 min, four
+times, and a spectrum then had one telescope's light.
 
 While it exposes, every feeding telescope checks its guider and its mount
 every ``spectrum_check_interval``. One that fails **drops out** (it is made
@@ -962,6 +971,13 @@ class SequencerConfig:
     #: did); and how long a cleanup waits for the spectrograph to abort
     #: before it parks anyway.
     spectrum_ready_timeout: float = 300.0
+    #: A telescope of the feed that is ready keeps waiting past
+    #: ``spectrum_ready_timeout`` for a partner still preparing the same
+    #: spectrum (slewing, focusing, acquiring), up to this long from its own
+    #: readiness; a partner whose preparation has failed is not waited for
+    #: (module doc, "Spectra"). MINERVA n20261213: a 6-13 min autofocus on
+    #: one telescope made the other give up after 5 min, four times.
+    spectrum_partner_wait: float = 1200.0
     spectrum_check_interval: float = 2.0
     #: During a spectrum, a feeding telescope's check that fails with a
     #: *transient* error (a guider or mount read that times out, a device
@@ -1383,6 +1399,10 @@ class Sequencer:
         self._locate_lock = asyncio.Lock()
         #: Spectra finished tonight, by id (a late member does not start one again).
         self._spectra_done: dict[str, str] = {}
+        #: Spectrum id -> the telescopes now preparing or feeding it (in
+        #: _observe), and those whose observation of it has ended.
+        self._spectrum_preparing: dict[str, set[str]] = {}
+        self._spectrum_left: dict[str, set[str]] = {}
         self._report_files = _accepts_files(self.plan.report)
         #: The enclosure's operating mode, as the plan is asked
         #: (robofast.modes.ModeGate; docs/modes.md).
@@ -3470,6 +3490,43 @@ class Sequencer:
         obs: Observation,
         taken: list[Any],
     ) -> None:
+        sid = str(obs.spectrum["id"]) if obs.spectrum and "id" in obs.spectrum else None
+        if sid is None:
+            await self._observe_body(state, unit, tel, cam, obs, taken)
+            return
+        # Feed partners see who is still preparing this spectrum (module
+        # doc, "Spectra": spectrum_partner_wait).
+        self._spectrum_left.get(sid, set()).discard(unit.name)
+        self._spectrum_preparing.setdefault(sid, set()).add(unit.name)
+        try:
+            await self._observe_body(state, unit, tel, cam, obs, taken)
+        finally:
+            self._spectrum_preparing.get(sid, set()).discard(unit.name)
+            self._spectrum_left.setdefault(sid, set()).add(unit.name)
+            session = state.spectra.get(sid)
+            if session is not None:
+                session.pulse()
+            if len(self._spectrum_left) > 200:  # bounded: the oldest go
+                for k in list(self._spectrum_left)[:100]:
+                    if not self._spectrum_preparing.get(k):
+                        self._spectrum_left.pop(k, None)
+                        self._spectrum_preparing.pop(k, None)
+
+    def _partner_preparing(self, sid: str, telescope: str) -> bool:
+        return telescope in self._spectrum_preparing.get(sid, ())
+
+    def _partner_left(self, sid: str, telescope: str) -> bool:
+        return telescope in self._spectrum_left.get(sid, ())
+
+    async def _observe_body(
+        self,
+        state: _Generation,
+        unit: TelescopeUnit,
+        tel: Grant,
+        cam: Grant,
+        obs: Observation,
+        taken: list[Any],
+    ) -> None:
         gen = state.gen
         if self._sequence_cleanups.get(unit.name):
             # A sequence cut short (a preemption) still cleaning up: let it
@@ -5245,12 +5302,25 @@ class Sequencer:
         """Feed another telescope's spectrum: wait (bounded) for its leader to
         open it, join, and watch the guider and the mount until it ends."""
         cfg = self.config
-        deadline = time.monotonic() + cfg.spectrum_ready_timeout
+        t0 = time.monotonic()
+        leader = (obs.spectrum or {}).get("leader")
         session = state.spectra.get(sid)
         while session is None:
-            if sid in self._spectra_done or time.monotonic() > deadline:
+            waited = time.monotonic() - t0
+            why = None
+            if sid in self._spectra_done:
+                why = "ended"
+            elif leader is not None and self._partner_left(sid, leader):
+                why = "leader_failed"  # its observation ended before the spectrum
+            elif waited > cfg.spectrum_ready_timeout and not (
+                leader is not None
+                and self._partner_preparing(sid, leader)
+                and waited <= max(cfg.spectrum_partner_wait, cfg.spectrum_ready_timeout)
+            ):
+                why = "ended"
+            if why is not None:
                 self._event(
-                    "spectrum_missed", gen=state.gen, telescope=unit.name, spectrum=sid, why="ended"
+                    "spectrum_missed", gen=state.gen, telescope=unit.name, spectrum=sid, why=why
                 )
                 return
             await asyncio.sleep(cfg.poll_interval)
@@ -5387,12 +5457,22 @@ class Sequencer:
         spectra while at least one telescope of the feed is guiding."""
         cfg = self.config
         assert obs.spectrum is not None and state.spectrograph is not None
-        deadline = time.monotonic() + cfg.spectrum_ready_timeout
+        t0 = time.monotonic()
+        partner_wait = max(cfg.spectrum_partner_wait, cfg.spectrum_ready_timeout)
         while True:
-            # A member an operator holds now will not come (docs/console.md).
+            # A member an operator holds now will not come (docs/console.md),
+            # nor one whose observation of this spectrum has ended.
             held = self._held() - set(session.ready)
-            pending = session.expected - set(session.ready) - set(session.dropped) - held
-            remaining = deadline - time.monotonic()
+            gone = {t for t in session.expected if self._partner_left(session.id, t)}
+            pending = session.expected - set(session.ready) - set(session.dropped) - held - gone
+            # Past the ready timeout, wait on only for members still
+            # preparing it (spectrum_partner_wait).
+            waited = time.monotonic() - t0
+            if waited >= cfg.spectrum_ready_timeout:
+                pending = {t for t in pending if self._partner_preparing(session.id, t)}
+                remaining = partner_wait - waited
+            else:
+                remaining = cfg.spectrum_ready_timeout - waited
             if not pending or remaining <= 0:
                 break
             await _wait_any([session.tick], min(remaining, cfg.spectrum_check_interval))

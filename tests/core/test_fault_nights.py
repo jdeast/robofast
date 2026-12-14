@@ -447,9 +447,13 @@ async def test_a_night_of_faults(make_rig, tmp_path, seed):
     failed_since: dict[int, float] = {}  # guider index -> since when failed
     told: set[tuple] = set()  # (invariant, key) reported once
     bound = sp["poll_interval"] + sp["read_timeout"] + sp["dome_timeout"] + TRAVEL + 5
-    #: The longest a guider may guide one spectrum: the feed's wait, the
-    #: spectrograph lock's, the exposure, its margin, an unanswered abort.
-    guide_bound = 2 * SPEC.spectrum_ready_timeout + 600 + SPEC.spectrum_margin + 45 + 120
+    #: The longest a guider may guide one spectrum: the feed's wait (for a
+    #: partner still preparing it: spectrum_partner_wait), the spectrograph
+    #: lock's, the exposure, its margin, an unanswered abort.
+    feed_wait = max(SPEC.spectrum_partner_wait, SPEC.spectrum_ready_timeout)
+    guide_bound = (
+        feed_wait + SPEC.spectrum_ready_timeout + 600 + SPEC.spectrum_margin + 45 + 120
+    )
     try:
         while (now := time.monotonic()) - t0 < NIGHT:
             rel = now - t0

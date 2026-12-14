@@ -102,8 +102,16 @@ FAU guide frames"): the flux record for the spectrum's midpoint. Then:
 
 * The **leader** opens the session and waits until every expected member
   is guiding, or until `spectrum_ready_timeout`; then it starts with the
-  telescopes that are guiding. A member that arrives after the exposure
-  has started does not join it (`spectrum_missed`).
+  telescopes that are guiding. Past the timeout it waits on, up to
+  `spectrum_partner_wait` from its readiness, for a member still
+  preparing the spectrum (slewing, focusing, acquiring), and never for
+  one whose observation of it has ended (failed). A member waits for the
+  leader to open the session the same way, and leaves at once when the
+  leader's observation has ended without it (`spectrum_missed`,
+  `why: leader_failed`). MINERVA n20261213: a 6-13 min autofocus on one
+  telescope made the other leave after 5 min, four times. A member that
+  arrives after the exposure has started does not join it
+  (`spectrum_missed`).
 * For each frame, the leader asks the spectrograph service for a science
   exposure (`POST /expose` with the telescopes feeding it, under the
   service's names: `spectrograph.telescopes` in the enclosure config maps
@@ -209,6 +217,7 @@ telescope's error:
   docs/kiwispec.md, "Restarting the spectrograph PC's server").
 
 Settings (`SequencerConfig`, defaults): `spectrum_ready_timeout` 300 s,
+`spectrum_partner_wait` 1200 s,
 `spectrum_check_interval` 2 s, `spectrum_grace` 60 s, `spectrum_poll` 2 s, `spectrum_margin` 180 s
 (the bound beyond the exposure time), `locate_fiber` true, `locate_timeout`
 60 s, `spectrograph_abort_wait` 10 s, `spectrograph_max_failures` 3,

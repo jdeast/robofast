@@ -743,7 +743,9 @@ async def test_a_mount_that_stops_tracking_drops_at_once(make_rig, tmp_path):
 
 async def test_the_spectrum_starts_without_a_member_that_never_comes(make_rig, tmp_path):
     plan = StaticPlan([spectrum_target()], ["t1", "t2"])
-    rig = rv_rig(make_rig, tmp_path, plan, seq=dict(spectrum_ready_timeout=0.8))
+    rig = rv_rig(
+        make_rig, tmp_path, plan, seq=dict(spectrum_ready_timeout=0.8, spectrum_partner_wait=0)
+    )
     # t2 is slow to acquire: it misses the start and does not join late.
     rig.guiders[1].start_delay = 2.0
     rig.sequencer.units["t1"].guider.start_delay = 0.0
@@ -755,6 +757,81 @@ async def test_the_spectrum_starts_without_a_member_that_never_comes(make_rig, t
     # A static plan names no leader: t2 finds it already taken.
     late = events(rig, "spectrum_missed") + events(rig, "spectrum_already_taken")
     assert [e.detail["telescope"] for e in late] == ["t2"]
+
+
+# -- a slow or failed feed partner (MINERVA n20261213) ------------------------------------
+
+
+async def test_regression_20261213_the_leader_waits_for_a_member_still_preparing(
+    make_rig, tmp_path
+):
+    """HIP25119, HIP9724: one telescope's autofocus ran past the 5 min feed
+    wait and the spectrum had one telescope's light. A member still
+    preparing the spectrum is waited for (spectrum_partner_wait)."""
+    plan = StaticPlan([spectrum_target()], ["t1", "t2"])
+    seq = dict(spectrum_ready_timeout=0.8, spectrum_partner_wait=10.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    rig.guiders[1].start_delay = 2.0  # t2's long autofocus
+    await run_to_end(rig)
+    [frame] = rig.spec.science()
+    assert sorted(frame["telescopes"]) == ["t1", "t2"]
+    assert not events(rig, "spectrum_feed_timeout")
+    assert not events(rig, "spectrum_missed")
+
+
+async def test_regression_20261213_a_member_waits_for_a_leader_still_preparing(
+    make_rig, tmp_path
+):
+    """HIP111802: T2 (a member) was guiding while T1 (the leader) was in a
+    13 min autofocus; T2 left after 5 min, T1 then waited for it in vain
+    and exposed alone while T2 sat idle."""
+    plan = StaticPlan([spectrum_target(leader="t1")], ["t1", "t2"])
+    seq = dict(spectrum_ready_timeout=0.8, spectrum_partner_wait=10.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    rig.guiders[0].start_delay = 2.0  # the leader's long autofocus
+    await run_to_end(rig)
+    [frame] = rig.spec.science()
+    assert sorted(frame["telescopes"]) == ["t1", "t2"]
+    assert not events(rig, "spectrum_missed")
+    assert events(rig, "spectrum_session")[0].detail["telescope"] == "t1"
+
+
+async def test_regression_20261213_the_leader_does_not_wait_for_a_member_that_failed(
+    make_rig, tmp_path
+):
+    """HIP21482: T2's autofocus sweep failed and T1 still waited out its
+    feed timeout. A member whose observation has ended is not waited for."""
+    plan = StaticPlan([spectrum_target(leader="t1")], ["t1", "t2"])
+    seq = dict(spectrum_ready_timeout=4.0, spectrum_partner_wait=10.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    rig.guiders[1].start_delay = 0.3
+    rig.guiders[1].fail_start = "no star"
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    [frame] = rig.spec.science()
+    assert frame["telescopes"] == ["t1"]
+    ready = events(rig, "spectrum_session")[0].t
+    start = rig.timeline.events("expose", "spectrograph")[0].t
+    assert start - ready < 2.0  # not the 4 s ready timeout
+
+
+async def test_regression_20261213_a_member_does_not_wait_for_a_leader_that_failed(
+    make_rig, tmp_path
+):
+    """HIP63253: T1 (the leader) failed to acquire; T2, guiding, waited out
+    its feed timeout. A member leaves at once when the leader's observation
+    has ended without the spectrum."""
+    plan = StaticPlan([spectrum_target(leader="t1")], ["t1", "t2"])
+    seq = dict(spectrum_ready_timeout=4.0, spectrum_partner_wait=10.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    rig.guiders[0].start_delay = 0.5
+    rig.guiders[0].fail_start = "acquisition timed out"
+    await rig.start()
+    await wait_until(lambda: events(rig, "spectrum_missed"), 10, what="member left")
+    [e] = events(rig, "spectrum_missed")
+    assert e.detail == {**e.detail, "telescope": "t2", "why": "leader_failed"}
+    failed = [x for x in rig.timeline.events("start", "guider.t1")][0].t + 0.5
+    assert e.t - failed < 2.0  # not the 4 s ready timeout
 
 
 async def test_lease_revoked_mid_spectrum_aborts_it_before_parking(make_rig, tmp_path):

@@ -1108,6 +1108,49 @@ async def test_a_configured_fau_exposure_cap_skips_fainter_targets(make_rig, tmp
     assert len(rig.spec.science()) == 2
 
 
+async def test_regression_20261213_a_target_too_faint_to_focus_on_is_not_focused(
+    make_rig, tmp_path
+):
+    """n20261213: HIP103393 (V 11.9) failed the FAU sweep ("0 usable points
+    of 9") on both telescopes, two nights running, ~450 s each: defocused,
+    a star that faint is below detection in 15 s through the 2% pickoff.
+    fau_autofocus_max_mag skips it (the focus is kept); a target with no
+    magnitude is still focused."""
+    plan = StaticPlan(
+        [
+            spectrum_target("bright", acquisition={"exposure": 15.0, "mag": 8.4}),
+            spectrum_target("faint", acquisition={"exposure": 15.0, "mag": 11.9}),
+            spectrum_target("unknown", acquisition={"exposure": 15.0}),
+        ],
+        ["t1", "t2"],
+    )
+    rig = _focus_rig(make_rig, tmp_path, plan)
+    rig.sequencer.config.fau_autofocus_max_mag = 11.4
+    await run_to_end(rig)
+    for g in rig.guiders:
+        assert g.focus_kw == [{"target_exptime": 15.0}, {"target_exptime": 15.0}]
+    skipped = events(rig, "fau_autofocus_skipped")
+    assert len(skipped) == 2 and all("mag 11.9 > 11.4" in e.detail["why"] for e in skipped)
+    assert {e.detail["target"].split()[0] for e in skipped} == {"faint"}
+    assert len(rig.spec.science()) == 3
+    # The magnitude is not an acquisition setting for the guider.
+    for g in rig.guiders:
+        assert all("mag" not in e.detail for e in rig.timeline.events("start", f"guider.{g.scope}"))
+
+
+async def test_dispatch_passes_the_target_magnitude_to_the_spectrum():
+    from .test_dispatch import make
+
+    g = _rv_group("rv")
+    g["requests"][0]["configurations"][0]["guiding_config"] = {
+        "mode": "ON",
+        "extra_params": {"target_mag": 11.9},
+    }
+    d = make([g], limits=_limits(), instruments=KIWISPEC)
+    lead = await d.next_observation("t1")
+    assert lead.spectrum["acquisition"]["mag"] == 11.9
+
+
 async def test_a_failed_fau_focus_does_not_stop_the_spectrum(make_rig, tmp_path):
     plan = StaticPlan([spectrum_target()], ["t1", "t2"])
     rig = _focus_rig(make_rig, tmp_path, plan, error="guider t1 POST /autofocus: 503 no star")

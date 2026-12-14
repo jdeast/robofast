@@ -122,14 +122,28 @@ def test_acquisition_offsets_become_offset_guiding():
     sl = ms.convert(table("targets"), spec("targets"), "targets.csv")
     zeta = next(g for g in sl.groups if g["name"] == "SYN-ZETA")
     c = zeta["requests"][0]["configurations"][0]
-    assert c["guiding_config"] == {
-        "mode": "ON",
-        "extra_params": {"guide": "offset", "offset_star": {"east": 0.0, "north": -5.0}},
-    }
+    gx = c["guiding_config"]["extra_params"]
+    assert c["guiding_config"]["mode"] == "ON"
+    assert (gx["guide"], gx["offset_star"]) == ("offset", {"east": 0.0, "north": -5.0})
     alpha = next(g for g in sl.groups if g["name"] == "SYN-ALPHA")
-    assert alpha["requests"][0]["configurations"][0]["guiding_config"] == {"mode": "ON"}
+    ga = alpha["requests"][0]["configurations"][0]["guiding_config"]
+    assert ga["mode"] == "ON" and "guide" not in ga.get("extra_params", {})
     [c] = load_request_groups([zeta])[0].requests[0].configurations
     assert c.guide_on == "offset" and c.offset_star["north"] == -5.0
+
+
+def test_the_v_magnitude_becomes_the_target_mag():
+    """The sequencer's fau_autofocus_max_mag needs the target's magnitude
+    (n20261213: HIP103393, V 11.9, too faint to focus on)."""
+    sl = ms.convert(table("targets"), spec("targets"), "targets.csv")
+    with_v = 0
+    for g in sl.groups:
+        c = g["requests"][0]["configurations"][0]
+        mag = c["guiding_config"].get("extra_params", {}).get("target_mag")
+        with_v += mag is not None
+        [conf] = load_request_groups([g])[0].requests[0].configurations
+        assert conf.guide_mag == mag
+    assert with_v > 0
 
 
 def test_bstars_share_one_visit_a_night():

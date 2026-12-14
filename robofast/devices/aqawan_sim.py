@@ -140,6 +140,11 @@ class AqawanSim:
         )
         self.close_order = close_order
         self.slow_delay = slow_delay
+        #: Client sessions open now, the most at once, and when each began
+        #: (the real PAC is meant to see one at a time).
+        self.sessions_open = 0
+        self.max_sessions = 0
+        self.session_starts: list[float] = []
         self._lock = threading.RLock()
         self._mode_changed = threading.Condition(self._lock)
         self.mode = "ok"
@@ -446,6 +451,17 @@ class AqawanSim:
         return (text + end).encode()
 
     async def _session(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.sessions_open += 1
+        self.max_sessions = max(self.max_sessions, self.sessions_open)
+        self.session_starts.append(time.monotonic())
+        try:
+            await self._client_session(reader, writer)
+        finally:
+            self.sessions_open -= 1
+
+    async def _client_session(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
         try:
             if self.mode == "silent":
                 return

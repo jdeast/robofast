@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -904,6 +904,32 @@ async def test_dispatch_reserves_the_feed_and_only_the_leader_counts(tmp_path):
     result = await replay(entries)
     assert result.ok, result.mismatches
     assert NIGHT  # (the fixed clock's night)
+
+
+async def test_regression_20261213_a_member_is_rechecked_when_it_joins():
+    """n20261213 13:21 UTC: T1 was reserved to feed T2's HIP35191 at sun
+    -12.3 deg and joined at -11.3 deg, past max_sun_alt -12, unchecked. A
+    reserved member is checked again when it asks: here the target has set
+    below its altitude limit meanwhile, so it does not join."""
+    from .test_dispatch import NIGHT, Clock, alt_now, make
+
+    # A setting target at ~35 deg: t2's limit is 30, t1's 21.
+    ha = next(h / 10 for h in range(10, 60) if alt_now(_rv_group("x", ha=h / 10)) < 35.0)
+    g = _rv_group("rv", ha=ha)
+    assert 30.0 < alt_now(g) < 35.0
+    limits = {
+        "t1": tlimits(instruments=["imager", "spectrograph"]),
+        "t2": tlimits(instruments=["imager", "spectrograph"], min_alt=30.0),
+    }
+    clock = Clock()
+    d = make([g], clock=clock, limits=limits, instruments=KIWISPEC)
+    lead = await d.next_observation("t1")
+    assert lead.spectrum["feed"] == ["t1", "t2"]
+    clock.advance(3600)  # t2 asks late: the target is below 30 deg now
+    assert alt_now(g, NIGHT + timedelta(seconds=3600)) < 30.0
+    nxt = await d.next_observation("t2")
+    assert not (getattr(nxt, "spectrum", None) and nxt.spectrum.get("leader") == "t1")
+    assert "t2" not in d._members
 
 
 async def test_dispatch_one_spectrum_at_a_time_and_busy_telescopes_are_not_fed():

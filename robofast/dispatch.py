@@ -124,7 +124,8 @@ with the enclosure's fiber-fed spectrograph. The telescope that picks it
 plus every other telescope the request allows that is free (not in a visit
 of its own) and passes the hard constraints for it now. Each of those is
 *reserved* for it: when it next asks, it gets the same spectrum as a member
-(``spectrum["leader"]`` names the leader), and an idle one is woken through
+(``spectrum["leader"]`` names the leader) if it still passes the hard
+constraints for it then (else the reservation is dropped, ``join_refused``), and an idle one is woken through
 the sequencer's ``preempt`` (policy ``next``, nothing is interrupted). The
 sequencer starts the exposure once the feed is guiding (or after its ready
 timeout, with those that are). Only the leader's report changes the
@@ -711,7 +712,7 @@ class DispatchScheduler:
     async def next_observation(self, telescope: str) -> Observation | Idle | None:
         now = self.clock()
         self._expire(now)
-        member = self._member_observation(telescope)
+        member = self._member_observation(telescope, now)
         if member is not None:
             self._idle.discard(telescope)
             assert member.spectrum is not None
@@ -1743,9 +1744,14 @@ class DispatchScheduler:
 
     # -- spectra fed by several telescopes ---------------------------------------
 
-    def _member_observation(self, telescope: str) -> Observation | None:
+    def _member_observation(
+        self, telescope: str, now: datetime | None = None
+    ) -> Observation | None:
         """The spectrum ``telescope`` is reserved to feed, if its leader is
-        still on it (else the stale reservation is dropped)."""
+        still on it and ``telescope`` still passes the hard constraints for
+        it now (else the reservation is dropped). MINERVA n20261213: T1 was
+        reserved at sun -12.3 deg and joined at -11.3 deg, past the
+        request's max_sun_alt -12, unchecked."""
         held = self._members.get(telescope)
         if held is None:
             return None
@@ -1757,6 +1763,25 @@ class DispatchScheduler:
         if visit is None or visit.obs is not obs:
             del self._members[telescope]
             return None
+        if now is not None:
+            sky_now = sky.sky_now(self.site, now)
+            if not self._evaluate_for_feed(telescope, visit.request, visit, now, sky_now, leader):
+                del self._members[telescope]
+                self._record(
+                    now,
+                    "join_refused",
+                    telescope=telescope,
+                    leader=leader,
+                    request=visit.request.id,
+                    observation=obs.name,
+                )
+                log.info(
+                    "%s: no longer fit to feed %s's %s: reservation dropped",
+                    telescope,
+                    leader,
+                    obs.name,
+                )
+                return None
         assert obs.spectrum is not None
         return replace(obs, spectrum={**obs.spectrum, "leader": leader})
 

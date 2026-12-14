@@ -50,7 +50,7 @@ acted on.
 | `location.telescope_class` | e.g. `0m7` | `location` | must equal the API's `telescope_class` |
 | `location.site` | string | `location` | kept |
 | `extra_params.cadence`* | `min_interval` (s), `max_per_night`, `pool` (a name), `limit` (`hard` or `soft`) | `cadence` | a standing request (design.md 3.7). With `pool`, `max_per_night` counts tonight's visits of every request in that pool (MINERVA's B stars: one a night, whichever; docs/minerva_sheet.md); `min_interval` stays per request. `limit` (default `hard`): what reaching `max_per_night` does. `hard` excludes the request for the rest of the night; `soft` keeps it observable but ranks it below every request not past its own soft limit (whatever their class or score), so it is taken only when the telescope would otherwise idle. Previously `cadence` |
-| `extra_params.max_attempts`* | int, default 3 | | failures before FAILED. Previously top level |
+| `extra_params.max_attempts`* | int, default 3 | | failures in one night before FAILED for the rest of that night. Previously top level |
 | `configuration_repeats` | int, default 1 | | the configurations repeated in order, stored expanded (ids `c.2`, `c.3`, ...) |
 | `optimization_type` | `TIME`, `AIRMASS` | | kept; the dispatch score has its own airmass term |
 | `acceptability_threshold` | % | | kept; partial completion is per configuration (`allow_partial`) |

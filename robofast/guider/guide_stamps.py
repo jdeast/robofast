@@ -28,6 +28,9 @@ robofast's: 0-based, unbinned detector pixels, as in the guide log. A stamp
 pixel at 0-based (column i, row j) is detector pixel
 ``(XORGSUBF + i, YORGSUBF + j)``. ``LTV1``/``LTV2`` (= minus the origin)
 give the same in IRAF's 1-based physical coordinates, which ds9 shows.
+``DETSEC`` (the NOAO keyword) is the stamp's place on the detector and
+``DATASEC`` the guide window read, as legacy MINERVA's cameras wrote it
+("Region of CCD read"): both 1-based, inclusive ``[x1:x2,y1:y2]``.
 
 The stamp is ``size`` x ``size`` centred on the fiber, cut from the guide
 window and clipped to it (smaller when the window is smaller or the fiber
@@ -37,8 +40,8 @@ not the requested one.
 Header keywords (besides the FITS structure): ``DATE-OBS``/``DATE-END``
 (UTC exposure start/end), ``EXPTIME``, ``IMAGETYP`` = ``GUIDE``,
 ``TELESCOP`` (scope), ``NIGHT``, ``FRAMENO`` (the guider's frame index),
-``XORGSUBF``/``YORGSUBF``, ``LTV1``/``LTV2``, ``WINX0``/``WINY0``/``WINNX``/
-``WINNY`` (the whole guide window), ``XBINNING``/``YBINNING`` (1),
+``XORGSUBF``/``YORGSUBF``, ``LTV1``/``LTV2``, ``DETSEC``, ``DATASEC``,
+``WINX0``/``WINY0``/``WINNX``/``WINNY`` (the whole guide window), ``XBINNING``/``YBINNING`` (1),
 ``VALID`` (the loop's verdict), ``STARX``/``STARY``, ``SETPTX``/``SETPTY``,
 ``FIBERX``/``FIBERY``/``FIBERRAD``, ``STARFLUX``, ``STARFWHM``,
 ``FIBCNTS``, ``CORRX``/``CORRY`` (the controller's correction, pixels),
@@ -70,6 +73,11 @@ from robofast.clock import NightRule
 log = logging.getLogger(__name__)
 
 __all__ = ["GuideStamps", "GuideStampsConfig", "StampRecord", "cut_stamp"]
+
+
+def _sec(x0: int, y0: int, nx: int, ny: int) -> str:
+    """An IRAF/NOAO section: 1-based, inclusive ``[x1:x2,y1:y2]``."""
+    return f"[{int(x0) + 1}:{int(x0) + int(nx)},{int(y0) + 1}:{int(y0) + int(ny)}]"
 
 
 @dataclass
@@ -211,6 +219,8 @@ class GuideStamps:
             ("LTV2", -float(r.y0), "IRAF physical = image - LTV"),
             ("LTM1_1", 1.0, ""),
             ("LTM2_2", 1.0, ""),
+            ("DETSEC", _sec(r.x0, r.y0, r.data.shape[1], r.data.shape[0]), "stamp on the detector"),
+            ("DATASEC", _sec(*r.win), "Region of CCD read (the guide window)"),
             ("WINX0", int(r.win[0]), "guide window origin x (0-based)"),
             ("WINY0", int(r.win[1]), "guide window origin y (0-based)"),
             ("WINNX", int(r.win[2]), "guide window width"),

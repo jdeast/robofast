@@ -102,8 +102,16 @@ FAU guide frames"): the flux record for the spectrum's midpoint. Then:
 
 * The **leader** opens the session and waits until every expected member
   is guiding, or until `spectrum_ready_timeout`; then it starts with the
-  telescopes that are guiding. A member that arrives after the exposure
-  has started does not join it (`spectrum_missed`).
+  telescopes that are guiding. Past the timeout it waits on, up to
+  `spectrum_partner_wait` from its readiness, for a member still
+  preparing the spectrum (slewing, focusing, acquiring), and never for
+  one whose observation of it has ended (failed). A member waits for the
+  leader to open the session the same way, and leaves at once when the
+  leader's observation has ended without it (`spectrum_missed`,
+  `why: leader_failed`). MINERVA n20261213: a 6-13 min autofocus on one
+  telescope made the other leave after 5 min, four times. A member that
+  arrives after the exposure has started does not join it
+  (`spectrum_missed`).
 * For each frame, the leader asks the spectrograph service for a science
   exposure (`POST /expose` with the telescopes feeding it, under the
   service's names: `spectrograph.telescopes` in the enclosure config maps
@@ -116,7 +124,12 @@ FAU guide frames"): the flux record for the spectrum's midpoint. Then:
   spectrum goes on with the rest. The record says who dropped out and why.
   A leader that drops out keeps running the exposures; it reports the
   spectrum, then its own error is handled. If every telescope drops out,
-  the spectrograph job is aborted and the observation fails.
+  the observation fails; an exposure that has run `spectrum_keep_after`
+  (120 s) is stopped -- read out and kept, `ended_by: stop`, the sidecar's
+  `feed_lost_kept` true, event `spectrum_feed_lost_stop` -- and a shorter
+  one is aborted. MINERVA n20261213: 17 min of a 30 min exposure on
+  HIP57361 were thrown away when both telescopes lost the star in wind;
+  legacy never aborted a spectrum for a guider loss.
 * **Riding through a blip.** A check that fails *transiently* -- a guider
   or mount read that times out, a device server's 0x502 ("my device timed
   out"), a refused or reset connection (`robofast.transient`) -- does not
@@ -209,6 +222,7 @@ telescope's error:
   docs/kiwispec.md, "Restarting the spectrograph PC's server").
 
 Settings (`SequencerConfig`, defaults): `spectrum_ready_timeout` 300 s,
+`spectrum_partner_wait` 1200 s,
 `spectrum_check_interval` 2 s, `spectrum_grace` 60 s, `spectrum_poll` 2 s, `spectrum_margin` 180 s
 (the bound beyond the exposure time), `locate_fiber` true, `locate_timeout`
 60 s, `spectrograph_abort_wait` 10 s, `spectrograph_max_failures` 3,

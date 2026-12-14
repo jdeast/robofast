@@ -145,6 +145,36 @@ async def test_heater_toggle_that_does_not_take_is_not_repeated():
     assert sim.commands.count("ens") == 1
 
 
+@pytest.mark.parametrize("query", ["setpoint", "temperature", "status"])
+async def test_regression_20261213_a_garbled_heater_answer_is_asked_again(query):
+    """n20261213 04:21 and 05:01 UTC: one garbled TC200 answer ('tset?'
+    answered 't', then 'tact?') failed a spectrum each time. A read-only
+    query is asked again."""
+    sim = TC200Sim()
+    sim.garble = 2
+    tc = TC200(SimPort(sim), quiet=0.02)
+    got = await getattr(tc, query)()
+    assert got is not None and tc.retries == 2
+    sim.garble = 3  # past query_retries: the error stands
+    with pytest.raises(TC200Error, match=r"no number|not a hex status"):
+        await getattr(tc, query)()
+
+
+async def test_a_garbled_answer_to_a_change_is_not_repeated():
+    """``tset=`` and ``ens`` (a toggle) are never sent twice; only the
+    read-back after them is asked again."""
+    sim = TC200Sim(enabled=False)
+    tc = TC200(SimPort(sim), quiet=0.02)
+    sim.garble = 1  # garbles the answer to 'tset=' (nothing to parse)
+    assert await tc.set_setpoint(54.0) == 54.0
+    assert sum(c.startswith("tset=") for c in sim.commands) == 1
+    sim.garble = 0
+    await tc.status()
+    n = len(sim.commands)
+    tc_on = await tc.set_enabled(True)
+    assert tc_on.enabled and sim.commands[n:].count("ens") == 1
+
+
 async def test_heater_silent_fails_within_its_bound():
     sim = TC200Sim()
     sim.silent = True

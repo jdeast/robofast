@@ -88,6 +88,7 @@ async def test_allow_partial_takes_only_the_remaining_frames(tmp_path):
     obs = await d2.next_observation("t1")
     assert obs.name.endswith("[a-c#1+1]") and obs.count == 3 and obs.exptime == 30
     d2.report("t1", obs, "failed", 2)  # failed part-way: those 2 count too
+    clock.advance(3601)  # past the failure backoff
     obs = await d2.next_observation("t1")
     assert obs.count == 1
     d2.report("t1", obs, "complete", 1)

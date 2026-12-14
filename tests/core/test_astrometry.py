@@ -24,7 +24,7 @@ from robofast.pointing import PointingModel
 from robofast.testing import TEST_OPTICS
 from robofast.testing.skysim import SkyCamera, SkyScene
 from robofast.testing.starfield import Detector
-from tests.core.skydata import sky_dir
+from tests.core.skydata import require_gaia, sky_dir
 
 SPARSE = (212.720875, 62.522197)
 HD185144 = (293.2035, 69.6611)
@@ -211,12 +211,35 @@ def test_wcs_cards_round_trip(catalog):
     assert separation(ra[0], dec[0], sol.ra, sol.dec) * 3600 < 0.01
 
 
+def _index_dir() -> str | None:
+    """Where astrometry.net index files are: $ROBOFAST_ASTROMETRY_INDEX, or
+    the package's default directory if it holds any (the binary alone
+    cannot solve: 2026-12-14, installed without indexes, this failed)."""
+    import glob
+    import os
+
+    d = os.environ.get("ROBOFAST_ASTROMETRY_INDEX")
+    if d:
+        return d if glob.glob(os.path.join(d, "index-*.fits")) else None
+    return "" if glob.glob("/usr/share/astrometry/index-*.fits") else None
+
+
 @pytest.mark.skipif(
-    __import__("shutil").which("solve-field") is None, reason="astrometry.net not installed"
+    __import__("shutil").which("solve-field") is None or _index_dir() is None,
+    reason="astrometry.net or its index files not installed",
 )
 def test_solve_field_if_installed(catalog):  # pragma: no cover - needs astrometry.net
+    # Real index files cannot solve the synthetic test sky.
+    require_gaia()
     frame = scene(catalog, imager(), IMAGER_PHOT).render(*HD185144, WHEN, 10.0)
-    sol = ast.solve_field(frame.image, plate_scale=0.61, ra=HD185144[0], dec=HD185144[1], radius=1)
+    sol = ast.solve_field(
+        frame.image,
+        plate_scale=0.61,
+        ra=HD185144[0],
+        dec=HD185144[1],
+        radius=1,
+        index_dir=_index_dir() or None,
+    )
     assert math.isfinite(sol.ra)
 
 

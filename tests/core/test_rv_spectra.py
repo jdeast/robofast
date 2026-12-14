@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -67,7 +67,15 @@ class FakeSpectrograph:
         try:
             for f in job["frames"]:
                 start = datetime.now(UTC)
-                await asyncio.sleep(f.get("exptime", 0.0) * self.scale + self.readout)
+                ended_by, t0 = "time", time.monotonic()
+                self._stopped = asyncio.Event()
+                try:
+                    await asyncio.wait_for(self._stopped.wait(), f.get("exptime", 0.0) * self.scale)
+                    ended_by = "stop"
+                except TimeoutError:
+                    pass
+                exposed = (time.monotonic() - t0) / self.scale if self.scale else 0.0
+                await asyncio.sleep(self.readout)
                 n = sum(len(j["results"]) for j in self.jobs.values()) + 1
                 night = f.get("night") or "n20261031"
                 job["results"].append(
@@ -77,9 +85,9 @@ class FakeSpectrograph:
                         "object": f.get("object", f["kind"]),
                         "telescopes": f.get("telescopes", []),
                         "dark": f["kind"] in ("bias", "dark"),
-                        "exptime": f.get("exptime", 0.0),
+                        "exptime": f.get("exptime", 0.0) if ended_by == "time" else exposed,
                         "exptime_requested": f.get("exptime", 0.0),
-                        "ended_by": "time",
+                        "ended_by": ended_by,
                         "start_utc": start.isoformat(),
                         "expmeter_counts": 1000.0,
                         "target_counts": f.get("target_counts"),
@@ -123,6 +131,15 @@ class FakeSpectrograph:
             self.tasks[job["id"]].cancel()
             await asyncio.wait({self.tasks[job["id"]]})
         return True
+
+    async def stop(self):
+        """End the exposure early, keeping the frame (KiwiSpecRemote.stop)."""
+        self._log("stop")
+        job = self.jobs.get(self.current) if self.current else None
+        if job is None or job["state"] != "running":
+            return {"stopped": False}
+        self._stopped.set()
+        return {"stopped": True, "job": job["id"]}
 
     async def status(self, refresh=False):
         job = self.jobs.get(self.current) if self.current else None
@@ -646,6 +663,48 @@ async def test_every_telescope_failing_aborts_the_spectrum(make_rig, tmp_path):
     assert all(u.gave_up for u in rig.sequencer.units.values())
 
 
+async def test_regression_20261213_a_lost_feed_stops_and_keeps_the_exposure(make_rig, tmp_path):
+    """n20261213 12:01 UTC: both telescopes lost HIP57361 in wind 17 min
+    into a 30 min exposure, and the sequencer aborted it, throwing the
+    photons away. Past spectrum_keep_after it is stopped and kept; the
+    observation still fails."""
+    plan = StaticPlan([spectrum_target(exptime=6.0)], ["t1", "t2"])
+    seq = dict(max_consecutive_errors=1, spectrum_keep_after=0.5)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    await asyncio.sleep(1.0)
+    for g in rig.guiders:
+        g.fail = "wind"
+    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    job = rig.spec.jobs[1]
+    assert job["state"] == "done" and job["results"][0]["ended_by"] == "stop"
+    assert 0.5 < job["results"][0]["exptime"] < 6.0
+    assert not [d for w, d in rig.spec.calls if w == "abort"]
+    [e] = events(rig, "spectrum_feed_lost_stop")
+    assert e.detail["exposed"] >= 0.5 and set(e.detail["dropped"]) == {"t1", "t2"}
+    [rec] = rig.sequencer.spectrum_records
+    assert rec["feed_lost_kept"] and rec["telescopes_end"] == []
+    assert list(tmp_path.glob("minerva/kiwispec/n*/*.fits.json"))
+    # Not the spectrum asked for: the leader's report is a failure.
+    assert [o[2] for o in plan.history if o[3] == 0 and o[2] != "complete"]
+    assert not [o for o in plan.history if o[2] == "complete" and o[3] == 1]
+
+
+async def test_a_feed_lost_early_still_aborts_the_exposure(make_rig, tmp_path):
+    plan = StaticPlan([spectrum_target(exptime=6.0)], ["t1", "t2"])
+    seq = dict(max_consecutive_errors=1, spectrum_keep_after=30.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    for g in rig.guiders:
+        g.fail = "clouds"
+    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    assert rig.spec.jobs[1]["state"] == "aborted"
+    assert not [d for w, d in rig.spec.calls if w == "stop"]
+    assert not events(rig, "spectrum_feed_lost_stop")
+
+
 def _guider_blip(g: FakeGuider, until: list[float]) -> None:
     """``g.check`` fails transiently (as GuiderRemote after its status reads
     time out) while ``time.monotonic() < until[0]``."""
@@ -743,7 +802,9 @@ async def test_a_mount_that_stops_tracking_drops_at_once(make_rig, tmp_path):
 
 async def test_the_spectrum_starts_without_a_member_that_never_comes(make_rig, tmp_path):
     plan = StaticPlan([spectrum_target()], ["t1", "t2"])
-    rig = rv_rig(make_rig, tmp_path, plan, seq=dict(spectrum_ready_timeout=0.8))
+    rig = rv_rig(
+        make_rig, tmp_path, plan, seq=dict(spectrum_ready_timeout=0.8, spectrum_partner_wait=0)
+    )
     # t2 is slow to acquire: it misses the start and does not join late.
     rig.guiders[1].start_delay = 2.0
     rig.sequencer.units["t1"].guider.start_delay = 0.0
@@ -755,6 +816,79 @@ async def test_the_spectrum_starts_without_a_member_that_never_comes(make_rig, t
     # A static plan names no leader: t2 finds it already taken.
     late = events(rig, "spectrum_missed") + events(rig, "spectrum_already_taken")
     assert [e.detail["telescope"] for e in late] == ["t2"]
+
+
+# -- a slow or failed feed partner (MINERVA n20261213) ------------------------------------
+
+
+async def test_regression_20261213_the_leader_waits_for_a_member_still_preparing(
+    make_rig, tmp_path
+):
+    """HIP25119, HIP9724: one telescope's autofocus ran past the 5 min feed
+    wait and the spectrum had one telescope's light. A member still
+    preparing the spectrum is waited for (spectrum_partner_wait)."""
+    plan = StaticPlan([spectrum_target()], ["t1", "t2"])
+    seq = dict(spectrum_ready_timeout=0.8, spectrum_partner_wait=10.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    rig.guiders[1].start_delay = 2.0  # t2's long autofocus
+    await run_to_end(rig)
+    [frame] = rig.spec.science()
+    assert sorted(frame["telescopes"]) == ["t1", "t2"]
+    assert not events(rig, "spectrum_feed_timeout")
+    assert not events(rig, "spectrum_missed")
+
+
+async def test_regression_20261213_a_member_waits_for_a_leader_still_preparing(make_rig, tmp_path):
+    """HIP111802: T2 (a member) was guiding while T1 (the leader) was in a
+    13 min autofocus; T2 left after 5 min, T1 then waited for it in vain
+    and exposed alone while T2 sat idle."""
+    plan = StaticPlan([spectrum_target(leader="t1")], ["t1", "t2"])
+    seq = dict(spectrum_ready_timeout=0.8, spectrum_partner_wait=10.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    rig.guiders[0].start_delay = 2.0  # the leader's long autofocus
+    await run_to_end(rig)
+    [frame] = rig.spec.science()
+    assert sorted(frame["telescopes"]) == ["t1", "t2"]
+    assert not events(rig, "spectrum_missed")
+    assert events(rig, "spectrum_session")[0].detail["telescope"] == "t1"
+
+
+async def test_regression_20261213_the_leader_does_not_wait_for_a_member_that_failed(
+    make_rig, tmp_path
+):
+    """HIP21482: T2's autofocus sweep failed and T1 still waited out its
+    feed timeout. A member whose observation has ended is not waited for."""
+    plan = StaticPlan([spectrum_target(leader="t1")], ["t1", "t2"])
+    seq = dict(spectrum_ready_timeout=4.0, spectrum_partner_wait=10.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    rig.guiders[1].start_delay = 0.3
+    rig.guiders[1].fail_start = "no star"
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    [frame] = rig.spec.science()
+    assert frame["telescopes"] == ["t1"]
+    ready = events(rig, "spectrum_session")[0].t
+    start = rig.timeline.events("expose", "spectrograph")[0].t
+    assert start - ready < 2.0  # not the 4 s ready timeout
+
+
+async def test_regression_20261213_a_member_does_not_wait_for_a_leader_that_failed(
+    make_rig, tmp_path
+):
+    """HIP63253: T1 (the leader) failed to acquire; T2, guiding, waited out
+    its feed timeout. A member leaves at once when the leader's observation
+    has ended without the spectrum."""
+    plan = StaticPlan([spectrum_target(leader="t1")], ["t1", "t2"])
+    seq = dict(spectrum_ready_timeout=4.0, spectrum_partner_wait=10.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    rig.guiders[0].start_delay = 0.5
+    rig.guiders[0].fail_start = "acquisition timed out"
+    await rig.start()
+    await wait_until(lambda: events(rig, "spectrum_missed"), 10, what="member left")
+    [e] = events(rig, "spectrum_missed")
+    assert e.detail == {**e.detail, "telescope": "t2", "why": "leader_failed"}
+    failed = next(iter(rig.timeline.events("start", "guider.t1"))).t + 0.5
+    assert e.t - failed < 2.0  # not the 4 s ready timeout
 
 
 async def test_lease_revoked_mid_spectrum_aborts_it_before_parking(make_rig, tmp_path):
@@ -904,6 +1038,32 @@ async def test_dispatch_reserves_the_feed_and_only_the_leader_counts(tmp_path):
     result = await replay(entries)
     assert result.ok, result.mismatches
     assert NIGHT  # (the fixed clock's night)
+
+
+async def test_regression_20261213_a_member_is_rechecked_when_it_joins():
+    """n20261213 13:21 UTC: T1 was reserved to feed T2's HIP35191 at sun
+    -12.3 deg and joined at -11.3 deg, past max_sun_alt -12, unchecked. A
+    reserved member is checked again when it asks: here the target has set
+    below its altitude limit meanwhile, so it does not join."""
+    from .test_dispatch import NIGHT, Clock, alt_now, make
+
+    # A setting target at ~35 deg: t2's limit is 30, t1's 21.
+    ha = next(h / 10 for h in range(10, 60) if alt_now(_rv_group("x", ha=h / 10)) < 35.0)
+    g = _rv_group("rv", ha=ha)
+    assert 30.0 < alt_now(g) < 35.0
+    limits = {
+        "t1": tlimits(instruments=["imager", "spectrograph"]),
+        "t2": tlimits(instruments=["imager", "spectrograph"], min_alt=30.0),
+    }
+    clock = Clock()
+    d = make([g], clock=clock, limits=limits, instruments=KIWISPEC)
+    lead = await d.next_observation("t1")
+    assert lead.spectrum["feed"] == ["t1", "t2"]
+    clock.advance(3600)  # t2 asks late: the target is below 30 deg now
+    assert alt_now(g, NIGHT + timedelta(seconds=3600)) < 30.0
+    nxt = await d.next_observation("t2")
+    assert not (getattr(nxt, "spectrum", None) and nxt.spectrum.get("leader") == "t1")
+    assert "t2" not in d._members
 
 
 async def test_dispatch_one_spectrum_at_a_time_and_busy_telescopes_are_not_fed():
@@ -1106,6 +1266,49 @@ async def test_a_configured_fau_exposure_cap_skips_fainter_targets(make_rig, tmp
     skipped = events(rig, "fau_autofocus_skipped")
     assert len(skipped) == 2 and all("15 s > 12 s" in e.detail["why"] for e in skipped)
     assert len(rig.spec.science()) == 2
+
+
+async def test_regression_20261213_a_target_too_faint_to_focus_on_is_not_focused(
+    make_rig, tmp_path
+):
+    """n20261213: HIP103393 (V 11.9) failed the FAU sweep ("0 usable points
+    of 9") on both telescopes, two nights running, ~450 s each: defocused,
+    a star that faint is below detection in 15 s through the 2% pickoff.
+    fau_autofocus_max_mag skips it (the focus is kept); a target with no
+    magnitude is still focused."""
+    plan = StaticPlan(
+        [
+            spectrum_target("bright", acquisition={"exposure": 15.0, "mag": 8.4}),
+            spectrum_target("faint", acquisition={"exposure": 15.0, "mag": 11.9}),
+            spectrum_target("unknown", acquisition={"exposure": 15.0}),
+        ],
+        ["t1", "t2"],
+    )
+    rig = _focus_rig(make_rig, tmp_path, plan)
+    rig.sequencer.config.fau_autofocus_max_mag = 11.4
+    await run_to_end(rig)
+    for g in rig.guiders:
+        assert g.focus_kw == [{"target_exptime": 15.0}, {"target_exptime": 15.0}]
+    skipped = events(rig, "fau_autofocus_skipped")
+    assert len(skipped) == 2 and all("mag 11.9 > 11.4" in e.detail["why"] for e in skipped)
+    assert {e.detail["target"].split()[0] for e in skipped} == {"faint"}
+    assert len(rig.spec.science()) == 3
+    # The magnitude is not an acquisition setting for the guider.
+    for g in rig.guiders:
+        assert all("mag" not in e.detail for e in rig.timeline.events("start", f"guider.{g.scope}"))
+
+
+async def test_dispatch_passes_the_target_magnitude_to_the_spectrum():
+    from .test_dispatch import make
+
+    g = _rv_group("rv")
+    g["requests"][0]["configurations"][0]["guiding_config"] = {
+        "mode": "ON",
+        "extra_params": {"target_mag": 11.9},
+    }
+    d = make([g], limits=_limits(), instruments=KIWISPEC)
+    lead = await d.next_observation("t1")
+    assert lead.spectrum["acquisition"]["mag"] == 11.9
 
 
 async def test_a_failed_fau_focus_does_not_stop_the_spectrum(make_rig, tmp_path):

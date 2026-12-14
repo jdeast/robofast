@@ -448,6 +448,12 @@ guide camera, and the sequencer (`fau_autofocus`, on by default) calls it
 after the slew and before every guided spectrum's acquisition. A failed
 focus is alarmed (`fau_autofocus_failed`) and the spectrum goes on at the
 focus it had; a guider without the section is noted once and skipped.
+A target fainter than the sequencer's `fau_autofocus_max_mag` (its
+`target_mag`, `guiding_config.extra_params`; MINERVA's target sheet fills
+it from V) is not focused and the focus is kept (`fau_autofocus_skipped`):
+defocused, its sweep points are too faint to measure. MINERVA uses 11.4,
+the 2% pickoff's limit at 15 s (n20261213: HIP103393, V 11.9, "0 usable
+points of 9" on both telescopes two nights running, ~450 s each).
 
 On T4's FAU (2026-12-11, HR 179, 2 s exposures, started 900 steps out):
 calibrate (17 points) 24397 +- 38 in 279 s; vcurve 24436 +- 153 in 75 s

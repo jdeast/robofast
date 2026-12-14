@@ -942,6 +942,13 @@ class SequencerConfig:
     #: especially the night's first, is worth the time). A number: a target
     #: needing longer exposures is skipped and the focus kept.
     fau_autofocus_max_exptime: float | None = None
+    #: A target fainter than this (its ``target_mag``, the guide camera's
+    #: band; spectrum ``acquisition.mag``) is not focused with the FAU and
+    #: the focus is kept: its defocused sweep points are too faint to
+    #: measure. None (the default): no limit. MINERVA 11.4 (V, the 2%
+    #: pickoff at 15 s; n20261213: HIP103393, V 11.9, "0 usable points of
+    #: 9" two nights running, ~450 s each telescope).
+    fau_autofocus_max_mag: float | None = None
     #: Bound on one call to the plan provider's ``next_observation``.
     plan_timeout: float = 30.0
     #: At startup, how often to re-check a predecessor's lease or retry its
@@ -4314,7 +4321,18 @@ class Sequencer:
         focus = getattr(unit.guider, "autofocus", None)
         if not self.config.fau_autofocus or focus is None or unit.fau_autofocus_unconfigured:
             return
-        exptime = ((obs.spectrum or {}).get("acquisition") or {}).get("exposure")
+        acq = (obs.spectrum or {}).get("acquisition") or {}
+        exptime = acq.get("exposure")
+        mag, max_mag = acq.get("mag"), self.config.fau_autofocus_max_mag
+        if mag is not None and max_mag is not None and float(mag) > max_mag:
+            self._event(
+                "fau_autofocus_skipped",
+                gen=state.gen,
+                telescope=unit.name,
+                target=obs.name,
+                why=f"target mag {float(mag):g} > {max_mag:g}: too faint to focus on",
+            )
+            return
         limit = self.config.fau_autofocus_max_exptime
         if exptime is not None and limit is not None and exptime > limit:
             # onsky 2026-12-11: V = 10.8 (15 s) at 2 s: 0 stars at every point.

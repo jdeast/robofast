@@ -1049,6 +1049,9 @@ class DispatchScheduler:
         acq = None if group is None else self.acquisition(group.id, c.target.name)
         if c.acquisition:
             acq = {**(acq or {}), **c.acquisition}
+        if c.guide_mag is not None:
+            # The sequencer's fau_autofocus_max_mag: too faint to focus on.
+            acq = {**(acq or {}), "mag": float(c.guide_mag)}
         return {} if acq is None else {"acquisition": acq}
 
     def cancel(self, group_id: str) -> None:

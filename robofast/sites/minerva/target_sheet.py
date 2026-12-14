@@ -607,11 +607,15 @@ def _row(cell: Callable[[str], str], spec: ListSpec, n: int) -> dict[str, Any]:
     }
     if fau is not None:
         config["acquisition_config"] = {"exposure_time": fau}
+    gx: dict[str, Any] = {}
     if off_n or off_e:
-        config["guiding_config"]["extra_params"] = {
-            "guide": "offset",
-            "offset_star": {"east": 0.0 - off_e, "north": 0.0 - off_n},
-        }
+        gx = {"guide": "offset", "offset_star": {"east": 0.0 - off_e, "north": 0.0 - off_n}}
+    if vmag is not None:
+        # The guide camera sees about V (docs: the sequencer's
+        # fau_autofocus_max_mag skips the FAU focus for a faint target).
+        gx["target_mag"] = vmag
+    if gx:
+        config["guiding_config"]["extra_params"] = gx
     return {
         "id": gid,
         "name": name,

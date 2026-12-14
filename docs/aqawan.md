@@ -20,6 +20,18 @@ has confirmed (JDE, 2026-10-31) and the policy built on it.
   new client re-sends at most `max_attempts` times (3), only while nothing
   has come back, on the same connection, within one deadline. See the next
   section for why that is safe.
+- **One PAC session at a time** (n20261213). MINERVA's Aqawan 2 PAC
+  answered ever more slowly over four days, then stopped answering any
+  command while still accepting connections. Each command that timed out
+  had been dropped mid-reply, and the next one connected at once, so the
+  PAC saw two sessions; legacy waited on one connection until the PAC
+  answered. Now a caller still times out on time, but its exchange runs on
+  (at most `drain_limit`) and the next command waits for it. `pac` settings:
+  `min_gap` (s between exchanges), `reply_window` (a reply ended by silence
+  is taken only this long after the send; legacy's window was 0.5 s) and
+  `urgent_wait` (a close waits this long for a command in flight before
+  cutting it off). All default to 0 (the old behaviour apart from the one
+  session); MINERVA uses 1.0, 0.5 and 3.0.
 - **Doors do not matter for observing.** `interlock_doors` defaults to none;
   the option stays for a site that wants it.
 - **Fault is a separate axis from shutter position.** "Closed and fault" is

@@ -72,8 +72,17 @@ more than 3 sigma above the frame's median: `light` as is and
 (default 5e5) and `light` over `--found-factor` (default 3) x the first
 point's. On KiwiSpec (2026-12-14) two 5 min darks differ by ~4e4 and a
 30 min spectrum of a V~10 star gives ~1.5e6, so a bright star clears
-5e5 in seconds. Only this telescope may feed the spectrograph during the
-hunt: another telescope's light would look like a find. Without
+5e5 in seconds.
+
+Other telescopes feeding the spectrograph during the hunt would swamp
+the measure. Either keep them off it, or give `--mask-frame`, a bright
+recent frame of theirs (fetched with the same command): the bins of their
+traces (over 5 % of its 99.9th percentile, grown by one bin) and bins
+under `--light-adu` (default 30 ADU per 4x4 bin) are then not counted. On
+KiwiSpec the traces repeat every ~19 bins, T2 then T1 4 bins on, so T3's
+and T4's fall between them. Checked on n20261213 (mask from a V~3 T1+T2
+frame, 38 % of the bins): every T1, T2 and T1+T2 frame of the night left
+at most 1.4e5 outside the mask, under `--found-min`. Without
 `--frame-command`, the exposure meter's counts are used where a
 spectrograph has one (`expmeter_counts`); with neither, the hunt stops at
 the first point.
@@ -97,7 +106,8 @@ guider config's `guide.fiber_offset`.
    ```
 
    then, on a calm night, the same with `xy` and its own log. A hunt is
-   `hunt ... --exptime 30 --frame-command '<command printing {file}>'`.
+   `hunt ... --exptime 30 --frame-command '<command printing {file}>'`,
+   with `--mask-frame <a bright T1+T2 frame>` if T1 and T2 observe meanwhile.
 4. `guide_stop` and `release` in the console.
 
 ## Reading the result

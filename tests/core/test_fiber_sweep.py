@@ -238,3 +238,25 @@ async def test_the_frame_command_fetches_the_named_frame(tmp_path):
     img = await sw.frame_light(path.name)
     assert img.shape == (16, 16) and fs.excess(img) == 400.0 * 16 * 16
     assert fs.excess(img, img) == 0.0
+
+
+@pytest.mark.parametrize("masked", [True, False])
+async def test_the_hunt_can_run_while_the_other_telescopes_observe(tmp_path, masked):
+    """T1/T2 feed KiwiSpec during T4's hunt: with --mask-frame their
+    traces are not counted and the hunt still finds T4's fiber; without
+    it, their light swamps T4's and the fiber is missed (why the mask)."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(16.0, 16.0), expmeter=False, others=True)
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--frame-command", "cat {file}"]
+    if masked:
+        args += ["--mask-frame", "mask"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    found = [x for x in r if x["event"] == "found"]
+    if masked:
+        assert next(x for x in r if x["event"] == "mask")["masked"] > 0.1
+        assert abs(found[0]["dx_px"] - 16.0) <= 8 and abs(found[0]["dy_px"] - 16.0) <= 8
+        assert k.fetched[0] == "mask"
+    else:
+        assert not found

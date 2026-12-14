@@ -35,8 +35,7 @@ A **hunt** (``hunt``) looks for a fiber whose pixel is not known (T4,
 grid of ``--step-px`` around the fiber pixel, out to ``--radius-px``,
 nearest first (a spiral), one short spectrum each, with no zero points
 between (the zero is the baseline: the first point). It stops at the
-first point with light (only this telescope feeds the spectrograph, so
-any rise is its light), logs ``found`` with the offset, and goes back to
+first point with light, logs ``found`` with the offset, and goes back to
 zero; the offset goes into the guider config's ``guide.fiber_offset`` by
 hand, after a refining ``xy`` sweep there.
 
@@ -45,10 +44,14 @@ The light is measured in the raw frame (MINERVA has no exposure meter):
 ``{file}`` to stdout (where the frames are depends on the site). The frame
 is median-binned 4x4 (cosmic rays drop out) and the light is the summed
 excess (ADU) of the bins more than 3 sigma over the frame's median, as is
-(``light``) and against the first point's frame (``light_diff``). A point has light when
-``light_diff`` exceeds ``--found-min`` and ``light`` exceeds
-``--found-factor`` x the first point's. Without ``--frame-command`` the
-exposure meter's counts are used, where a spectrograph has one.
+(``light``) and against the first point's frame (``light_diff``). A point
+has light when ``light_diff`` exceeds ``--found-min`` and ``light``
+exceeds ``--found-factor`` x the first point's. Any other telescope
+feeding the spectrograph would look like light, unless ``--mask-frame``
+names a bright frame of theirs: their traces, and bins under
+``--light-adu``, are then not counted, so they may go on observing during
+the hunt. Without ``--frame-command`` the exposure meter's counts are
+used, where a spectrograph has one.
 
 Run it (docs/fiber_sweep.md)::
 
@@ -336,6 +339,14 @@ class Sweep:
         baseline: float | None = None
         ref: np.ndarray | None = None
         fetch = self.fetch or (self.frame_light if a.frame_command else None)
+        mask: np.ndarray | None = None
+        floor = 0.0
+        if any(p["sweep"] == "hunt" for p in points) and a.mask_frame:
+            if fetch is None:
+                raise SystemExit("--mask-frame needs --frame-command")
+            mask = trace_mask(await fetch(a.mask_frame))
+            floor = a.light_adu
+            self.write({"event": "mask", "frame": a.mask_frame, "masked": float(mask.mean())})
         try:
             for i, p in enumerate(points):
                 wind = await self.wait_for_calm()
@@ -372,7 +383,8 @@ class Sweep:
                     img = await fetch(res.get("file"))
                     if ref is None:
                         ref = img
-                    light, diff = excess(img), excess(img, ref)
+                    light = excess(img, mask=mask, floor=floor)
+                    diff = excess(img, ref, mask=mask, floor=floor)
                 else:
                     counts = res.get("expmeter_counts")
                     if counts is None:
@@ -438,17 +450,42 @@ def binned(data: np.ndarray, block: int = BIN) -> np.ndarray:
 
 
 def excess(
-    img: np.ndarray, ref: np.ndarray | None = None, block: int = BIN, k: float = 3.0
+    img: np.ndarray,
+    ref: np.ndarray | None = None,
+    block: int = BIN,
+    k: float = 3.0,
+    mask: np.ndarray | None = None,
+    floor: float = 0.0,
 ) -> float:
     """Summed excess (ADU, unbinned) of the binned pixels more than ``k``
-    sigma (robust, at least 0.5 ADU) above the median of ``img`` (minus
-    ``ref``, if given): the light in a frame that is mostly dark. On
-    KiwiSpec (2026-12-14, 4x4 bins) two darks differ by ~4e4, a 30 min
-    spectrum of a V~10 star gives ~1.5e6."""
+    sigma (robust, at least 0.5 ADU) and ``floor`` ADU above the median of
+    ``img`` (minus ``ref``, if given), outside ``mask``: the light in a
+    frame that is mostly dark. On KiwiSpec (2026-12-14, 4x4 bins) two
+    darks differ by ~4e4, a 30 min spectrum of a V~10 star gives ~1.5e6."""
     d = img if ref is None else img - ref
     d = d - np.median(d)
     sigma = max(1.4826 * float(np.median(np.abs(d))), 0.5)
-    return float(d[d > k * sigma].sum() * block * block)
+    hit = d > max(k * sigma, floor)
+    if mask is not None:
+        hit &= ~mask
+    return float(d[hit].sum() * block * block)
+
+
+def trace_mask(img: np.ndarray, frac: float = 0.05, grow: int = 1) -> np.ndarray:
+    """The bins of a binned frame with the other telescopes' traces: over
+    ``frac`` of its 99.9th percentile above the median, grown by ``grow``
+    bins. On KiwiSpec (n20261213, V~3 T1+T2 frame) this masks ~38 % of the
+    bins and leaves <2e5 ADU over 30 ADU/bin in any T1+T2 frame; the
+    traces repeat every ~19 bins (T2, T1 +4), so the other fibers' fall
+    between them."""
+    d = img - np.median(img)
+    m = d > frac * float(np.percentile(d, 99.9))
+    if grow > 0:
+        from numpy.lib.stride_tricks import sliding_window_view
+
+        w = 2 * grow + 1
+        m = sliding_window_view(np.pad(m, grow), (w, w)).any(axis=(2, 3))
+    return m
 
 
 def _pick(r: dict[str, Any]) -> dict[str, Any]:
@@ -545,9 +582,11 @@ class FakeKiwiSpec:
         guider: FakeGuider | None = None,
         fiber: tuple[float, float] | None = None,
         expmeter: bool = True,
+        others: bool = False,
     ) -> None:
         self.frames: list[dict[str, Any]] = []
         self.guider, self.fiber, self.expmeter = guider, fiber, expmeter
+        self.others = others
         self.counts: list[float] = []
         self.fetched: list[str] = []
 
@@ -578,14 +617,21 @@ class FakeKiwiSpec:
         return {"ended": True}
 
     async def fake_frame(self, file: str) -> np.ndarray:
-        """The binned frame ``file``: bias with noise, a cosmic ray, and
-        traces as bright as the frame's meter counts say."""
+        """The binned frame ``file``: bias with noise, a cosmic ray, this
+        telescope's traces as bright as the frame's meter counts say, and
+        with ``others`` the other telescopes' traces (their brightness
+        varies; ``mask`` names a frame of theirs alone)."""
         self.fetched.append(file)
-        job = int(file.rsplit(".", 2)[-2])
+        job = 0 if file == "mask" else int(file.rsplit(".", 2)[-2])
         rng = np.random.default_rng(job)
         img = 512.0 + rng.normal(0.0, 1.0, (128, 128))
         img[rng.integers(128), rng.integers(128)] += 3000.0
-        img[10:118:12, 8:120] += self.counts[job - 1] / 1.0e3
+        if job:
+            img[10:118:12, 8:120] += self.counts[job - 1] / 1.0e3
+        if self.others:
+            img[4:118:12, 8:120] += 2000.0 * (1.0 + 0.5 * math.sin(job))
+            img[3:118:12, 8:120] += 40.0  # their wings
+            img[5:118:12, 8:120] += 40.0
         return img
 
 
@@ -652,6 +698,14 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--frame-command",
         help="hunt: shell command writing the raw frame {file} to stdout",
+    )
+    p.add_argument(
+        "--mask-frame",
+        help="hunt: a bright frame of the other telescopes; their traces are not counted, "
+        "so they may observe during the hunt",
+    )
+    p.add_argument(
+        "--light-adu", type=float, default=30.0, help="hunt with a mask: ADU per bin to count (30)"
     )
     p.add_argument("--frame-tries", type=int, default=6, help="hunt: fetch attempts (6)")
     p.add_argument("--frame-wait", type=float, default=10.0, help="hunt: s between attempts")

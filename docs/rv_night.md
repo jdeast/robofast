@@ -124,7 +124,12 @@ FAU guide frames"): the flux record for the spectrum's midpoint. Then:
   spectrum goes on with the rest. The record says who dropped out and why.
   A leader that drops out keeps running the exposures; it reports the
   spectrum, then its own error is handled. If every telescope drops out,
-  the spectrograph job is aborted and the observation fails.
+  the observation fails; an exposure that has run `spectrum_keep_after`
+  (120 s) is stopped -- read out and kept, `ended_by: stop`, the sidecar's
+  `feed_lost_kept` true, event `spectrum_feed_lost_stop` -- and a shorter
+  one is aborted. MINERVA n20261213: 17 min of a 30 min exposure on
+  HIP57361 were thrown away when both telescopes lost the star in wind;
+  legacy never aborted a spectrum for a guider loss.
 * **Riding through a blip.** A check that fails *transiently* -- a guider
   or mount read that times out, a device server's 0x502 ("my device timed
   out"), a refused or reset connection (`robofast.transient`) -- does not

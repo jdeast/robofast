@@ -67,7 +67,17 @@ class FakeSpectrograph:
         try:
             for f in job["frames"]:
                 start = datetime.now(UTC)
-                await asyncio.sleep(f.get("exptime", 0.0) * self.scale + self.readout)
+                ended_by, t0 = "time", time.monotonic()
+                self._stopped = asyncio.Event()
+                try:
+                    await asyncio.wait_for(
+                        self._stopped.wait(), f.get("exptime", 0.0) * self.scale
+                    )
+                    ended_by = "stop"
+                except TimeoutError:
+                    pass
+                exposed = (time.monotonic() - t0) / self.scale if self.scale else 0.0
+                await asyncio.sleep(self.readout)
                 n = sum(len(j["results"]) for j in self.jobs.values()) + 1
                 night = f.get("night") or "n20261031"
                 job["results"].append(
@@ -77,9 +87,9 @@ class FakeSpectrograph:
                         "object": f.get("object", f["kind"]),
                         "telescopes": f.get("telescopes", []),
                         "dark": f["kind"] in ("bias", "dark"),
-                        "exptime": f.get("exptime", 0.0),
+                        "exptime": f.get("exptime", 0.0) if ended_by == "time" else exposed,
                         "exptime_requested": f.get("exptime", 0.0),
-                        "ended_by": "time",
+                        "ended_by": ended_by,
                         "start_utc": start.isoformat(),
                         "expmeter_counts": 1000.0,
                         "target_counts": f.get("target_counts"),
@@ -123,6 +133,15 @@ class FakeSpectrograph:
             self.tasks[job["id"]].cancel()
             await asyncio.wait({self.tasks[job["id"]]})
         return True
+
+    async def stop(self):
+        """End the exposure early, keeping the frame (KiwiSpecRemote.stop)."""
+        self._log("stop")
+        job = self.jobs.get(self.current) if self.current else None
+        if job is None or job["state"] != "running":
+            return {"stopped": False}
+        self._stopped.set()
+        return {"stopped": True, "job": job["id"]}
 
     async def status(self, refresh=False):
         job = self.jobs.get(self.current) if self.current else None
@@ -644,6 +663,48 @@ async def test_every_telescope_failing_aborts_the_spectrum(make_rig, tmp_path):
     assert aborts and "dropped out" in aborts[0]["reason"]
     assert not rig.sequencer.spectrum_records
     assert all(u.gave_up for u in rig.sequencer.units.values())
+
+
+async def test_regression_20261213_a_lost_feed_stops_and_keeps_the_exposure(make_rig, tmp_path):
+    """n20261213 12:01 UTC: both telescopes lost HIP57361 in wind 17 min
+    into a 30 min exposure, and the sequencer aborted it, throwing the
+    photons away. Past spectrum_keep_after it is stopped and kept; the
+    observation still fails."""
+    plan = StaticPlan([spectrum_target(exptime=6.0)], ["t1", "t2"])
+    seq = dict(max_consecutive_errors=1, spectrum_keep_after=0.5)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    await asyncio.sleep(1.0)
+    for g in rig.guiders:
+        g.fail = "wind"
+    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    job = rig.spec.jobs[1]
+    assert job["state"] == "done" and job["results"][0]["ended_by"] == "stop"
+    assert 0.5 < job["results"][0]["exptime"] < 6.0
+    assert not [d for w, d in rig.spec.calls if w == "abort"]
+    [e] = events(rig, "spectrum_feed_lost_stop")
+    assert e.detail["exposed"] >= 0.5 and set(e.detail["dropped"]) == {"t1", "t2"}
+    [rec] = rig.sequencer.spectrum_records
+    assert rec["feed_lost_kept"] and rec["telescopes_end"] == []
+    assert list(tmp_path.glob("minerva/kiwispec/n*/*.fits.json"))
+    # Not the spectrum asked for: the leader's report is a failure.
+    assert [o[2] for o in plan.history if o[3] == 0 and o[2] != "complete"]
+    assert not [o for o in plan.history if o[2] == "complete" and o[3] == 1]
+
+
+async def test_a_feed_lost_early_still_aborts_the_exposure(make_rig, tmp_path):
+    plan = StaticPlan([spectrum_target(exptime=6.0)], ["t1", "t2"])
+    seq = dict(max_consecutive_errors=1, spectrum_keep_after=30.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    for g in rig.guiders:
+        g.fail = "clouds"
+    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    assert rig.spec.jobs[1]["state"] == "aborted"
+    assert not [d for w, d in rig.spec.calls if w == "stop"]
+    assert not events(rig, "spectrum_feed_lost_stop")
 
 
 def _guider_blip(g: FakeGuider, until: list[float]) -> None:

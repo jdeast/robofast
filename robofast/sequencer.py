@@ -255,8 +255,9 @@ every ``spectrum_check_interval``. One that fails **drops out** (it is made
 safe and backs off as after any error; a dropped leader keeps running the
 exposures and its error is handled once the spectrum ends): the spectrum
 goes on with the rest and its record says who dropped and why. If every
-telescope drops out, the spectrograph job is aborted and the observation
-fails. A check that fails *transiently* (a read that times out, a device
+telescope drops out, the observation fails; an exposure that has run
+``spectrum_keep_after`` is stopped and kept (read out, ``ended_by`` stop),
+a shorter one aborted. A check that fails *transiently* (a read that times out, a device
 server's 0x502, a transport error: :mod:`robofast.transient`) is ridden
 through for ``spectrum_grace`` (60 s) from the first such failure
 (``spectrum_blip`` and ``spectrum_blip_over`` events) before the telescope
@@ -690,7 +691,8 @@ class SpectrographHook(Protocol):
     spectrograph and any other :class:`SpectrographError` when it fails (or
     subclasses of them: :mod:`robofast.instruments`). It may have
     ``record_keys``: keys of a frame's result copied to the top of each
-    spectrum's sidecar record."""
+    spectrum's sidecar record, and ``stop()``: end the exposure early and
+    keep the frame (``SequencerConfig.spectrum_keep_after``)."""
 
     async def expose(self, **frame: Any) -> dict[str, Any]:
         """Start one frame; returns the job (``id``, ``state``)."""
@@ -978,6 +980,14 @@ class SequencerConfig:
     #: (module doc, "Spectra"). MINERVA n20261213: a 6-13 min autofocus on
     #: one telescope made the other give up after 5 min, four times.
     spectrum_partner_wait: float = 1200.0
+    #: When every telescope of the feed drops out of a spectrum that has
+    #: exposed at least this long (s), the exposure is stopped -- read out
+    #: and kept, ``ended_by`` ``stop`` -- rather than aborted; the
+    #: observation still fails (module doc, "Spectra"). None: always abort.
+    #: MINERVA n20261213: HIP57361's 17 min of a 30 min exposure were
+    #: thrown away when both telescopes lost the star in wind. Legacy never
+    #: aborted a spectrum for a guider loss.
+    spectrum_keep_after: float | None = 120.0
     spectrum_check_interval: float = 2.0
     #: During a spectrum, a feeding telescope's check that fails with a
     #: *transient* error (a guider or mount read that times out, a device
@@ -1224,6 +1234,9 @@ class _Spectrum:
     dropped: dict[str, str] = field(default_factory=dict)
     #: The first exposure has started: nobody joins any more.
     started: bool = False
+    #: Every telescope dropped out and the exposure was stopped and kept
+    #: (SequencerConfig.spectrum_keep_after).
+    feed_lost_kept: bool = False
     #: Each member's telescope grant, for the header snapshot (read only).
     grants: dict[str, Any] = field(default_factory=dict)
     done: asyncio.Event = field(default_factory=asyncio.Event)
@@ -5605,6 +5618,13 @@ class Sequencer:
             ended_by=result.get("ended_by"),
             flux_midpoint_utc=result.get("flux_midpoint_utc"),
         )
+        if session.feed_lost_kept:
+            # Kept on disk (and in the sidecar), but not a spectrum the
+            # request asked for: the observation fails.
+            raise SpectrumFailed(
+                f"{session.id}: every telescope of the feed dropped out; the exposure was"
+                f" stopped and kept: {result.get('file')}"
+            )
         return SpectrumFrame(str(result.get("file")), path, record)
 
     async def _expose_while_fed(
@@ -5658,6 +5678,7 @@ class Sequencer:
         cfg = self.config
         assert self.spectrograph is not None
         t0 = time.monotonic()
+        stopped_at: float | None = None  # feed lost: the exposure was stopped (kept)
         while True:
             try:
                 view = await self.spectrograph.job(job_id, wait=cfg.spectrum_poll)
@@ -5672,9 +5693,15 @@ class Sequencer:
             if view.get("state") in ("done", "failed", "aborted"):
                 break
             why = None
-            if session is not None and not session.active():
+            elapsed = time.monotonic() - t0
+            if session is not None and not session.active() and stopped_at is None:
+                if await self._stop_spectrum(state, unit, job_id, session, elapsed):
+                    stopped_at = time.monotonic()
+                    continue
                 why = "every telescope of the feed dropped out"
-            elif time.monotonic() - t0 > bound:
+            elif stopped_at is not None and time.monotonic() - stopped_at > cfg.spectrum_margin:
+                why = "every telescope of the feed dropped out; the stopped exposure did not end"
+            elif elapsed > bound:
                 why = f"not finished within {bound:.0f} s"
             if why is not None:
                 report = CleanupReport(state.gen, [unit.name])
@@ -5688,6 +5715,39 @@ class Sequencer:
         if view.get("state") != "done":
             raise SpectrographFault(f"job {job_id} {view.get('state')}: {view.get('error')}")
         return view
+
+    async def _stop_spectrum(
+        self,
+        state: _Generation,
+        unit: TelescopeUnit,
+        job_id: int,
+        session: _Spectrum,
+        elapsed: float,
+    ) -> bool:
+        """Every telescope dropped out ``elapsed`` s into the exposure: stop
+        it, keeping the frame, if it has exposed ``spectrum_keep_after`` and
+        the spectrograph can (True); else the caller aborts it."""
+        keep = self.config.spectrum_keep_after
+        stop = getattr(self.spectrograph, "stop", None)
+        if keep is None or elapsed < keep or stop is None:
+            return False
+        try:
+            await stop()
+        except Exception as exc:
+            log.error("%s: spectrograph stop failed (%r): aborting instead", self.name, exc)
+            return False
+        session.feed_lost_kept = True
+        self._event(
+            "spectrum_feed_lost_stop",
+            gen=state.gen,
+            telescope=unit.name,
+            spectrum=session.id,
+            job=job_id,
+            exposed=round(elapsed, 1),
+            dropped=dict(session.dropped),
+            level="warning",
+        )
+        return True
 
     async def _spectrum_header(
         self, session: _Spectrum, feeding: list[str], name: str
@@ -5998,6 +6058,7 @@ class Sequencer:
             "telescopes_spectrograph": [self._spec_name(t) for t in feeding],
             "telescopes_end": end,
             "dropped": dict(session.dropped),
+            "feed_lost_kept": session.feed_lost_kept,
             "guide": stats,
             "acquisition": {t: self.units[t].acquisition for t in feeding if t in self.units},
             "exptime": result.get("exptime"),

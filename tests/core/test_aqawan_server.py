@@ -1317,8 +1317,25 @@ async def test_routine_clear_clears_a_stale_estop_latch(make_rig, caplog):
     caplog.set_level("INFO", logger="robofast.devices.aqawan_server")
     rig = make_rig({"heartbeat_timeout": None}, **ROUTINE)
     dome = rig.dome()
-    rig.sim.set_fault("Estop")  # the E-stop was released; the PAC kept the latch
-    await wait_until(lambda: rig.sim.fault is None, 3, what="latch cleared")
+    # The E-stop was released; the PAC kept the latch. It latches just after
+    # a STATUS that showed no fault, while that reading is still in the
+    # server's status cache (CI 2026-12-14: a routine clear that judged
+    # "before" from the cache cleared the latch uncounted and unlogged; it
+    # now reads STATUS fresh before clearing).
+    # It latches after the STATUS that ends a routine clear (the one after
+    # its CLEAR_FAULTS), so that reading sits in the cache until the next pass.
+    execute, armed, last = rig.sim.execute, [True], [""]
+
+    def latch_on_status(command: str) -> str:
+        reply = execute(command)
+        if armed[0] and command.startswith("STATUS") and last[0].startswith("CLEAR_FAULTS"):
+            armed[0] = False
+            rig.sim.set_fault("Estop")
+        last[0] = command
+        return reply
+
+    rig.sim.execute = latch_on_status
+    await wait_until(lambda: not armed[0] and rig.sim.fault is None, 3, what="latch cleared")
     await asyncio.sleep(0.8)  # more periods: nothing more to clear, nothing logged
     f = json.loads(await dome.call("Action", "Faults", ""))
     assert f["fault"] is False and f["estop"] is False

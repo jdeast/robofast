@@ -21,6 +21,13 @@ echo, and parses what is left. An answer starting ``CMD_`` (the TC200's
 ``CMD_NOT_DEFINED`` / ``CMD_ARG_INVALID``) is an error.
 
 Nothing else is ever sent (:data:`COMMANDS`).
+
+The line garbles an answer now and then (MINERVA 2026-12-07..14: ~1-2 an
+hour, ``'tset?'`` answered ``'t'``; on n20261213 two of them landed on a
+spectrum's start and failed it). A *query* (``stat?``, ``tact?``,
+``tset?``) whose answer cannot be read is asked again, up to
+``query_retries`` times; a command that changes anything (``tset=``,
+``ens``, which toggles) is never repeated.
 """
 
 from __future__ import annotations
@@ -69,10 +76,15 @@ def parse_status(value: int) -> HeaterStatus:
 class TC200:
     """The driver. One exchange at a time; every exchange bounded."""
 
-    def __init__(self, port: Port, *, timeout: float = 2.0, quiet: float = 0.2) -> None:
+    def __init__(
+        self, port: Port, *, timeout: float = 2.0, quiet: float = 0.2, query_retries: int = 2
+    ) -> None:
         self.port = port
         self.timeout = timeout
         self.quiet = quiet
+        self.query_retries = query_retries
+        #: Queries asked again after an unreadable answer (module doc).
+        self.retries = 0
         self._lock = asyncio.Lock()
         self._toggle_lock = asyncio.Lock()
 
@@ -94,24 +106,42 @@ class TC200:
             raise TC200Error(f"{command!r}: the controller answered {answer!r}")
         return answer
 
+    async def _query(self, command: str, parse):
+        """Ask a read-only ``command`` and parse its answer, asking again
+        (``query_retries``) if the answer cannot be read (module doc)."""
+        assert command.endswith("?"), command  # never repeat a change
+        for attempt in range(self.query_retries + 1):
+            try:
+                return parse(await self._ask(command))
+            except TC200Error as exc:
+                if attempt >= self.query_retries or "the controller answered" in str(exc):
+                    raise
+                self.retries += 1
+                log.warning("iodine heater: %s; asking again", exc)
+        raise AssertionError("unreachable")
+
     async def _number(self, command: str) -> float:
-        answer = await self._ask(command)
-        m = _NUMBER.search(answer)
-        if m is None:
-            raise TC200Error(f"{command!r}: no number in {answer!r}")
-        return float(m.group())
+        def parse(answer: str) -> float:
+            m = _NUMBER.search(answer)
+            if m is None:
+                raise TC200Error(f"{command!r}: no number in {answer!r}")
+            return float(m.group())
+
+        return await self._query(command, parse)
 
     async def identify(self) -> str:
         return await self._ask("*idn?")
 
     async def status(self) -> HeaterStatus:
-        answer = await self._ask("stat?")
-        token = answer.split()[0] if answer.split() else ""
-        token = token[2:] if token.lower().startswith("0x") else token
-        try:
-            return parse_status(int(token, 16))
-        except ValueError:
-            raise TC200Error(f"'stat?': not a hex status: {answer!r}") from None
+        def parse(answer: str) -> HeaterStatus:
+            token = answer.split()[0] if answer.split() else ""
+            token = token[2:] if token.lower().startswith("0x") else token
+            try:
+                return parse_status(int(token, 16))
+            except ValueError:
+                raise TC200Error(f"'stat?': not a hex status: {answer!r}") from None
+
+        return await self._query("stat?", parse)
 
     async def temperature(self) -> float:
         return await self._number("tact?")

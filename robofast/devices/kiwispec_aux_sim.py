@@ -107,6 +107,9 @@ class TC200Sim(_LineSim):
         self.alarm = alarm
         #: Test hook: ``ens`` does nothing (a toggle that did not take).
         self.ens_broken = False
+        #: Test hook: the next this many answers are garbled to ``t`` (as
+        #: MINERVA's line did on 2026-12-13: ``'tset?'`` answered ``'t'``).
+        self.garble = 0
         self._at = _now()
 
     @property
@@ -147,6 +150,9 @@ class TC200Sim(_LineSim):
             reply = "THORLABS TC200 VERSION 2.0 (simulated)"
         else:
             reply = "CMD_NOT_DEFINED"
+        if self.garble > 0:  # the command was done; its answer is lost
+            self.garble -= 1
+            return b"t\r> "
         return echo + (reply.encode() + b"\r" if reply else b"") + b"> "
 
 

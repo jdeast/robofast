@@ -96,7 +96,12 @@ from robofast.guider.base import (
     range_fraction,
 )
 from robofast.guider.calibration import Calibration
-from robofast.guider.centroid import WindowedCOM, find_stars, make_centroider
+from robofast.guider.centroid import (
+    WindowedCOM,
+    background_and_noise,
+    find_stars,
+    make_centroider,
+)
 from robofast.guider.controller import Controller, Gains
 from robofast.guider.offload import Offloader
 from robofast.guider.rotation import RotationMonitor
@@ -215,6 +220,15 @@ class GuideConfig:
     hot_pixel_fraction: float = 0.5
     lost_frames: int = 10
     lost_flux_fraction: float = 0.2
+    #: A guide frame with no star near its last position is searched whole
+    #: (the guide window, ``roi_size``) before it counts as bad: a gust
+    #: throws the star further than the centroider's few-pixel search, and
+    #: in 25-40 mph gusts (MINERVA n20261213) it was then lost while still
+    #: in the window. A candidate is taken only if it is not a hot pixel
+    #: and its flux is within ``lost_flux_fraction`` of the reference
+    #: (between that fraction and its inverse), so a brighter neighbour is
+    #: not taken for the guide star. False: off.
+    wide_search: bool = True
     max_reacquire: int = 3
     #: Ride-through (MINERVA 2026-12-11 04:54 MST: a ~30 s network blip
     #: failed all three guiders, and with them a 23 min spectrum): a
@@ -444,6 +458,8 @@ class Guider:
         self.last: Measurement | None = None
         self.frames = 0
         self.reacquisitions = 0
+        #: Guide frames whose star was found by the wide search (GuideConfig.wide_search).
+        self.wide_finds = 0
         self.acquired_at: float | None = None
         #: The pointing sample of this start (docs/pointing_model.md,
         #: "Acquisition samples"): the first acquisition frame with a star,
@@ -695,6 +711,7 @@ class Guider:
             raise GuiderError(f"{self.fine.name} is not calibrated")
         self._stop.clear()
         self.reacquisitions = 0
+        self.wide_finds = 0
         self.acq_sample = None
         self._sample_open = True
         self._acq_started = self.clock.now()
@@ -1145,6 +1162,8 @@ class Guider:
                 frame = await self.camera.expose(c.exposure, self._roi, c.gain)
                 self.frames += 1
                 m = self._centroider.measure(frame, guess)
+                if not m.valid and c.wide_search:
+                    m = self._search_window(frame, guess) or m
                 why = self._check(m)
                 if why is not None:
                     bad += 1
@@ -1189,6 +1208,36 @@ class Guider:
                     last_t = None  # no controller step across the outage
                     continue
                 raise
+        return None
+
+    def _search_window(self, frame: Frame, guess: tuple[float, float]) -> Measurement | None:
+        """The guide star anywhere in the frame (GuideConfig.wide_search),
+        the candidate nearest ``guess`` first; None if there is none."""
+        c = self.config
+        ref = self._ref_flux
+        if ref is None or ref <= 0:
+            return None
+        try:
+            data = np.asarray(frame.data)
+            bkg, _ = background_and_noise(data.astype(float, copy=False))
+            cands = find_stars(data, nsigma=5.0, max_stars=SELECT_STARS)
+            gx, gy = guess[0] - frame.roi.x, guess[1] - frame.roi.y
+            cands.sort(key=lambda s: (s[0] - gx) ** 2 + (s[1] - gy) ** 2)
+            lo, hi = c.lost_flux_fraction * ref, ref / c.lost_flux_fraction
+            for x, y, _ in cands:
+                if _hot_pixel(data, int(x), int(y), bkg, c.hot_pixel_fraction):
+                    continue
+                m = self._centroider.measure(frame, (x + frame.roi.x, y + frame.roi.y))
+                if m.valid and lo <= m.flux <= hi:
+                    log.info(
+                        "%s: guide star found %.1f px from its last position",
+                        c.scope,
+                        math.hypot(m.x - guess[0], m.y - guess[1]),
+                    )
+                    self.wide_finds += 1
+                    return m
+        except Exception as exc:  # the search must never stop guiding
+            log.warning("guide window search: %s", exc)
         return None
 
     def _check(self, m: Measurement) -> str | None:
@@ -1440,6 +1489,7 @@ class Guider:
             else {"name": self.mount.name, "offset_total": list(self.mount.position)},
             "offloads": 0 if self.offloader is None else self.offloader.count,
             "reacquisitions": self.reacquisitions,
+            "wide_finds": self.wide_finds,
             "acquisition_sample": self.acq_sample,
             "telemetry": self.summary(),
             "alarms": [asdict(a) for a in self.alarms],

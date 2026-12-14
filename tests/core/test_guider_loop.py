@@ -1113,3 +1113,46 @@ async def test_a_failing_sample_never_fails_the_acquisition():
     await _guide_for(g, clock, 1.0)
     assert g.state == "guiding" and g.acq_sample is not None
     await g.stop()
+
+
+# -- wind gusts (MINERVA n20261213) ------------------------------------------------
+
+
+@pytest.mark.parametrize("wide", [True, False])
+async def test_regression_20261213_a_gust_does_not_lose_the_star(wide):
+    """n20261213 05:48 MST, gusts 25-40 mph: both FAUs lost HIP46853. A
+    gust throws the star further than the centroider's few-pixel search;
+    with the wide search the guide window is searched and the star kept,
+    without it the frames are bad until the star is lost."""
+    clock = VirtualClock()
+    g, world = _rig(
+        clock,
+        config={"exposure": 0.01, "lost_frames": 5, "roi_size": 96, "wide_search": wide},
+    )
+    await _guide_for(g, clock, 0.5)
+    world.star = (world.star[0] + 20.0, world.star[1] - 12.0)  # the gust
+    t0 = clock.now()
+    while clock.now() < t0 + 1.0:
+        await clock.sleep(0.05)
+    lost = "star_lost" in [a.kind for a in g.alarms]
+    if wide:
+        assert not lost and g.state == "guiding"
+        assert g.wide_finds >= 1
+        assert g.status()["wide_finds"] == g.wide_finds
+    else:
+        assert lost
+    await g.stop()
+
+
+async def test_the_wide_search_does_not_take_a_brighter_neighbour():
+    """The star leaves the window; a star 10x brighter in it is not the
+    guide star (its flux is outside lost_flux_fraction of the reference)."""
+    clock = VirtualClock()
+    g, world = _rig(clock, config={"exposure": 0.01, "lost_frames": 5, "roi_size": 96})
+    await _guide_for(g, clock, 0.5)
+    world.others = [(TARGET[0] - 25.0, TARGET[1] + 20.0, 10 * world.flux)]
+    world.star = (world.star[0] + 300.0, world.star[1])  # gone from the window
+    await g.wait_state(("lost", "acquiring", "failed"), 5)
+    assert "star_lost" in [a.kind for a in g.alarms]
+    assert g.wide_finds == 0
+    await g.stop()

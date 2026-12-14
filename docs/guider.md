@@ -306,6 +306,16 @@ With a sky PA configured, the result also reports
 3. **Guide**: the fine loop in a `roi_size` window around the target. The
    annulus centroider learns the seeing FWHM from stars measured clear of
    the hole during acquisition (or takes `guide.fwhm`).
+   A frame with no star near its last position is searched whole
+   (`wide_search`, default on) before it counts as bad: a wind gust
+   throws the star further than the centroider's few-pixel search
+   (MINERVA n20261213: in 25-40 mph gusts both FAUs lost their star while
+   it was still in the window). The nearest candidate that is not a hot
+   pixel and whose flux is within `lost_flux_fraction` of the reference
+   (that fraction to its inverse) is taken, so a brighter neighbour is
+   not; `GET /status` `wide_finds` counts them. The window has to be large
+   enough for the gusts: MINERVA's FAUs use 192 px (51"), where 64 px
+   (17") lost stars in gusts.
 4. **Lost**: no valid star for `lost_frames` frames, flux below
    `lost_flux_fraction` of its running mean, or the star leaving the window
    -> state `lost`, alarm `star_lost`, back to step 2; after
@@ -351,8 +361,10 @@ guide window the camera returned and clipped to it.
 Each header says where the stamp sat on the detector: `XORGSUBF`/`YORGSUBF`
 (the detector pixel of stamp column 0, row 0; robofast's 0-based, unbinned
 pixels, as the guide log's positions), `LTV1`/`LTV2` (the same for IRAF and
-ds9's physical coordinates) and the whole guide window (`WINX0`, `WINY0`,
-`WINNX`, `WINNY`). With it: `DATE-OBS`/`DATE-END`, `EXPTIME`, `VALID`, the
+ds9's physical coordinates), `DETSEC` (the NOAO section of the detector the
+stamp covers, 1-based `[x1:x2,y1:y2]`), `DATASEC` (the guide window read, in
+the same form, as legacy MINERVA's cameras wrote it: "Region of CCD read")
+and the whole guide window (`WINX0`, `WINY0`, `WINNX`, `WINNY`). With it: `DATE-OBS`/`DATE-END`, `EXPTIME`, `VALID`, the
 star (`STARX`, `STARY`, `STARFLUX`, `STARFWHM`), the setpoint (`SETPTX`,
 `SETPTY`), the fiber (`FIBERX`, `FIBERY`, `FIBERRAD`, `FIBCNTS`), the
 controller's correction (`CORRX`, `CORRY`), `PLTSCALE` and `EGAIN`.
@@ -361,7 +373,9 @@ Why: m/s RVs need the light that entered the fiber frame by frame -- the
 exposure meter rebuilt from an aperture at the fiber, the flux-weighted
 midpoint, contamination and x/y focus-offset studies -- and only the pixels
 let those be measured again. At 64 px a stamp is about 14 kB; a night of
-2,000 guide frames is about 30 MB. Files are written by a worker thread, so
+2,000 guide frames is about 30 MB. MINERVA saves 192 px stamps (the whole
+guide window, about 77 kB each, ~280 MB a night per telescope), so that wind shake can be measured even
+when a gust moves the star far from the fiber. Files are written by a worker thread, so
 the guide loop never waits on the disk. Focuser and rotator positions are not
 in the stamp headers; the telemetry recorder has them every 10 s
 (docs/telemetry.md).

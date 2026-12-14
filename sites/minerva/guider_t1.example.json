@@ -33,7 +33,7 @@
   "guide": {
     "exposure": 1.0,
     "acq_exposure": 1.0,
-    "roi_size": 64,
+    "roi_size": 192,
     "target": [949.3, 618.8],
     "fiber_radius": 3.0,
     "centroider": {"kind": "com"},

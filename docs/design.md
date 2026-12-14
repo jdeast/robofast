@@ -543,7 +543,9 @@ may be wrong about the 60-inch's focus.
   deadline, policy and class. The previous robofast JSON still loads for
   one release (converted on load). Status per
   configuration: PENDING, ATTEMPTED, COMPLETED, FAILED (after
-  `max_attempts` failed attempts; interruptions do not count), EXPIRED,
+  `max_attempts` failed attempts in one night, for the rest of that night;
+  interruptions do not count; a failed configuration then waits the
+  dispatcher's `failure_backoff`, 1 h, before it is offered again), EXPIRED,
   CANCELED; requests and groups report the OCS `state`. A request with a
   cadence (`extra_params.cadence`: `min_interval`, `max_per_night`) is
   *standing*: it returns to PENDING after each visit, as MINERVA's RV

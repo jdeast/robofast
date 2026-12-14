@@ -637,14 +637,77 @@ async def test_a_visit_runs_every_instrument_config_in_order():
 
 
 async def test_interrupted_is_requeued_and_failed_counts_attempts():
-    d = make([group("a", max_attempts=2)])
+    clock = Clock()
+    d = make([group("a", max_attempts=2)], clock=clock)
     await run_visit(d, outcome="interrupted")
     assert d.status("a-c") is Status.ATTEMPTED
     await run_visit(d, outcome="failed")
     assert d.status("a-c") is Status.ATTEMPTED
+    clock.advance(3601)  # past the failure backoff
     await run_visit(d, outcome="failed")
     assert d.status("a-c") is Status.FAILED
+    clock.advance(3601)
     assert isinstance(await d.next_observation("t1"), Idle)
+
+
+async def test_a_failed_configuration_is_not_retried_at_once():
+    """n20261213: HIP57361 failed (too faint to acquire) and was picked
+    again at once, over and over; a just-failed configuration waits
+    failure_backoff, and other targets go first meanwhile."""
+    clock = Clock()
+    d = make([group("a", priority=3), group("b", priority=1)], clock=clock)
+    first = await run_visit(d, outcome="failed")
+    assert first.name.startswith("a ")
+    assert "backoff: a-c failed 0 min ago" in _reasons(d, "a-r")
+    nxt = await d.next_observation("t1")
+    assert nxt.name.startswith("b ")
+    d.report("t1", nxt, "interrupted", 0)
+    clock.advance(3601)
+    again = await d.next_observation("t1")
+    assert again.name.startswith("a ")
+
+
+async def test_no_backoff_when_disabled():
+    d = make([group("a")], config=DispatchConfig(failure_backoff=0))
+    await run_visit(d, outcome="failed")
+    assert (await d.next_observation("t1")).name.startswith("a ")
+
+
+async def test_max_attempts_is_per_night():
+    """n20261210-13: failure counts never reset, so targets that failed on
+    bad nights (wind, a lost guider) were FAILED for good. max_attempts
+    counts tonight's failures; on the next night the target is back."""
+    clock = Clock()
+    d = make([group("a", max_attempts=2)], clock=clock)
+    await run_visit(d, outcome="failed")
+    clock.advance(3601)
+    await run_visit(d, outcome="failed")
+    assert d.status("a-c") is Status.FAILED
+    assert d.failures_tonight("a-c") == 2
+    clock.advance(86400 - 3601)  # the same time next night
+    assert d.failures_tonight("a-c") == 0
+    obs = await run_visit(d, outcome="failed")  # back, as ATTEMPTED
+    assert obs.name.startswith("a ")
+    assert d.status("a-c") is Status.ATTEMPTED  # one failure tonight
+
+
+async def test_failures_survive_a_restart_and_old_failed_state_is_revived(tmp_path):
+    state = tmp_path / "state.json"
+    clock = Clock()
+    d = make([group("a", max_attempts=1)], clock=clock, state=state)
+    await run_visit(d, outcome="failed")
+    assert d.status("a-c") is Status.FAILED
+    again = make([group("a", max_attempts=1)], clock=clock, state=state)
+    assert again.status("a-c") is Status.FAILED  # still tonight
+    assert again.failed_at["a-c"] == [NIGHT]
+    # A state file from before failed_at was kept: FAILED with no record.
+    data = json.loads(state.read_text())
+    del data["failed_at"]
+    state.write_text(json.dumps(data))
+    old = make([group("a", max_attempts=1)], clock=clock, state=state)
+    assert old.status("a-c") is Status.FAILED
+    old.evaluate("t1")
+    assert old.status("a-c") is Status.ATTEMPTED
 
 
 async def test_a_visit_is_abandoned_if_it_becomes_unobservable():

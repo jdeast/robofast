@@ -74,7 +74,9 @@ re-scored.
 Reports (:meth:`DispatchScheduler.report`): ``complete`` advances the visit
 (and, at its end, records it in the history); ``interrupted`` marks the
 configuration ``ATTEMPTED`` and drops the visit, so it is re-queued; ``failed``
-counts towards ``max_attempts`` (then ``FAILED``); ``unsupported`` (the
+counts towards ``max_attempts`` *tonight* (then ``FAILED`` for the rest of
+the night; on a later night it is schedulable again, as ``ATTEMPTED``), and
+the configuration is not offered again for ``failure_backoff`` seconds; ``unsupported`` (the
 telescope cannot do it: see below) counts nothing. An interrupted or failed
 observation is re-taken whole, unless its configuration has
 ``allow_partial``: then the frames already taken are kept (in the state
@@ -379,6 +381,11 @@ class DispatchConfig:
     history_size: int = 200
     #: Runners-up and rejected candidates written per decision in the record.
     record_top_n: int = 5
+    #: After a failed observation, its configuration is not offered again
+    #: for this long (s; 0: no backoff), so a target that has just failed
+    #: (a star too faint, wind) is not retried at once (n20261213: HIP57361
+    #: was picked again at once after every failure until dawn).
+    failure_backoff: float = 3600.0
 
 
 @dataclass
@@ -503,6 +510,9 @@ class DispatchScheduler:
         self.groups: dict[str, RequestGroup] = {}
         self.requests: dict[str, Request] = {}
         self.visits: dict[str, list[datetime]] = {}
+        #: Failed attempts: configuration id -> their times. ``max_attempts``
+        #: counts tonight's (module doc), and the newest starts the backoff.
+        self.failed_at: dict[str, list[datetime]] = {}
         #: (time, request id, error) of every evaluation that raised.
         self.errors: list[tuple[datetime, str, str]] = []
         #: Every report: (telescope, observation name, outcome, frames).
@@ -918,12 +928,20 @@ class DispatchScheduler:
                 self.unsupported_on.setdefault(config.id, {}).setdefault(telescope, "unsupported")
                 self._refuse_undoable([visit.request])
             if outcome == "failed" and config.status.schedulable:
+                now = self.clock()
                 config.failures += 1
-                if config.failures >= visit.request.max_attempts:
+                times = self.failed_at.setdefault(config.id, [])
+                times.append(now)
+                del times[: -self.config.history_size]
+                tonight = self.failures_tonight(config.id, now)
+                if tonight >= visit.request.max_attempts:
                     config.status = Status.FAILED
                     self._progress.pop(config.id, None)
                     log.error(
-                        "%s: %s failed %d times: FAILED", telescope, config.id, config.failures
+                        "%s: %s failed %d times tonight: FAILED for the rest of the night",
+                        telescope,
+                        config.id,
+                        tonight,
                     )
             if config.status.schedulable:
                 config.status = Status.ATTEMPTED
@@ -1221,6 +1239,27 @@ class DispatchScheduler:
         start = self.site.night_start(now)
         return sum(1 for t in self.visits.get(request_id, ()) if t >= start)
 
+    def failures_tonight(self, config_id: str, now: datetime | None = None) -> int:
+        """Tonight's failed attempts of a configuration."""
+        now = now or self.clock()
+        start = self.site.night_start(now)
+        return sum(1 for t in self.failed_at.get(config_id, ()) if t >= start)
+
+    def _revive_failed(self, now: datetime) -> None:
+        """A configuration FAILED on an earlier night is schedulable again
+        (``ATTEMPTED``): ``max_attempts`` is per night (module doc), so a
+        target is never dropped for good by failures that were the night's,
+        not its own (n20261210-13 dropped HIP28035, HIP49973 and HIP7170)."""
+        start = self.site.night_start(now)
+        for g in self.groups.values():
+            for c in g.configurations():
+                if c.status != Status.FAILED:
+                    continue
+                last = max(self.failed_at.get(c.id, ()), default=None)
+                if last is None or last < start:
+                    c.status = Status.ATTEMPTED
+                    self._record(now, "revived", config=c.id, last_failure=last and last.isoformat())
+
     def pool_visits_tonight(self, pool: str, now: datetime | None = None) -> int:
         """Tonight's visits of every request whose cadence names ``pool``."""
         now = now or self.clock()
@@ -1256,6 +1295,7 @@ class DispatchScheduler:
         """Every request (or those given) evaluated for ``telescope`` now."""
         now = now or self.clock()
         sky_now = sky_now or sky.sky_now(self.site, now)
+        self._revive_failed(now)
         reqs = list(self.requests.values()) if requests is None else list(requests)
         limits = self.limits.get(telescope)
         if limits is None:
@@ -1485,6 +1525,14 @@ class DispatchScheduler:
             t = end
         if not req.fits(now, t):
             reasons.append("outside its windows")
+        if self.config.failure_backoff > 0:
+            for c in configs:
+                last = max(self.failed_at.get(c.id, ()), default=None)
+                if last is not None:
+                    ago = (now - last).total_seconds()
+                    if 0 <= ago < self.config.failure_backoff:
+                        reasons.append(f"backoff: {c.id} failed {ago / 60:.0f} min ago")
+                        break
         if req.cadence is not None:
             last = max(self.visits.get(req.id, ()), default=None)
             if last is not None and (now - last).total_seconds() < req.cadence.min_interval:
@@ -2031,6 +2079,7 @@ class DispatchScheduler:
                 if g.too is None and g.id in self._submitted
             ],
             "observed": {k: v for k, v in self.observed.items() if v},
+            "failed_at": {k: [t.isoformat() for t in v] for k, v in self.failed_at.items() if v},
             "unsupported": {k: dict(v) for k, v in self.unsupported_on.items() if v},
             "refused": dict(self.refused),
         }
@@ -2141,6 +2190,10 @@ class DispatchScheduler:
         ):
             raise ValueError("'observed': expected {configuration id: [records]}")
         self.visits = visits
+        self.failed_at = {
+            str(k): [datetime.fromisoformat(t) for t in v]
+            for k, v in data.get("failed_at", {}).items()
+        }
         self.observed = {k: list(v) for k, v in observed.items()}
         self._progress = progress
         self.unsupported_on = unsupported

@@ -92,6 +92,10 @@ async def test_every_guide_frame_is_a_stamp_that_knows_where_it_was(tmp_path):
         assert (h["WINNX"], h["WINNY"]) == (96, 96)
         x0, y0 = h["XORGSUBF"], h["YORGSUBF"]
         assert (h["LTV1"], h["LTV2"]) == (-x0, -y0)
+        # NOAO sections, 1-based inclusive: the stamp and the window read.
+        assert h["DETSEC"] == f"[{x0 + 1}:{x0 + 64},{y0 + 1}:{y0 + 64}]"
+        wx, wy = h["WINX0"], h["WINY0"]
+        assert h["DATASEC"] == f"[{wx + 1}:{wx + 96},{wy + 1}:{wy + 96}]"
         # Centred on the fiber, inside the window.
         assert (h["FIBERX"], h["FIBERY"]) == TARGET
         assert x0 + 32 == round(h["FIBERX"]) and y0 + 32 == round(h["FIBERY"])

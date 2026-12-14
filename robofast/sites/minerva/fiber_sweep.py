@@ -30,6 +30,26 @@ through the KiwiSpec service's queue (it waits its turn behind any
 other client). It never slews, and it does not take or release the manual
 session.
 
+A **hunt** (``hunt``) looks for a fiber whose pixel is not known (T4,
+2026-12-14: no light at the configured pixel): the guide setpoint visits a
+grid of ``--step-px`` around the fiber pixel, out to ``--radius-px``,
+nearest first (a spiral), one short spectrum each, with no zero points
+between (the zero is the baseline: the first point). It stops at the
+first point with light (only this telescope feeds the spectrograph, so
+any rise is its light), logs ``found`` with the offset, and goes back to
+zero; the offset goes into the guider config's ``guide.fiber_offset`` by
+hand, after a refining ``xy`` sweep there.
+
+The light is measured in the raw frame (MINERVA has no exposure meter):
+``--frame-command`` is a shell command that writes the raw frame named
+``{file}`` to stdout (where the frames are depends on the site). The frame
+is median-binned 4x4 (cosmic rays drop out) and the light is the summed
+excess (ADU) of the bins more than 3 sigma over the frame's median, as is
+(``light``) and against the first point's frame (``light_diff``). A point has light when
+``light_diff`` exceeds ``--found-min`` and ``light`` exceeds
+``--found-factor`` x the first point's. Without ``--frame-command`` the
+exposure meter's counts are used, where a spectrograph has one.
+
 Run it (docs/fiber_sweep.md)::
 
     python -m robofast.sites.minerva.fiber_sweep focus --telescope T1 \\
@@ -52,6 +72,8 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 log = logging.getLogger("robofast.fiber_sweep")
 
@@ -94,12 +116,42 @@ def xy_points(amplitudes: list[float], plate_scale: float) -> list[dict[str, Any
     ]
 
 
+def hunt_points(step_px: float, radius_px: float, plate_scale: float) -> list[dict[str, Any]]:
+    """The hunt's grid (FAU px, multiples of ``step_px`` within
+    ``radius_px`` and the guider's offset limit), nearest the fiber pixel
+    first, then by angle: a spiral outward from (0, 0)."""
+    from robofast.guider.loop import MAX_FIBER_OFFSET
+
+    if step_px <= 0 or radius_px < 0 or plate_scale <= 0:
+        raise ValueError("step_px and plate_scale must be positive, radius_px >= 0")
+    n = int(radius_px // step_px)
+    pts = []
+    for i in range(-n, n + 1):
+        for j in range(-n, n + 1):
+            dx, dy = i * step_px, j * step_px
+            if math.hypot(dx, dy) <= radius_px + 1e-9 and max(abs(dx), abs(dy)) <= MAX_FIBER_OFFSET:
+                pts.append((dx, dy))
+    pts.sort(key=lambda d: (round(math.hypot(*d), 6), math.atan2(d[1], d[0]) % (2 * math.pi)))
+    return [
+        {
+            "sweep": "hunt",
+            "dx_px": float(dx),
+            "dy_px": float(dy),
+            "dx_arcsec": round(dx * plate_scale, 3),
+            "dy_arcsec": round(dy * plate_scale, 3),
+        }
+        for dx, dy in pts
+    ]
+
+
 def object_name(p: dict[str, Any]) -> str:
     """The spectrum's object name: ``fibfoc+0600`` (um), ``fibxy+050-000``
     (hundredths of an arcsec). Only ``[A-Za-z0-9_+-]``, so the raw file
     keeps it as it is."""
     if p["sweep"] == "focus":
         return f"fibfoc{round(p['offset_um']):+05d}"
+    if p["sweep"] == "hunt":  # FAU px
+        return f"fibhunt{round(p['dx_px']):+04d}{round(p['dy_px']):+04d}"
     return f"fibxy{round(p['dx_arcsec'] * 100):+04d}{round(p['dy_arcsec'] * 100):+04d}"
 
 
@@ -136,6 +188,9 @@ class Sweep:
         self.log_path = Path(args.log)
         self.sleep = asyncio.sleep
         self.now = time.monotonic
+        #: The hunt's frame fetcher (file name -> binned image); tests and
+        #: the dry run set it, else ``--frame-command`` is used.
+        self.fetch: Any = None
 
     def virtual_time(self) -> None:
         """The dry run's clock: every wait passes at once, and is counted."""
@@ -195,6 +250,26 @@ class Sweep:
             await self.sleep(1.0)
 
     # -- one point --
+
+    async def frame_light(self, file: str) -> np.ndarray:
+        """The raw frame, fetched by ``--frame-command`` and median-binned
+        (:func:`binned`). The frame may land a little after its job ends."""
+        import shlex
+
+        from robofast.devices.kiwispec_fits import read_raw
+
+        cmd = self.args.frame_command.format(file=shlex.quote(file))
+        err = b""
+        for attempt in range(self.args.frame_tries):
+            if attempt:
+                await self.sleep(self.args.frame_wait)
+            proc = await asyncio.create_subprocess_shell(
+                cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            raw, err = await proc.communicate()
+            if proc.returncode == 0 and raw:
+                return binned(read_raw(raw)[1])
+        raise SweepStopped(f"frame {file} not fetched: {err.decode(errors='replace')[-200:]}")
 
     async def move(self, p: dict[str, Any]) -> dict[str, Any]:
         if p["sweep"] == "focus":
@@ -258,6 +333,9 @@ class Sweep:
             self.write({"event": "refused", "why": "wind", **rec, "max_wind_mph": a.max_wind})
             return 3
         done = 0
+        baseline: float | None = None
+        ref: np.ndarray | None = None
+        fetch = self.fetch or (self.frame_light if a.frame_command else None)
         try:
             for i, p in enumerate(points):
                 wind = await self.wait_for_calm()
@@ -288,6 +366,39 @@ class Sweep:
                     }
                 )
                 done += 1
+                if p["sweep"] != "hunt":
+                    continue
+                if fetch is not None:
+                    img = await fetch(res.get("file"))
+                    if ref is None:
+                        ref = img
+                    light, diff = excess(img), excess(img, ref)
+                else:
+                    counts = res.get("expmeter_counts")
+                    if counts is None:
+                        raise SweepStopped(
+                            "no exposure-meter counts and no --frame-command: "
+                            "the hunt cannot tell light"
+                        )
+                    light = float(counts)
+                    diff = light - (baseline if baseline is not None else light)
+                self.write({"event": "light", "index": i, "light": light, "light_diff": diff})
+                if baseline is None:
+                    baseline = light
+                elif diff > a.found_min and light > a.found_factor * max(baseline, 1.0):
+                    self.write(
+                        {
+                            "event": "found",
+                            "index": i,
+                            "dx_px": p["dx_px"],
+                            "dy_px": p["dy_px"],
+                            "light": light,
+                            "light_diff": diff,
+                            "baseline": baseline,
+                            "frame": res.get("file"),
+                        }
+                    )
+                    break
         except SweepStopped as exc:
             self.write({"event": "stopped", "why": str(exc), "done": done})
             return 2
@@ -312,6 +423,32 @@ class Sweep:
 
 class SweepStopped(Exception):
     pass
+
+
+BIN = 4
+
+
+def binned(data: np.ndarray, block: int = BIN) -> np.ndarray:
+    """The frame median-binned ``block`` x ``block`` (edges trimmed):
+    cosmic rays and hot pixels drop out, the spectrum stays."""
+    d = np.asarray(data, dtype=float)
+    ny, nx = (d.shape[0] // block) * block, (d.shape[1] // block) * block
+    d = d[:ny, :nx].reshape(ny // block, block, nx // block, block)
+    return np.median(d, axis=(1, 3))
+
+
+def excess(
+    img: np.ndarray, ref: np.ndarray | None = None, block: int = BIN, k: float = 3.0
+) -> float:
+    """Summed excess (ADU, unbinned) of the binned pixels more than ``k``
+    sigma (robust, at least 0.5 ADU) above the median of ``img`` (minus
+    ``ref``, if given): the light in a frame that is mostly dark. On
+    KiwiSpec (2026-12-14, 4x4 bins) two darks differ by ~4e4, a 30 min
+    spectrum of a V~10 star gives ~1.5e6."""
+    d = img if ref is None else img - ref
+    d = d - np.median(d)
+    sigma = max(1.4826 * float(np.median(np.abs(d))), 0.5)
+    return float(d[d > k * sigma].sum() * block * block)
 
 
 def _pick(r: dict[str, Any]) -> dict[str, Any]:
@@ -397,23 +534,59 @@ class FakeGuider:
 
 
 class FakeKiwiSpec:
-    """A spectrograph that finishes each frame at once (a test frame)."""
+    """A spectrograph that finishes each frame at once (a test frame). With
+    ``guider`` and ``fiber`` (the true fiber offset from the configured
+    pixel, FAU px), the exposure meter and the frame see light only near
+    it. ``expmeter=False`` is MINERVA: no meter counts, only frames
+    (:meth:`fake_frame`, the hunt's ``--frame-command`` in the dry run)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        guider: FakeGuider | None = None,
+        fiber: tuple[float, float] | None = None,
+        expmeter: bool = True,
+    ) -> None:
         self.frames: list[dict[str, Any]] = []
+        self.guider, self.fiber, self.expmeter = guider, fiber, expmeter
+        self.counts: list[float] = []
+        self.fetched: list[str] = []
 
     async def expose(self, **frame: Any) -> dict[str, Any]:
         self.frames.append(frame)
+        counts = 120.0
+        if self.guider is not None and self.fiber is not None:
+            d = math.hypot(
+                self.guider.offset[0] - self.fiber[0], self.guider.offset[1] - self.fiber[1]
+            )
+            counts += 2.0e5 * math.exp(-0.5 * (d / 3.0) ** 2)
+        self.counts.append(counts)
         return {"id": len(self.frames), "state": "queued"}
 
     async def job(self, job_id: int, wait: float = 0.0) -> dict[str, Any]:
         f = self.frames[job_id - 1]
         name = f"n20261211.{f['object']}.test.{job_id:04d}.fits"
-        res = {"file": name, "exptime": f["exptime"], "test": True, "fau_counts": None}
+        res = {
+            "file": name,
+            "exptime": f["exptime"],
+            "test": True,
+            "fau_counts": None,
+            "expmeter_counts": self.counts[job_id - 1] if self.expmeter else None,
+        }
         return {"id": job_id, "state": "done", "results": [res]}
 
     async def abort(self, reason: str) -> dict[str, Any]:
         return {"ended": True}
+
+    async def fake_frame(self, file: str) -> np.ndarray:
+        """The binned frame ``file``: bias with noise, a cosmic ray, and
+        traces as bright as the frame's meter counts say."""
+        self.fetched.append(file)
+        job = int(file.rsplit(".", 2)[-2])
+        rng = np.random.default_rng(job)
+        img = 512.0 + rng.normal(0.0, 1.0, (128, 128))
+        img[rng.integers(128), rng.integers(128)] += 3000.0
+        img[10:118:12, 8:120] += self.counts[job - 1] / 1.0e3
+        return img
 
 
 class FakeWeather:
@@ -441,7 +614,7 @@ def parser() -> argparse.ArgumentParser:
         prog="python -m robofast.sites.minerva.fiber_sweep",
         description="Fiber-focus or fiber-position sweep on one guiding telescope.",
     )
-    p.add_argument("sweep", choices=("focus", "xy"))
+    p.add_argument("sweep", choices=("focus", "xy", "hunt"))
     p.add_argument("--telescope", required=True, help="as the KiwiSpec service names it (T1)")
     p.add_argument("--guider", help="the telescope's guider service URL")
     p.add_argument("--kiwispec", help="the KiwiSpec service URL")
@@ -465,6 +638,23 @@ def parser() -> argparse.ArgumentParser:
         help="xy amplitudes in arcsec (default 0.5,1.0)",
     )
     p.add_argument("--plate-scale", type=float, help="FAU arcsec/px (default: the guider's)")
+    p.add_argument("--step-px", type=float, default=8.0, help="hunt grid step, FAU px (8)")
+    p.add_argument("--radius-px", type=float, default=50.0, help="hunt radius, FAU px (50)")
+    p.add_argument(
+        "--found-factor", type=float, default=3.0, help="hunt: light over the first's x this (3)"
+    )
+    p.add_argument(
+        "--found-min",
+        type=float,
+        default=5.0e5,
+        help="hunt: and light over the first frame's above this (5e5 ADU)",
+    )
+    p.add_argument(
+        "--frame-command",
+        help="hunt: shell command writing the raw frame {file} to stdout",
+    )
+    p.add_argument("--frame-tries", type=int, default=6, help="hunt: fetch attempts (6)")
+    p.add_argument("--frame-wait", type=float, default=10.0, help="hunt: s between attempts")
     p.add_argument("--settle", type=float, default=10.0, help="s after each move (10)")
     p.add_argument("--max-wind", type=float, default=20.0, help="sustained wind limit, mph (20)")
     p.add_argument("--wind-wait", type=float, default=900.0, help="s to wait for calm (900)")
@@ -503,10 +693,15 @@ async def amain(argv: list[str] | None = None, fakes: tuple[Any, Any, Any] | Non
         scale = a.plate_scale or (await guider.status()).get("plate_scale")
         if not scale:
             raise SystemExit("no plate scale: give --plate-scale (MINERVA FAU 0.265)")
-        points = xy_points(a.xy_arcsec, float(scale))
+        if a.sweep == "hunt":
+            points = hunt_points(a.step_px, a.radius_px, float(scale))
+        else:
+            points = xy_points(a.xy_arcsec, float(scale))
     sweep = Sweep(a, guider, spec, weather)
     if a.dry_run or fakes is not None:
         sweep.virtual_time()
+        if a.frame_command and hasattr(spec, "fake_frame"):
+            sweep.fetch = spec.fake_frame
     return await sweep.run(points)
 
 

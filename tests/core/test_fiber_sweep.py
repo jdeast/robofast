@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pytest
 
 from robofast.sites.minerva import fiber_sweep as fs
@@ -122,3 +123,118 @@ def test_the_command_line_dry_run(tmp_path, capsys):
     assert sum(1 for x in rows(log) if x.get("event") == "point") == 9
     with pytest.raises(SystemExit):
         fs.main(["focus", "--telescope", "T1", "--log", str(log)])  # no URLs
+
+
+# -- the hunt (T4, 2026-12-14: no light at the configured fiber pixel) -------------------
+
+
+def test_hunt_points_spiral_out_within_the_offset_limit():
+    pts = fs.hunt_points(8.0, 50.0, 0.265)
+    d = [(p["dx_px"] ** 2 + p["dy_px"] ** 2) ** 0.5 for p in pts]
+    assert (pts[0]["dx_px"], pts[0]["dy_px"]) == (0.0, 0.0)
+    assert d == sorted(d) and max(d) <= 50.0
+    assert len({(p["dx_px"], p["dy_px"]) for p in pts}) == len(pts)
+    assert all(max(abs(p["dx_px"]), abs(p["dy_px"])) <= 50 for p in pts)
+    assert fs.object_name(pts[1]) == "fibhunt+008+000"
+    # A radius past the guider's limit is clipped to it (MAX_FIBER_OFFSET).
+    assert all(max(abs(p["dx_px"]), abs(p["dy_px"])) <= 50 for p in fs.hunt_points(10, 80, 0.3))
+
+
+async def test_the_hunt_stops_where_the_light_is_and_ends_at_zero(tmp_path):
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(16.0, -8.0))
+    w = fs.FakeWeather()
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--exptime", "10"]
+    args += ["--found-min", "1000", "--found-factor", "5"]
+    assert await fs.amain(args, fakes=(g, k, w)) == 0
+    r = rows(log)
+    [found] = [x for x in r if x["event"] == "found"]
+    # The first point with light (partial overlap) stops it: within a step.
+    assert abs(found["dx_px"] - 16.0) <= 8 and abs(found["dy_px"] + 8.0) <= 8
+    assert found["light"] > 5 * found["baseline"]
+    points = [x for x in r if x["event"] == "point"]
+    assert points[0]["object"] == "fibhunt+000+000"
+    assert len(points) == found["index"] + 1 < len(fs.hunt_points(8.0, 50.0, 0.265))
+    assert g.offset == (0.0, 0.0) and r[-1]["event"] == "end"
+
+
+async def test_a_hunt_that_finds_nothing_covers_the_grid(tmp_path):
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=None)
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "16"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    assert not [x for x in r if x["event"] == "found"]
+    assert len([x for x in r if x["event"] == "point"]) == len(fs.hunt_points(8, 16, 0.265))
+    assert g.offset == (0.0, 0.0)
+
+
+async def test_regression_20261214_the_hunt_reads_the_light_from_the_frame(tmp_path):
+    """MINERVA has no exposure meter (every sidecar: expmeter_counts None):
+    the hunt measures the light in the raw frame (--frame-command)."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(-8.0, 16.0), expmeter=False)
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--frame-command", "cat {file}"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    [found] = [x for x in r if x["event"] == "found"]
+    assert abs(found["dx_px"] + 8.0) <= 8 and abs(found["dy_px"] - 16.0) <= 8
+    assert found["light_diff"] > 5.0e5
+    assert len(k.fetched) == found["index"] + 1
+    lights = [x for x in r if x["event"] == "light"]
+    assert lights[0]["light_diff"] == 0.0
+    assert g.offset == (0.0, 0.0)
+
+
+async def test_a_hunt_with_no_light_measure_stops(tmp_path):
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(8.0, 0.0), expmeter=False)
+    log = tmp_path / "hunt.jsonl"
+    assert (
+        await fs.amain(
+            ["hunt", "--telescope", "T4", "--log", str(log)], fakes=(g, k, fs.FakeWeather())
+        )
+        == 2
+    )
+    r = rows(log)
+    assert "cannot tell light" in next(x for x in r if x["event"] == "stopped")["why"]
+    assert g.offset == (0.0, 0.0)
+
+
+def test_the_light_ignores_cosmic_rays_and_sees_a_trace():
+    rng = np.random.default_rng(1)
+    raw = 512.0 + rng.normal(0.0, 4.0, (256, 256))
+    dark = fs.binned(raw)
+    hit = raw.copy()
+    hit[100, 100] += 20000.0  # a cosmic ray: one pixel
+    assert fs.excess(fs.binned(hit), dark) < 1.0e4
+    lit = raw.copy()
+    lit[60:63, 10:250] += 50.0  # a trace three pixels wide
+    assert fs.excess(fs.binned(lit), dark) > 0.5 * 50.0 * 3 * 240
+
+
+async def test_the_frame_command_fetches_the_named_frame(tmp_path):
+    from astropy.io import fits
+
+    data = np.full((64, 64), 500, dtype=np.uint16)
+    data[20:24, :] = 900
+    path = tmp_path / "n20261214.fibhunt+000+000.test.0001.fits"
+    fits.PrimaryHDU(data).writeto(path)
+    a = fs.parser().parse_args(
+        [
+            "hunt",
+            "--telescope",
+            "T4",
+            "--log",
+            str(tmp_path / "l"),
+            "--frame-command",
+            f"cat {tmp_path}/{{file}}",
+        ]
+    )
+    sw = fs.Sweep(a, None, None, None)
+    img = await sw.frame_light(path.name)
+    assert img.shape == (16, 16) and fs.excess(img) == 400.0 * 16 * 16
+    assert fs.excess(img, img) == 0.0

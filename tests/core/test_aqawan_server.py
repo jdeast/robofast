@@ -124,9 +124,13 @@ class Rig:
 async def make_rig():
     rigs: list[Rig] = []
 
-    def build(sim_kw: dict | None = None, **config) -> Rig:
+    def build(sim_kw: dict | None = None, *, before_start=None, **config) -> Rig:
+        """``before_start(sim)`` runs before the server starts (e.g. a fault
+        already latched, so no server pass can straddle its arrival)."""
         sim_kw = {"open_time": TRAVEL, "close_time": TRAVEL, "settle": 0.05, **(sim_kw or {})}
         sim = AqawanSim(**sim_kw).start()
+        if before_start is not None:
+            before_start(sim)
         try:
             server = AqawanServer(server_config(sim, **config)).start()
         except BaseException:
@@ -1317,8 +1321,25 @@ async def test_routine_clear_clears_a_stale_estop_latch(make_rig, caplog):
     caplog.set_level("INFO", logger="robofast.devices.aqawan_server")
     rig = make_rig({"heartbeat_timeout": None}, **ROUTINE)
     dome = rig.dome()
-    rig.sim.set_fault("Estop")  # the E-stop was released; the PAC kept the latch
-    await wait_until(lambda: rig.sim.fault is None, 3, what="latch cleared")
+    # The E-stop was released; the PAC kept the latch. It latches just after
+    # a STATUS that showed no fault, while that reading is still in the
+    # server's status cache (CI 2026-12-14: a routine clear that judged
+    # "before" from the cache cleared the latch uncounted and unlogged; it
+    # now reads STATUS fresh before clearing).
+    # It latches after the STATUS that ends a routine clear (the one after
+    # its CLEAR_FAULTS), so that reading sits in the cache until the next pass.
+    execute, armed, last = rig.sim.execute, [True], [""]
+
+    def latch_on_status(command: str) -> str:
+        reply = execute(command)
+        if armed[0] and command.startswith("STATUS") and last[0].startswith("CLEAR_FAULTS"):
+            armed[0] = False
+            rig.sim.set_fault("Estop")
+        last[0] = command
+        return reply
+
+    rig.sim.execute = latch_on_status
+    await wait_until(lambda: not armed[0] and rig.sim.fault is None, 3, what="latch cleared")
     await asyncio.sleep(0.8)  # more periods: nothing more to clear, nothing logged
     f = json.loads(await dome.call("Action", "Faults", ""))
     assert f["fault"] is False and f["estop"] is False
@@ -1398,8 +1419,14 @@ async def test_read_only_server_sends_no_routine_clear(make_rig):
 async def test_supervisor_stale_estop_cleared_in_any_mode(make_rig, mode):
     """Whatever the supervisor's mode (automatic fault clearing off), the
     stale latch goes without an operator, and the clear is on its timeline."""
-    rig = make_rig({"heartbeat_timeout": 2.0}, clear_faults_interval=1.0)
-    rig.sim.set_fault("Estop")
+    # Latched before the server starts (CI 2026-12-14: set just after, it
+    # could land between the first routine pass's STATUS and its
+    # CLEAR_FAULTS, and be cleared uncounted, with no timeline event).
+    rig = make_rig(
+        {"heartbeat_timeout": 2.0},
+        before_start=lambda sim: sim.set_fault("Estop"),
+        clear_faults_interval=1.0,
+    )
     s = start_supervisor(rig, modes=None if mode is None else {"mode": mode})
     try:
         await wait_until(lambda: rig.sim.fault is None, 3, what="latch cleared")

@@ -632,8 +632,12 @@ class Aqawan:
         it is logged once per change. Never ``CLEAR_ERRORS`` (legacy sent
         only ``CLEAR_FAULTS``; errors are ``ClearFaults``' and
         ``noncritical_errors``' business), never the emergency close latch.
+
+        ``before`` is read fresh, not from the status cache: a latch that came
+        after a cached reading (up to ``status_max_age`` old) would otherwise
+        be cleared without being counted or logged.
         """
-        before = await self.status()
+        before = await self.status(max_age=0)
         what = self._pac_text["GET_FAULTS"] if before.fault else None
         if before.fault and what is None:
             with contextlib.suppress(PACError):

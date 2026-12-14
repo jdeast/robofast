@@ -258,6 +258,11 @@ class GuideConfig:
     #: positions, star flux, fiber counts: :attr:`Guider.log_frames`);
     #: turned on by the service's ``guide_log`` (robofast.guider.guide_log).
     guide_log: bool = False
+    #: Keep a ``stamp_size``-pixel cut of every guide frame around the fiber
+    #: (:attr:`Guider.stamp_frames`); turned on by the service's
+    #: ``guide_stamps`` (robofast.guider.guide_stamps).
+    guide_stamps: bool = False
+    stamp_size: int = 64
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> GuideConfig:
@@ -426,6 +431,9 @@ class Guider:
         #: Guide-log rows not yet written (``guide_log``): one per guide
         #: frame, clock time (:class:`GuideLogRow`).
         self.log_frames: deque[GuideLogRow] = deque(maxlen=20000)
+        #: Guide stamps not yet written (``guide_stamps``): one per guide
+        #: frame, clock time (robofast.guider.guide_stamps.StampRecord).
+        self.stamp_frames: deque[Any] = deque(maxlen=20000)
         #: The ``offset_high`` watch: recent (t, ex, ey) of valid guide
         #: frames, the mean offset over ``offset_alarm_window`` (arcsec;
         #: NaN until known) and since when it has been above the alarm.
@@ -1234,6 +1242,8 @@ class Guider:
                     counts,
                 )
             )
+        if self.config.guide_stamps:
+            self._stamp(frame, m, u, tgt, fib, counts, valid)
         if valid:
             self._watch_offset(frame.t_end, m.x - tgt[0], m.y - tgt[1])
         self.records.append(
@@ -1255,6 +1265,37 @@ class Guider:
                 counts,
             )
         )
+
+    def _stamp(
+        self,
+        frame: Frame,
+        m: Measurement,
+        u: np.ndarray,
+        tgt: tuple[float, float],
+        fib: tuple[float, float] | None,
+        counts: float,
+        valid: bool,
+    ) -> None:
+        """Queue this frame's stamp around the fiber (robofast.guider.guide_stamps)."""
+        from robofast.guider.guide_stamps import StampRecord, cut_stamp
+
+        try:
+            fx, fy = (float(fib[0]), float(fib[1])) if fib is not None else (math.nan, math.nan)
+            data = np.asarray(frame.data)
+            ny, nx = data.shape
+            cx, cy = (fx, fy) if math.isfinite(fx) else (float(tgt[0]), float(tgt[1]))
+            cut, x0, y0 = cut_stamp(data, frame.roi.x, frame.roi.y, cx, cy, self.config.stamp_size)
+            self.stamp_frames.append(
+                StampRecord(
+                    cut, x0, y0, (frame.roi.x, frame.roi.y, nx, ny),
+                    frame.t_start, frame.t_end, frame.exposure, frame.index, valid,
+                    m.x, m.y, float(tgt[0]), float(tgt[1]), fx, fy,
+                    float(self.config.fiber_aperture or self.config.fiber_radius),
+                    m.flux, m.fwhm, counts, float(u[0]), float(u[1]), frame.gain,
+                )
+            )  # fmt: skip
+        except Exception as exc:  # a stamp must never stop guiding
+            log.warning("guide stamp: %s", exc)
 
     def _reset_offset_watch(self) -> None:
         self._offsets.clear()

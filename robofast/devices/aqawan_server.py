@@ -246,6 +246,12 @@ class PACConfig:
     resend_after: float = 2.0  # real PAC: first byte after up to ~0.65 s; it never drops a line
     max_attempts: int = 3
     idle_end: float = 0.3
+    #: Spacing and one-session discipline (:class:`PACClient`): the gap
+    #: between exchanges, the window before a silent reply is taken, and
+    #: how long a command in flight runs before a close cuts it off.
+    min_gap: float = 0.0
+    reply_window: float = 0.0
+    urgent_wait: float = 0.0
 
 
 @dataclass
@@ -988,6 +994,9 @@ class Aqawan:
             # Let them finish cancelling (the routine clear loop, a PAC read)
             # before the loop stops.
             await asyncio.wait(tasks, timeout=2.0)
+        close = getattr(self.pac, "close", None)
+        if close is not None:
+            await close()
 
 
 # -- Alpaca over HTTP ------------------------------------------------------------------
@@ -1231,6 +1240,9 @@ class AqawanServer(ThreadingHTTPServer):
             max_attempts=p.max_attempts,
             idle_end=p.idle_end,
             read_only=self.config.read_only,
+            min_gap=p.min_gap,
+            reply_window=p.reply_window,
+            urgent_wait=p.urgent_wait,
         )
         ecfg = EmergencyConfig.from_dict(self.config.emergency_close)
         return Aqawan(pac, self.config, None if ecfg is None else EmergencyGate(ecfg))

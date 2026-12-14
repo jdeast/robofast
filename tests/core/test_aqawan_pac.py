@@ -413,3 +413,80 @@ async def test_a_legacy_style_client_still_gets_the_status(make_sim):
     c = legacy_client(sim)
     st = await c.status()
     assert st.shutters == ("CLOSED", "CLOSED")
+
+
+# -- one session at a time (n20261213: the A2 PAC hung) ------------------------------
+
+
+async def test_regression_20261213_a_timed_out_command_keeps_the_pac_to_itself(make_sim):
+    """The A2 PAC stopped answering after slow replies: each timed-out
+    command was dropped mid-reply and the next one connected at once, so
+    the PAC had two sessions. Now the caller still times out on time, but
+    the exchange runs on and the next command waits for it."""
+    sim = make_sim(slow_delay=1.0, heartbeat_timeout=None)
+    c = client(sim, command_timeout=0.4, max_attempts=1, resend_after=5.0)
+    sim.set_mode("slow")
+    t0 = time.monotonic()
+    with pytest.raises(PACTimeout):
+        await c.status()
+    assert time.monotonic() - t0 < 0.6
+    sim.set_mode("ok")
+    st = await c.status(timeout=3.0)
+    assert st.shutter1 == "CLOSED"
+    assert sim.max_sessions == 1
+    assert time.monotonic() - t0 >= 0.9  # after the slow reply
+
+
+async def test_exchanges_are_spaced_by_min_gap(make_sim):
+    sim = make_sim(heartbeat_timeout=None)
+    c = client(sim, min_gap=0.3)
+    for _ in range(3):
+        await c.status()
+    gaps = [b - a for a, b in zip(sim.session_starts, sim.session_starts[1:], strict=False)]
+    assert len(gaps) == 2 and min(gaps) >= 0.3
+
+
+async def test_a_close_waits_urgent_wait_before_cutting_a_command_off(make_sim):
+    sim = make_sim(slow_delay=1.5, heartbeat_timeout=None)
+    c = client(sim, command_timeout=5.0, urgent_wait=0.5, max_attempts=1, resend_after=5.0)
+    sim.set_mode("slow")
+    status = asyncio.create_task(c.status())
+    await asyncio.sleep(0.1)
+    sim.set_mode("ok")
+    t0 = time.monotonic()
+    reply = await c.action("CLOSE_SEQUENTIAL")
+    assert "Success=TRUE" in reply
+    assert 0.3 <= time.monotonic() - t0 < 1.4  # waited, then cut it off
+    with pytest.raises(PACPreempted):
+        await status
+    # Cutting a command off can overlap the PAC's end of it with the close:
+    # the one exception to one session at a time, and only after urgent_wait.
+    assert sim.max_sessions <= 2
+
+
+async def test_a_quick_command_finishes_before_a_close(make_sim):
+    sim = make_sim(heartbeat_timeout=None)
+    c = client(sim, urgent_wait=2.0)
+    status = asyncio.create_task(c.status())
+    await asyncio.sleep(0)
+    assert "Success=TRUE" in await c.action("CLOSE_SEQUENTIAL")
+    assert (await status).shutter1 in ("CLOSED", "CLOSING")
+
+
+async def test_a_silent_reply_waits_for_the_reply_window(make_sim):
+    sim = make_sim(heartbeat_timeout=None)
+    c = client(sim, reply_window=0.6)
+    t0 = time.monotonic()
+    assert (await c.status()).shutter1 == "CLOSED"
+    assert time.monotonic() - t0 >= 0.6
+
+
+async def test_close_stops_an_exchange_left_running(make_sim):
+    sim = make_sim(heartbeat_timeout=None)
+    sim.set_mode("hang")
+    c = client(sim, command_timeout=0.3)
+    with pytest.raises(PACTimeout):
+        await c.status()
+    assert c._pending
+    await c.close()
+    assert not c._pending

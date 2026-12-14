@@ -58,11 +58,22 @@ This client
   close, so the reopening shows up, and the supervisor re-closes on its
   next poll. :data:`NO_RESEND` commands (``RESET_PAC``, which is not
   idempotent) are sent exactly once.
-* A reply ends at the ``#>`` prompt, or, since the prompt is not confirmed,
-  after ``idle_end`` seconds of silence once some text has arrived. Bare
-  prompts and echoed command lines are skipped.
-* "Urgent" commands (closing, STOP) pre-empt a routine exchange in flight, so
-  a close never waits behind a slow ``STATUS``.
+* A reply ends at the ``#>`` prompt, or, since the real PAC sends none,
+  after ``idle_end`` seconds of silence once some text has arrived and at
+  least ``reply_window`` after the command was first sent (legacy took a
+  fixed 0.5 s window). Bare prompts and echoed command lines are skipped.
+* **One PAC session at a time.** A caller whose deadline passes gets
+  :class:`PACTimeout` on time, but its exchange runs on (re-sends and reply
+  as usual, at most ``drain_limit``) and the next command waits for it;
+  exchanges are at least ``min_gap`` apart. n20261213: MINERVA's Aqawan 2
+  PAC answered ever more slowly over four days (CLEAR_FAULTS timeouts 11,
+  34, 41, 115 a day), then nothing at all. Each timed-out command had been
+  dropped mid-reply and the next one connected at once, so the PAC had two
+  sessions; legacy waited on one connection until the PAC answered.
+* "Urgent" commands (closing, STOP) wait for a routine exchange in flight
+  for up to ``urgent_wait`` seconds, then cut it off (the one case where
+  the PAC may briefly see two sessions), so a close never waits long
+  behind a slow ``STATUS``.
 * :func:`check_pac_address` refuses any PAC that is not a verified simulator
   unless hardware use is explicitly allowed (the server requires a config
   flag *and* a CLI flag; :mod:`robofast.hwgate`). A loopback address is
@@ -74,6 +85,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -462,6 +474,9 @@ class PACClient:
         max_attempts: int = 3,
         idle_end: float = 0.3,
         read_only: bool = False,
+        min_gap: float = 0.0,
+        reply_window: float = 0.0,
+        urgent_wait: float = 0.0,
     ) -> None:
         ipaddress.ip_address(host)  # ValueError for a hostname
         #: Send only :data:`READ_ONLY_COMMANDS` (a shadow connection to a PAC
@@ -482,11 +497,28 @@ class PACClient:
         self.terminal_type = terminal_type
         self.max_attempts = max_attempts
         self.idle_end = idle_end
+        #: The quietest gap between two exchanges (s): one ends, the next
+        #: may connect only this much later (an urgent command does not
+        #: wait for it).
+        self.min_gap = min_gap
+        #: A reply ended by silence (no prompt: the real PAC sends none) is
+        #: taken only this long after the command was first sent (legacy
+        #: waited a fixed 0.5 s window, aqawan.py:123).
+        self.reply_window = reply_window
+        #: An urgent command (:data:`URGENT`) cuts off a command in flight
+        #: only once that one has run this long; until then it waits its
+        #: turn (one PAC session at a time).
+        self.urgent_wait = urgent_wait
+        #: How long an exchange whose caller gave up may still run, holding
+        #: the PAC, before it is cut off.
+        self.drain_limit = max(10.0, resend_after * max_attempts + 5.0)
+        self._last_end = -math.inf
+        self._pending: set[asyncio.Task] = set()
         self._lock = asyncio.Lock()
         #: Priority commands (:data:`PRIORITY`) waiting for the lock: others
         #: stand aside until they have had it.
         self._priority_waiting = 0
-        self._inflight: tuple[str, asyncio.Task] | None = None
+        self._inflight: tuple[str, asyncio.Task, float] | None = None
         #: Exchanges that needed a re-send, and exchanges done (diagnostics).
         self.resends = 0
         self.exchanges = 0
@@ -499,39 +531,98 @@ class PACClient:
             raise PACReadOnly(f"PAC {command}: refused, this client is read-only (nothing sent)")
         timeout = self.command_timeout if timeout is None else timeout
         priority = command in PRIORITY
-        if command in URGENT and self._inflight is not None:
-            other, task = self._inflight
+        urgent = command in URGENT
+        if urgent and self._inflight is not None:
+            other, task, started = self._inflight
             if other not in URGENT and not task.done():
-                log.info("%s pre-empts %s", command, other)
-                task.cancel()
+                self._preempt_later(command, other, task, started)
         t0 = time.monotonic()
         try:
             async with asyncio.timeout(timeout):
                 await self._acquire(priority)
+                handed_off = False
                 try:
+                    if not urgent:
+                        await self._gap()
                     inner = asyncio.ensure_future(self._exchange(command))
-                    self._inflight = (command, inner)
+                    self._inflight = (command, inner, time.monotonic())
                     try:
                         return await shielded(inner)
                     except asyncio.CancelledError:
-                        inner.cancel()
                         me = asyncio.current_task()
                         if inner.cancelled() and me is not None and not me.cancelling():
                             raise PACPreempted(f"{command}: pre-empted") from None
+                        # The caller gave up (its timeout or cancellation),
+                        # not the PAC: the exchange runs on and keeps the
+                        # PAC to itself until it ends, so the PAC never has
+                        # two sessions at once (n20261213: the A2 PAC hung
+                        # after timed-out commands were dropped mid-reply
+                        # and the next ones connected at once).
+                        handed_off = True
+                        t = asyncio.ensure_future(self._finish(command, inner))
+                        self._pending.add(t)
+                        t.add_done_callback(self._pending.discard)
                         raise
-                    finally:
-                        try:
-                            if not inner.done():
-                                # Bounded, passing our own cancellation on.
-                                await stop_task(inner, self.connect_timeout)
-                        finally:
-                            self._inflight = None
                 finally:
-                    self._lock.release()
+                    if not handed_off:
+                        self._end_session()
         except TimeoutError:
             raise PACTimeout(
                 f"PAC {command}: no complete reply within {time.monotonic() - t0:.1f} s"
             ) from None
+
+    async def close(self) -> None:
+        """Stop exchanges still running after their callers gave up (at
+        shutdown)."""
+        tasks = list(self._pending)
+        for t in tasks:
+            t.cancel()
+        if self._inflight is not None:
+            self._inflight[1].cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=2.0)
+
+    def _end_session(self) -> None:
+        self._inflight = None
+        self._last_end = time.monotonic()
+        self._lock.release()
+
+    async def _gap(self) -> None:
+        wait = self._last_end + self.min_gap - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+    async def _finish(self, command: str, inner: asyncio.Task) -> None:
+        """Let an exchange whose caller gave up end by itself (at most
+        :attr:`drain_limit`), then free the PAC."""
+        try:
+            done, _ = await asyncio.wait({inner}, timeout=self.drain_limit)
+            if not done:
+                log.warning("PAC %s: still running %.0f s after its caller gave up: cut off",
+                            command, self.drain_limit)  # fmt: skip
+                await stop_task(inner, self.connect_timeout)
+            elif not inner.cancelled() and inner.exception() is None:
+                log.info("PAC %s: the reply came after its caller gave up", command)
+        except asyncio.CancelledError:
+            inner.cancel()
+            raise
+        finally:
+            self._end_session()
+
+    def _preempt_later(self, command: str, other: str, task: asyncio.Task, started: float) -> None:
+        """Cut ``task`` (``other``, in flight since ``started``) off for the
+        urgent ``command`` once it has run :attr:`urgent_wait`."""
+
+        def fire() -> None:
+            if not task.done():
+                log.info("%s pre-empts %s", command, other)
+                task.cancel()
+
+        delay = started + self.urgent_wait - time.monotonic()
+        if delay <= 0:
+            fire()
+        else:
+            asyncio.get_running_loop().call_later(delay, fire)
 
     async def _acquire(self, priority: bool) -> None:
         """Take the PAC lock; a priority command goes before every other
@@ -574,13 +665,17 @@ class PACClient:
             attempts = 0
             max_attempts = 1 if command in NO_RESEND else self.max_attempts
             sent_at = 0.0
+            first_sent: float | None = None
             last_rx = time.monotonic()
             while True:
                 now = time.monotonic()
                 reply, complete = split_reply(
                     text.decode("ascii", "replace"), command, bool(self.terminal_type)
                 )
-                if reply is not None and (complete or now - last_rx >= self.idle_end):
+                quiet = now - last_rx >= self.idle_end and (
+                    first_sent is not None and now - first_sent >= self.reply_window
+                )
+                if reply is not None and (complete or quiet):
                     return reply
                 if reply is None and (attempts == 0 or now - sent_at >= self.resend_after):
                     if attempts >= max_attempts:
@@ -591,6 +686,8 @@ class PACClient:
                     writer.write(line)
                     attempts += 1
                     sent_at = now
+                    if first_sent is None:
+                        first_sent = now
                 if telnet.replies:
                     writer.write(bytes(telnet.replies))
                     telnet.replies.clear()

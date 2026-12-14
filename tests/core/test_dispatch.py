@@ -691,7 +691,7 @@ async def test_max_attempts_is_per_night():
     assert d.status("a-c") is Status.ATTEMPTED  # one failure tonight
 
 
-async def test_failures_survive_a_restart_and_old_failed_state_is_revived(tmp_path):
+async def test_failures_survive_a_restart_and_are_revived_the_next_night(tmp_path):
     state = tmp_path / "state.json"
     clock = Clock()
     d = make([group("a", max_attempts=1)], clock=clock, state=state)
@@ -700,14 +700,19 @@ async def test_failures_survive_a_restart_and_old_failed_state_is_revived(tmp_pa
     again = make([group("a", max_attempts=1)], clock=clock, state=state)
     assert again.status("a-c") is Status.FAILED  # still tonight
     assert again.failed_at["a-c"] == [NIGHT]
-    # A state file from before failed_at was kept: FAILED with no record.
+    # The next night it is back.
+    clock.advance(86400)
+    again.evaluate("t1")
+    assert again.status("a-c") is Status.ATTEMPTED
+    # FAILED with no failure on record (refused, or a state from before
+    # failed_at) cannot be told from a refusal: it stays FAILED.
     data = json.loads(state.read_text())
     del data["failed_at"]
     state.write_text(json.dumps(data))
     old = make([group("a", max_attempts=1)], clock=clock, state=state)
     assert old.status("a-c") is Status.FAILED
     old.evaluate("t1")
-    assert old.status("a-c") is Status.ATTEMPTED
+    assert old.status("a-c") is Status.FAILED
 
 
 async def test_a_visit_is_abandoned_if_it_becomes_unobservable():

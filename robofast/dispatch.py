@@ -1250,17 +1250,19 @@ class DispatchScheduler:
         return sum(1 for t in self.failed_at.get(config_id, ()) if t >= start)
 
     def _revive_failed(self, now: datetime) -> None:
-        """A configuration FAILED on an earlier night is schedulable again
-        (``ATTEMPTED``): ``max_attempts`` is per night (module doc), so a
-        target is never dropped for good by failures that were the night's,
-        not its own (n20261210-13 dropped HIP28035, HIP49973 and HIP7170)."""
+        """A configuration FAILED by its failures on an earlier night is
+        schedulable again (``ATTEMPTED``): ``max_attempts`` is per night
+        (module doc), so a target is never dropped for good by failures that
+        were the night's, not its own (n20261210-13 dropped HIP28035,
+        HIP49973 and HIP7170). One FAILED otherwise (refused: no telescope
+        can take it; or with no failure on record) stays FAILED."""
         start = self.site.night_start(now)
         for g in self.groups.values():
             for c in g.configurations():
-                if c.status != Status.FAILED:
+                if c.status != Status.FAILED or c.id in self.refused:
                     continue
                 last = max(self.failed_at.get(c.id, ()), default=None)
-                if last is None or last < start:
+                if last is not None and last < start:
                     c.status = Status.ATTEMPTED
                     self._record(now, "revived", config=c.id, last_failure=last and last.isoformat())
 

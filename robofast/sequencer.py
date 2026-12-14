@@ -2297,6 +2297,7 @@ class Sequencer:
                     self._report(unit, obs, "interrupted", taken)
                 except ObservationFailed as exc:
                     # Not the telescope's fault: no backoff, no park.
+                    obs.failure = "target"
                     self._report(unit, obs, "failed", taken)
                     self._event(
                         "observation_failed", gen=state.gen, telescope=unit.name, error=str(exc)
@@ -2321,6 +2322,7 @@ class Sequencer:
                     # by a plan that is told when the spectrograph is down;
                     # failed for one that is not (so it moves on).
                     told = getattr(self.plan, "set_spectrograph_available", None)
+                    obs.failure = "spectrograph"
                     self._report(unit, obs, "interrupted" if told else "failed", taken)
                     self._spectrograph_fault(state.gen, unit.name, str(exc))
                     if self.spectrograph_down is None:
@@ -2332,6 +2334,7 @@ class Sequencer:
                     return
                 except FrameWriteFailed as exc:
                     # Never observe on while frames are being lost (module doc).
+                    obs.failure = "telescope"
                     self._report(unit, obs, "failed", taken)
                     await self._telescope_failed(state, unit, tel, cam, f"frame writing: {exc}")
                     if not unit.gave_up:
@@ -2343,6 +2346,7 @@ class Sequencer:
                     await self._unsupported(state, unit, tel, cam, obs, taken, exc)
                     continue
                 except Exception as exc:
+                    obs.failure = "telescope"
                     self._report(unit, obs, "failed", taken)
                     await self._telescope_failed(state, unit, tel, cam, repr(exc))
                 else:

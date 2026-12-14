@@ -40,8 +40,8 @@ not the requested one.
 Header keywords (besides the FITS structure): ``DATE-OBS``/``DATE-END``
 (UTC exposure start/end), ``EXPTIME``, ``IMAGETYP`` = ``GUIDE``,
 ``TELESCOP`` (scope), ``NIGHT``, ``FRAMENO`` (the guider's frame index),
-``XORGSUBF``/``YORGSUBF``, ``LTV1``/``LTV2``, ``DETSEC``, ``DATASEC``, ``WINX0``/``WINY0``/``WINNX``/
-``WINNY`` (the whole guide window), ``XBINNING``/``YBINNING`` (1),
+``XORGSUBF``/``YORGSUBF``, ``LTV1``/``LTV2``, ``DETSEC``, ``DATASEC``,
+``WINX0``/``WINY0``/``WINNX``/``WINNY`` (the whole guide window), ``XBINNING``/``YBINNING`` (1),
 ``VALID`` (the loop's verdict), ``STARX``/``STARY``, ``SETPTX``/``SETPTY``,
 ``FIBERX``/``FIBERY``/``FIBERRAD``, ``STARFLUX``, ``STARFWHM``,
 ``FIBCNTS``, ``CORRX``/``CORRY`` (the controller's correction, pixels),

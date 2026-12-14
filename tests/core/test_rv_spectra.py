@@ -70,9 +70,7 @@ class FakeSpectrograph:
                 ended_by, t0 = "time", time.monotonic()
                 self._stopped = asyncio.Event()
                 try:
-                    await asyncio.wait_for(
-                        self._stopped.wait(), f.get("exptime", 0.0) * self.scale
-                    )
+                    await asyncio.wait_for(self._stopped.wait(), f.get("exptime", 0.0) * self.scale)
                     ended_by = "stop"
                 except TimeoutError:
                     pass
@@ -840,9 +838,7 @@ async def test_regression_20261213_the_leader_waits_for_a_member_still_preparing
     assert not events(rig, "spectrum_missed")
 
 
-async def test_regression_20261213_a_member_waits_for_a_leader_still_preparing(
-    make_rig, tmp_path
-):
+async def test_regression_20261213_a_member_waits_for_a_leader_still_preparing(make_rig, tmp_path):
     """HIP111802: T2 (a member) was guiding while T1 (the leader) was in a
     13 min autofocus; T2 left after 5 min, T1 then waited for it in vain
     and exposed alone while T2 sat idle."""
@@ -891,7 +887,7 @@ async def test_regression_20261213_a_member_does_not_wait_for_a_leader_that_fail
     await wait_until(lambda: events(rig, "spectrum_missed"), 10, what="member left")
     [e] = events(rig, "spectrum_missed")
     assert e.detail == {**e.detail, "telescope": "t2", "why": "leader_failed"}
-    failed = [x for x in rig.timeline.events("start", "guider.t1")][0].t + 0.5
+    failed = next(iter(rig.timeline.events("start", "guider.t1"))).t + 0.5
     assert e.t - failed < 2.0  # not the 4 s ready timeout
 
 

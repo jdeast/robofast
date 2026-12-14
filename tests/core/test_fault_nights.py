@@ -451,9 +451,7 @@ async def test_a_night_of_faults(make_rig, tmp_path, seed):
     #: partner still preparing it: spectrum_partner_wait), the spectrograph
     #: lock's, the exposure, its margin, an unanswered abort.
     feed_wait = max(SPEC.spectrum_partner_wait, SPEC.spectrum_ready_timeout)
-    guide_bound = (
-        feed_wait + SPEC.spectrum_ready_timeout + 600 + SPEC.spectrum_margin + 45 + 120
-    )
+    guide_bound = feed_wait + SPEC.spectrum_ready_timeout + 600 + SPEC.spectrum_margin + 45 + 120
     try:
         while (now := time.monotonic()) - t0 < NIGHT:
             rel = now - t0
@@ -1127,8 +1125,11 @@ async def test_a_network_blip_mid_spectrum(make_rig, tmp_path):
             f"dropped in a 20 s blip at {t_blip - t0:.0f}s"
         )
         assert {e.detail["telescope"] for e in tl.events("spectrum_blip", "seq")} == {"t1", "t2"}
-        # A blip longer than the grace drops the feed, as before.
-        job2 = await exposing(60.0)
+        # A blip longer than the grace drops the feed, as before. Early in
+        # the exposure (under spectrum_keep_after, 120 s, by the time the
+        # grace runs out) it is aborted; later it would be stopped and kept
+        # (test_rv_spectra: a_lost_feed_stops_and_keeps_the_exposure).
+        job2 = await exposing(30.0)
         t_blip2 = await blip(120.0)
         while job2["state"] == "running":
             await asyncio.sleep(1.0)

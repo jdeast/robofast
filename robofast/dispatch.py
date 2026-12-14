@@ -76,8 +76,11 @@ Reports (:meth:`DispatchScheduler.report`): ``complete`` advances the visit
 configuration ``ATTEMPTED`` and drops the visit, so it is re-queued; ``failed``
 counts towards ``max_attempts`` *tonight* (then ``FAILED`` for the rest of
 the night; on a later night it is schedulable again, as ``ATTEMPTED``), and
-the configuration is not offered again for ``failure_backoff`` seconds; ``unsupported`` (the
-telescope cannot do it: see below) counts nothing. An interrupted or failed
+the configuration is not offered again for ``failure_backoff`` seconds, unless
+the sequencer marked the failure as not the target's (``Observation.failure``
+``"telescope"`` or ``"spectrograph"``: the telescope's backoff and the
+spectrograph's outage cover those); ``unsupported`` (the telescope
+cannot do it: see below) counts nothing. An interrupted or failed
 observation is re-taken whole, unless its configuration has
 ``allow_partial``: then the frames already taken are kept (in the state
 file), and the next visit takes only the rest of that configuration.
@@ -127,8 +130,9 @@ plus every other telescope the request allows that is free (not in a visit
 of its own) and passes the hard constraints for it now. Each of those is
 *reserved* for it: when it next asks, it gets the same spectrum as a member
 (``spectrum["leader"]`` names the leader) if it still passes the hard
-constraints for it then (else the reservation is dropped, ``join_refused``), and an idle one is woken through
-the sequencer's ``preempt`` (policy ``next``, nothing is interrupted). The
+constraints for it then (else the reservation is dropped,
+``join_refused``), and an idle one is woken through the sequencer's
+``preempt`` (policy ``next``, nothing is interrupted). The
 sequencer starts the exposure once the feed is guiding (or after its ready
 timeout, with those that are). Only the leader's report changes the
 request's status; a member's report just ends its reservation, as does the
@@ -385,7 +389,8 @@ class DispatchConfig:
     #: After a failed observation, its configuration is not offered again
     #: for this long (s; 0: no backoff), so a target that has just failed
     #: (a star too faint, wind) is not retried at once (n20261213: HIP57361
-    #: was picked again at once after every failure until dawn).
+    #: was picked again at once after every failure until dawn). Not after
+    #: a failure the sequencer marks as a device's (telescope, spectrograph).
     failure_backoff: float = 3600.0
 
 
@@ -514,6 +519,9 @@ class DispatchScheduler:
         #: Failed attempts: configuration id -> their times. ``max_attempts``
         #: counts tonight's (module doc), and the newest starts the backoff.
         self.failed_at: dict[str, list[datetime]] = {}
+        #: When each configuration last failed by its own fault (not the
+        #: telescope's): the start of its ``failure_backoff``.
+        self.backoff_at: dict[str, datetime] = {}
         #: (time, request id, error) of every evaluation that raised.
         self.errors: list[tuple[datetime, str, str]] = []
         #: Every report: (telescope, observation name, outcome, frames).
@@ -934,6 +942,8 @@ class DispatchScheduler:
                 times = self.failed_at.setdefault(config.id, [])
                 times.append(now)
                 del times[: -self.config.history_size]
+                if getattr(obs, "failure", None) in (None, "target"):
+                    self.backoff_at[config.id] = now
                 tonight = self.failures_tonight(config.id, now)
                 if tonight >= visit.request.max_attempts:
                     config.status = Status.FAILED
@@ -1264,7 +1274,9 @@ class DispatchScheduler:
                 last = max(self.failed_at.get(c.id, ()), default=None)
                 if last is not None and last < start:
                     c.status = Status.ATTEMPTED
-                    self._record(now, "revived", config=c.id, last_failure=last and last.isoformat())
+                    self._record(
+                        now, "revived", config=c.id, last_failure=last and last.isoformat()
+                    )
 
     def pool_visits_tonight(self, pool: str, now: datetime | None = None) -> int:
         """Tonight's visits of every request whose cadence names ``pool``."""
@@ -1533,7 +1545,7 @@ class DispatchScheduler:
             reasons.append("outside its windows")
         if self.config.failure_backoff > 0:
             for c in configs:
-                last = max(self.failed_at.get(c.id, ()), default=None)
+                last = self.backoff_at.get(c.id)
                 if last is not None:
                     ago = (now - last).total_seconds()
                     if 0 <= ago < self.config.failure_backoff:
@@ -2110,6 +2122,7 @@ class DispatchScheduler:
             ],
             "observed": {k: v for k, v in self.observed.items() if v},
             "failed_at": {k: [t.isoformat() for t in v] for k, v in self.failed_at.items() if v},
+            "backoff_at": {k: t.isoformat() for k, t in self.backoff_at.items()},
             "unsupported": {k: dict(v) for k, v in self.unsupported_on.items() if v},
             "refused": dict(self.refused),
         }
@@ -2223,6 +2236,9 @@ class DispatchScheduler:
         self.failed_at = {
             str(k): [datetime.fromisoformat(t) for t in v]
             for k, v in data.get("failed_at", {}).items()
+        }
+        self.backoff_at = {
+            str(k): datetime.fromisoformat(t) for k, t in data.get("backoff_at", {}).items()
         }
         self.observed = {k: list(v) for k, v in observed.items()}
         self._progress = progress

@@ -667,6 +667,32 @@ async def test_a_failed_configuration_is_not_retried_at_once():
     assert again.name.startswith("a ")
 
 
+@pytest.mark.parametrize("cause", ["telescope", "spectrograph"])
+async def test_regression_20261214_a_device_fault_does_not_back_off_the_target(cause):
+    """Fault night seed 3: a mount timeout failed the only spectrum target,
+    and the new backoff then kept it out for an hour after the telescope
+    and the spectrograph were fine. A failure the sequencer marks as a
+    device's counts towards max_attempts but starts no backoff."""
+    clock = Clock()
+    d = make([group("a", priority=3), group("b", priority=1)], clock=clock)
+    obs = await d.next_observation("t1")
+    obs.failure = cause
+    d.report("t1", obs, "failed", 0)
+    assert d.failures_tonight("a-c") == 1
+    assert (await d.next_observation("t1")).name.startswith("a ")
+
+
+async def test_a_target_failure_backs_off_and_survives_a_restart(tmp_path):
+    clock = Clock()
+    state = tmp_path / "state.json"
+    d = make([group("a", priority=3), group("b", priority=1)], clock=clock, state=state)
+    obs = await d.next_observation("t1")
+    obs.failure = "target"
+    d.report("t1", obs, "failed", 0)
+    d2 = make([group("a", priority=3), group("b", priority=1)], clock=clock, state=state)
+    assert "backoff: a-c failed 0 min ago" in _reasons(d2, "a-r")
+
+
 async def test_no_backoff_when_disabled():
     d = make([group("a")], config=DispatchConfig(failure_backoff=0))
     await run_visit(d, outcome="failed")

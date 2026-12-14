@@ -111,6 +111,12 @@ class Observation:
     #: If it is interrupted or fails part-way, only the frames not yet taken
     #: are re-taken (otherwise the whole observation is).
     allow_partial: bool = False
+    #: Set by the sequencer when it reports ``failed``: ``"telescope"`` (a
+    #: device or frame-writing fault: the telescope's error backoff covers
+    #: it), ``"spectrograph"`` (its fault), or ``"target"`` (this
+    #: observation's own failure: no light, no acquisition). The dispatch
+    #: scheduler backs off only ``"target"`` (and unmarked) failures.
+    failure: str | None = None
     #: The target's name for FITS ``OBJECT`` and file names (``name`` if None;
     #: the dispatch scheduler's names carry request ids as well).
     object: str | None = None

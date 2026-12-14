@@ -156,7 +156,7 @@ async def test_regression_20261213_a_garbled_heater_answer_is_asked_again(query)
     got = await getattr(tc, query)()
     assert got is not None and tc.retries == 2
     sim.garble = 3  # past query_retries: the error stands
-    with pytest.raises(TC200Error, match="no number|not a hex status"):
+    with pytest.raises(TC200Error, match=r"no number|not a hex status"):
         await getattr(tc, query)()
 
 

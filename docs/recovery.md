@@ -275,7 +275,9 @@ The guider (`robofast/guider/service.py` and its guide camera: MINERVA's
 FAU cameras) is a device of the ladder. Any guider failure -- an
 acquisition that times out (night1108: T2 gave up after three "not guiding
 after 10 s" in a row, without trying anything), a guide camera that stops
-answering, a guider that fails mid-observation -- is a `GuiderError`, and
+answering, a guider that fails mid-observation and cannot be restarted on its
+target (`guide_restarts`, sequencer module doc "Guiding lost") -- is a
+`GuiderError`, and
 with a `guider` policy it climbs the guider's ladder before it counts
 towards giving up, exactly as the other devices (a recovered guider gets
 another try; an exhausted ladder gives the telescope up). The rungs,

@@ -336,7 +336,12 @@ With a sky PA configured, the result also reports
 4. **Lost**: no valid star for `lost_frames` frames, flux below
    `lost_flux_fraction` of its running mean, or the star leaving the window
    -> state `lost`, alarm `star_lost`, back to step 2; after
-   `max_reacquire` attempts, `failed`.
+   `max_reacquire` failures in a row (losses and acquisitions that find
+   no star), `failed`. A star guided for `reacquire_reset` s (default 60)
+   before it is lost starts the count afresh, so the limit is on
+   consecutive failures, not on losses over the night (MINERVA
+   2026-12-15: T4 failed on its fourth loss of the night, each of the
+   first three reacquired and guided for up to 35 min).
 
 ### Fiber flux for the spectrograph
 

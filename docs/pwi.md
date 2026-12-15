@@ -169,6 +169,23 @@ Quirks handled:
   the axis named and any axis error fields PWI reports; a slew under way
   when it happens fails (`Slewing` raises). Find the cause before
   `MotorsEnable`.
+* **PWI2's own clock can be wrong while the PC's is right** (MINERVA T1,
+  night 2026-12-14/15: PWI2's `status.jd` read 2461339.88 when the true JD
+  was 2461389.59, exactly 2**32 ms = 49.71 d behind: a 32-bit millisecond
+  tick counter wrapping inside PWI2). PWI's sidereal time was then 3h41m
+  off, and an RA/Dec goto put the mount at alt 24 az 276 instead of on its
+  target; restarting PWI2 set it right. On every fresh read the server
+  compares PWI's Julian date (PWI2 `status.jd`, PWI4 `mount.julian_date`)
+  with its own host's clock; more than `pwi_clock_tolerance` s (default
+  60; null: off) apart, it logs the fault once (both dates, the offset in
+  days and hours, the LST error), refuses `SlewToCoordinatesAsync` and
+  `SlewToTargetAsync` (InvalidOperation, with that message), and reports
+  `clock_error` and `clock_offset_s` in Action `Status`. Alt/az slews,
+  Park, FindHome, offsets and pulses still work, so the mount can be made
+  safe. The first read with the clock right again clears it. A status with
+  no Julian date raises nothing. The recovery ladder reads a `clock_error`
+  as a mount that is not usable: `reconnect` does not count, `restart` (a
+  PWI restart) does (docs/recovery.md).
 * **PWI4 configuration keys are dotted** (`Axis0.HomePositionDegs`,
   `Axis1.NegativeSoftwareLimitDegs`); an undotted name is silently ignored.
 
@@ -460,7 +477,9 @@ way. Without `az_wrap_min`/`az_wrap_max` PWI chooses, as before.
 `slew_report_min`, `slew_settle`, `slew_noisy_time` and
 `slew_arrive_timeout` (PWI2), `park_tolerance`, `park_timeout`, `az_wrap_min`,
 `az_wrap_max`, `status_max_age`, `pwi_frozen_after` (PWI2: its clock standing still
-that long reads as not connected), `request_timeout`,
+that long reads as not connected), `pwi_clock_tolerance` (s, default 60: PWI's
+Julian date further than that from this host's clock refuses RA/Dec slews;
+null: off), `request_timeout`,
 `aperture_diameter`, `focal_length`, `max_jog_deg` (at most 10),
 `jog_timeout`, `home_timeout`, `home_alt`, `home_az`, `home_tolerance`,
 `home_settle` (PWI2: a home ends only once it has read not finding home that long),
@@ -490,7 +509,10 @@ degrees downward, then the encoders are set and the reading jumps to the
 home, as T2's PWI2 did on 2026-11-09), and a
 PWI restart (`CDK700Model.pwi_restart`, `GET /robofast-sim/restart`, or a
 new simulator started with `--restarted`: disconnected, motors disabled,
-not homed, `Default_Mount_Model.PXP` loaded). PWI2 `setmodel` replaces the
+not homed, `Default_Mount_Model.PXP` loaded, its clock right). PWI's own
+clock can run off the PC's (`CDK700Model.clock_offset_days`,
+`--clock-offset-days`): its Julian date, sidereal time and RA/Dec gotos follow
+it. PWI2 `setmodel` replaces the
 loaded model (`--model-file` at start; reported as `mount.pointing_model`).
 Loopback only, registered with `hwgate` while serving.
 

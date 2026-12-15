@@ -148,11 +148,16 @@ telescope: no imaging on it, and it goes on feeding spectra.
 After each rung the device must answer (`AtPark`, `CameraState`, `Position`
 read within `verify_timeout`; the guider: `GET /status` answering and not
 `failed`), else the next rung is tried. A PWI telescope
-must also be usable: `Status` shows it connected with both axes enabled
-and, when its steps include `home`, homed. A mount that answers but is not
+must also be usable: `Status` shows it connected with both axes enabled,
+when its steps include `home`, homed, and no `clock_error` (PWI's own
+clock wrong: its sidereal time is off, so the PWI server refuses RA/Dec
+slews; MINERVA T1, night 2026-12-14/15, PWI2's Julian date 2**32 ms
+behind; docs/pwi.md). A mount that answers but is not
 usable fails the rung at once (no waiting out `verify_timeout`): after a
 PWI restart the `restart` rung fails with "the mount is not homed" and
-`home` comes next. Every rung is
+`home` comes next; a clock fault fails `reconnect` and is cleared by
+`restart` (or a power cycle with `requires_pwi_stop`), which restarts PWI.
+With no such rung the ladder is exhausted and escalated. Every rung is
 bounded (`step_timeout` + `verify_timeout`) and raises an alarm (status
 snapshot, console, notifier) saying what was tried and how it went. A
 device that fails again within `escalate_window` (1 h) starts one rung above

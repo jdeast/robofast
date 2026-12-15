@@ -204,6 +204,48 @@ async def test_restart_alone_recovers_a_pwi_that_kept_its_home(pwi2):
     assert not any(c.startswith("mount:findhome") for c in sim.model.commands)
 
 
+async def test_regression_20261215_a_wrong_pwi2_clock_is_recovered_by_a_pwi_restart(pwi2):
+    """MINERVA T1, night 2026-12-14/15: PWI2's own clock ran 2**32 ms
+    behind (its RA/Dec gotos went 90 deg astray) until PWI2 was restarted.
+    The PWI server reports it as ``clock_error``: ``reconnect`` cannot fix
+    it and does not count; ``restart`` (the PWI restart hook) does, then
+    ``home`` (a restarted PWI2 is unhomed)."""
+    sim, server = pwi2()
+    sim.model.clock_offset_days = -(2**32) / 86_400_000.0
+    owner, grant = telescope(server)
+    ladder = RecoveryLadder(
+        "t1",
+        {"telescope": DevicePolicy.from_dict({**POLICY, "restart": restart_hook(sim)})},
+        sleep=no_sleep,
+    )
+    res = await climb(ladder, owner, grant)
+    assert res.recovered, res.tried
+    assert [r for r, _ in res.tried] == ["reconnect", "restart", "home"]
+    assert res.tried[0][1].startswith("failed: PWI's clock is wrong")
+    assert res.tried[1][1] == "failed: the mount is not homed"
+    assert sim.model.clock_offset_days == 0.0 and sim.model.homed
+    status = json.loads(await grant.call("Action", "Status", ""))
+    assert status["clock_error"] is None
+
+
+async def test_a_wrong_pwi_clock_exhausts_a_ladder_that_cannot_restart_pwi(pwi2):
+    """No rung restarts PWI: the ladder is exhausted (and escalated), never
+    counted as recovered by a reconnect."""
+    sim, server = pwi2()
+    sim.model.clock_offset_days = -(2**32) / 86_400_000.0
+    owner, grant = telescope(server)
+    ladder = RecoveryLadder(
+        "t1",
+        {"telescope": DevicePolicy.from_dict({**POLICY, "steps": ["reconnect", "home"]})},
+        sleep=no_sleep,
+    )
+    res = await climb(ladder, owner, grant)
+    assert not res.recovered and res.exhausted
+    assert res.tried[0] == ("reconnect", res.tried[0][1])
+    assert res.tried[0][1].startswith("failed: PWI's clock is wrong")
+    assert res.tried[1] == ("home", "skipped: the mount reports itself homed")
+
+
 async def test_the_home_rung_is_skipped_when_the_server_may_not_home(pwi2):
     sim, server = pwi2(allow_find_home=False)
     with sim.model.lock:

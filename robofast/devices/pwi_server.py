@@ -123,6 +123,22 @@ Safety
   the current one and sets PWI4's axis-0 wrap range so PWI goes there; it
   is refused when PWI4 cannot report or take the range. The limit watch
   covers the mechanical azimuth range too.
+* PWI's own clock: every fresh read compares PWI's Julian date (PWI2
+  ``status.jd``, PWI4 ``mount.julian_date``) with this host's clock. More
+  than ``pwi_clock_tolerance`` s (default 60; null: off) apart is a clock
+  fault: PWI's sidereal time is wrong by as much, so an RA/Dec goto points
+  elsewhere (MINERVA T1, night 2026-12-14/15: PWI2's JD ran 2**32 ms,
+  49.71 d, behind a correct Windows clock -- a 32-bit millisecond counter
+  wrapping -- its LST was 3h41m off and a goto put the mount at alt 24 az
+  276). The fault is logged once (both dates, the offset), RA/Dec slews
+  (``SlewToCoordinatesAsync``, ``SlewToTargetAsync``) are refused with it,
+  and Action ``Status`` reports it as ``clock_error`` (with
+  ``clock_offset_s``), which the recovery ladder reads as a mount that is
+  not usable, so its ``restart`` rung (a PWI restart) is what recovers it.
+  Alt/az slews, Park, FindHome, offsets and pulses still work. It clears
+  (logged once) on the first read with the clock right again. A status
+  without a Julian date, or a PWI2 whose clock stands still
+  (``pwi_frozen_after``), raises nothing.
 * Every request to PWI has a timeout; every Alpaca request is bounded by
   ``request_timeout``.
 
@@ -365,6 +381,15 @@ class PWIConfig:
     #: at that second, ``connected`` and both axes enabled, for hours.
     #: None: off.
     pwi_frozen_after: float | None = 30.0
+    #: PWI's own Julian date (PWI2 ``status.jd``, PWI4 ``mount.julian_date``)
+    #: off this host's clock by more than this (s) is a clock fault: PWI's
+    #: sidereal time is wrong by as much, so are its RA/Dec gotos, and RA/Dec
+    #: slews are refused until PWI's clock is right again (a PWI restart).
+    #: MINERVA T1, night 2026-12-14/15: PWI2's JD ran 2**32 ms (49.71 d)
+    #: behind a correct Windows clock, its LST 3h41m off, and a goto put the
+    #: mount at alt 24 az 276 instead of on its target. Both clocks are
+    #: NTP-synced to ~1 s. None: off.
+    pwi_clock_tolerance: float | None = 60.0
     #: A slew or offset that finds tracking off within this long (s) of our
     #: own ``tracking on`` re-reads PWI until it reports tracking, before
     #: refusing (night 2026-11-09: MINERVA T2's PWI2 still read tracking
@@ -489,6 +514,8 @@ class PWIConfig:
             raise ValueError("park_timeout must be > 0")
         if cfg.model_verify_timeout <= 0:
             raise ValueError("model_verify_timeout must be > 0")
+        if cfg.pwi_clock_tolerance is not None and cfg.pwi_clock_tolerance <= 0:
+            raise ValueError("pwi_clock_tolerance must be > 0 (or null: off)")
         if cfg.pointing_models:
             if cfg.backend != "pwi2":
                 raise ValueError(
@@ -547,6 +574,41 @@ def pwi_clock(st: PWIStatus) -> tuple[str | None, float | None]:
                 d = d.replace(tzinfo=datetime.UTC)
             return text, d.timestamp()
     return None, None
+
+
+#: The Julian date of the unix epoch.
+UNIX_EPOCH_JD = 2440587.5
+#: Sidereal days per solar day.
+SIDEREAL_RATE = 1.00273790935
+#: A 32-bit millisecond tick counter (Windows GetTickCount) wraps after this
+#: long (s): 49.71 d.
+TICK_WRAP_S = 2**32 / 1000.0
+
+
+def host_jd(unix: float | None = None) -> float:
+    """This host's Julian date (UTC) now, or at ``unix``."""
+    return (time.time() if unix is None else unix) / 86400.0 + UNIX_EPOCH_JD
+
+
+def clock_fault(pwi_jd: float, host: float, tolerance: float) -> str | None:
+    """Why PWI's Julian date ``pwi_jd`` is wrong against this host's
+    ``host`` (more than ``tolerance`` s apart), or None. The message names
+    both dates, the offset and what it does to PWI's sidereal time."""
+    off_s = (pwi_jd - host) * 86400.0
+    if abs(off_s) <= tolerance:
+        return None
+    lst_h = (off_s / 3600.0 * SIDEREAL_RATE + 12.0) % 24.0 - 12.0
+    wrap = (
+        "; 2**32 ms: a 32-bit millisecond counter in PWI wrapped"
+        if abs(abs(off_s) - TICK_WRAP_S) <= tolerance
+        else ""
+    )
+    return (
+        f"PWI's clock is wrong: it reports JD {pwi_jd:.5f}, this host JD {host:.5f}"
+        f" ({off_s / 86400.0:+.4f} d = {off_s / 3600.0:+.2f} h"
+        f" {'behind' if off_s < 0 else 'ahead'}{wrap}), so its sidereal time is off by"
+        f" {lst_h:+.2f} h and an RA/Dec goto points elsewhere; restart PWI"
+    )
 
 
 def _fmt_opt(x: float | None, fmt: str) -> str:
@@ -737,6 +799,11 @@ class PWIMount:
         #: it stood still past ``pwi_frozen_after`` (:meth:`_frozen`).
         self._pwi_clock: tuple[str, float] | None = None
         self._pwi_frozen = False
+        #: PWI's clock fault (:func:`clock_fault`; None: none, or PWI reports
+        #: no Julian date) and its offset from this host's clock (s, PWI minus
+        #: host; None: not known). RA/Dec slews are refused while it is set.
+        self.clock_error: str | None = None
+        self.clock_offset_s: float | None = None
         self._was_connected: bool | None = None
         self._was_port: int | None = None
         #: Every setmodel sent: (port, file, error or None), once its outcome
@@ -792,8 +859,32 @@ class PWIMount:
             self._pwi_frozen = True
         return dataclasses.replace(st, connected=False)
 
+    def _check_clock(self, st: PWIStatus) -> None:
+        """``pwi_clock_tolerance``: compare PWI's Julian date with this
+        host's on every fresh read; set or clear :attr:`clock_error`,
+        logging each change once. A status without a Julian date, or a PWI2
+        whose clock stands still (``_frozen``: a lost controller, its own
+        fault), changes nothing."""
+        tol = self.config.pwi_clock_tolerance
+        if tol is None or st.julian_date is None or self._pwi_frozen:
+            return
+        host = host_jd()
+        self.clock_offset_s = (st.julian_date - host) * 86400.0
+        why = clock_fault(st.julian_date, host, tol)
+        if why is not None and self.clock_error is None:
+            log.error("%s: RA/Dec slews refused until it is right", why)
+        elif why is None and self.clock_error is not None:
+            log.warning(
+                "PWI's clock is right again (JD %.5f, %+.1f s from this host):"
+                " RA/Dec slews allowed",
+                st.julian_date,
+                self.clock_offset_s,
+            )
+        self.clock_error = why
+
     def _take(self, st: PWIStatus, t: float) -> None:
         st = self._frozen(st)
+        self._check_clock(st)
         if self._prev is not None and t - self._prev[0] > 0.05:
             dt = t - self._prev[0]
             self.speed = _sep_deg(st.alt_deg, st.az_deg, self._prev[1], self._prev[2]) / dt
@@ -1481,6 +1572,13 @@ class PWIMount:
         if not (0.0 <= ra < 24.0) or not (-90.0 <= dec <= 90.0):
             raise AlpacaException(INVALID_VALUE, f"RA {ra} h / Dec {dec} deg out of range")
         await self._not_parked("slew")
+        await self.status(0)  # a fresh read: its clock checked
+        if self.clock_error is not None:
+            raise AlpacaException(
+                INVALID_OPERATION,
+                f"slew: {self.clock_error}. RA/Dec slews are refused until PWI's clock is right"
+                " (alt/az slews, Park and FindHome still work)",
+            )
         st = await self._tracking_ready("slew")
         if st.lst_hours is None:
             raise AlpacaException(DRIVER_ERROR, "slew: PWI reports no sidereal time")
@@ -1844,6 +1942,11 @@ class PWIMount:
             "home_record": sorted(self.home_record.axes(st)),
             "unhomed_override": self.unhomed_ok,
             "slew_error": self.slew_error,
+            # PWI's own clock against this host's (pwi_clock_tolerance): a
+            # clock_error refuses RA/Dec slews (the recovery ladder reads the
+            # mount as not usable until a PWI restart sets it right).
+            "clock_error": self.clock_error,
+            "clock_offset_s": self.clock_offset_s,
             # PWI2 judges "moving" by the servo residuals against its "MAX RMS
             # Encoder Error for Goto" (not readable through its HTTP API;
             # docs/pwi.md): the residuals, and how often moving flickered.

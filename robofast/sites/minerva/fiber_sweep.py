@@ -25,10 +25,10 @@ unless ``--allow-unknown-wind``.
 
 The sweep moves only what the guider and the spectrograph service own:
 the FAU focuser (within its configured travel), the guide setpoint (at
-most :data:`~robofast.guider.loop.MAX_FIBER_OFFSET` px), and spectra
-through the KiwiSpec service's queue (it waits its turn behind any
-other client). It never slews, and it does not take or release the manual
-session.
+most :data:`~robofast.guider.loop.MAX_FIBER_OFFSET` px), the guide loop
+(restarted when guiding is lost, below), and spectra through the
+KiwiSpec service's queue (it waits its turn behind any other client).
+It never slews, and it does not take or release the manual session.
 
 A **hunt** (``hunt``) looks for a fiber whose pixel is not known (T4,
 2026-12-14: no light at the configured pixel): the guide setpoint visits a
@@ -52,6 +52,21 @@ names a bright frame of theirs: their traces, and bins under
 ``--light-adu``, are then not counted, so they may go on observing during
 the hunt. Without ``--frame-command`` the exposure meter's counts are
 used, where a spectrograph has one.
+
+**Guiding lost** (2026-12-15: T4's guider failed on its fourth star loss
+mid-hunt and the hunt stopped; JDE: "we shouldn't just give up, we should
+restart the acquisition"). A guider that is not guiding before a point
+(``failed``, ``stopped``, ``idle``, or still ``lost``/``acquiring`` after
+``--guide-wait``) is started again on the same target (``guide_start``,
+as the operator's; logged ``guide_restarted``), the point's offset put
+back, and the point taken once it guides; a focus sweep restarts at zero
+focus offset, where the star is sharp. A point whose spectrum saw the star
+lost or reacquired is redone (``point_redo``; the frame is not counted).
+Up to ``--guide-restarts`` (3) restarts and redos per point: restarts that
+all fail stop the sweep (at zero), a point that keeps losing its star is
+logged as it is. The partner (``--with-telescope``) is restarted in the
+same way, up to ``--guide-restarts`` tries per point; one that does not
+guide feeds that exposure unlogged and is tried again at the next point.
 
 Run it (docs/fiber_sweep.md)::
 
@@ -204,6 +219,10 @@ class Sweep:
         #: focus sweep in the same exposures (its own trace), in lockstep.
         self.partner: Any = None
         self.partner_points: list[dict[str, Any]] = []
+        #: What a restart's ``guide_start`` passes (:func:`_start_params`),
+        #: from each guider's status while it guided.
+        self.guide_params: dict[str, Any] = {}
+        self.partner_params: dict[str, Any] = {}
 
     def virtual_time(self) -> None:
         """The dry run's clock: every wait passes at once, and is counted."""
@@ -251,16 +270,60 @@ class Sweep:
             self.write({"event": "wind_pause", **rec, "max_wind_mph": self.args.max_wind})
             await self.sleep(self.args.wind_poll)
 
-    async def guiding(self) -> dict[str, Any]:
-        """The guider's status once it is guiding (bounded)."""
+    async def guiding(self, p: dict[str, Any]) -> dict[str, Any]:
+        """The guider's status once it is guiding at point ``p``: a guider
+        that has given up (or is still not guiding after ``--guide-wait``)
+        is started again on the same target, up to ``--guide-restarts``
+        times (module doc, "Guiding lost"); then the sweep stops."""
+        a = self.args
+        restarts = 0
         t0 = self.now()
         while True:
             st = await self.guider.status()
-            if st.get("state") == "guiding":
+            state = st.get("state")
+            if state == "guiding":
+                self.guide_params = _start_params(st, self.guide_params)
                 return st
-            if self.now() - t0 >= self.args.guide_wait:
-                raise SweepStopped(f"guider {st.get('state')}: {st.get('reason')}")
+            gave_up = state in ("failed", "stopped", "idle")
+            if gave_up or self.now() - t0 >= a.guide_wait:
+                if restarts >= a.guide_restarts:
+                    raise SweepStopped(
+                        f"guider {state}: {st.get('reason')} ({restarts} restarts did not guide)"
+                    )
+                restarts += 1
+                await self.restart(self.guider, self.guide_params, p, "guide", state, st)
+                t0 = self.now()
+                continue
             await self.sleep(1.0)
+
+    async def restart(
+        self,
+        g: Any,
+        params: dict[str, Any],
+        p: dict[str, Any] | None,
+        who: str,
+        state: Any,
+        st: dict[str, Any],
+    ) -> bool:
+        """Start guider ``g`` again on the same target (``params``), at
+        zero focus offset for a focus point, then put point ``p``'s offset
+        back. Logged; True if it guides."""
+        a = self.args
+        focus = who == "partner" or (p is not None and p["sweep"] == "focus")
+        row = {"event": f"{who}_restart", "state": state, "reason": st.get("reason")}
+        try:
+            await g.stop("fiber sweep: restarting the acquisition")
+            if focus:
+                await g.focus_offset(0)
+            await g.start(**params)
+        except Exception as exc:
+            self.write({**row, "event": f"{who}_restart_failed", "error": repr(exc)})
+            return False
+        self.write({**row, "event": f"{who}_restarted"})
+        if p is not None and who == "guide":
+            await self.move(p)
+            await self.sleep(a.settle)
+        return True
 
     # -- one point --
 
@@ -291,30 +354,40 @@ class Sweep:
 
     async def partner_move(self, i: int) -> dict[str, Any] | None:
         """Step the partner to its focus point for exposure ``i`` (cycling
-        through its sweep). A partner failure is logged, never stops the
-        sweep: the partner then just feeds at whatever focus it has."""
+        through its sweep), restarting its guiding first if it is not
+        guiding (module doc, "Guiding lost"). A partner failure is logged,
+        never stops the sweep: the partner then just feeds at whatever
+        focus it has."""
         if self.partner is None or not self.partner_points:
             return None
         pp = self.partner_points[i % len(self.partner_points)]
         try:
             st = await self.partner.status()
-            if st.get("state") != "guiding":
-                # Its star is gone (lost at a far focus, or never found):
-                # its sweep ends here, at zero focus offset, and the hunt
-                # goes on alone (2026-12-15: T1 lost its star at +900 um
-                # and the partner rows after that were sky).
-                self.partner_points = []
-                r = await self.partner.focus_offset(0)
-                self.write(
-                    {
-                        "event": "partner_stopped",
-                        "index": i,
-                        "state": st.get("state"),
-                        "reason": st.get("reason"),
-                        **_pick(r),
-                    }
+            tries = 0
+            while st.get("state") != "guiding":
+                # Its star is gone (lost at a far focus, or its guider gave
+                # up): start it again on the same target, at zero focus
+                # offset, up to --guide-restarts tries for this point; one
+                # that does not guide feeds this exposure unlogged and is
+                # tried again at the next (2026-12-15: T1 lost its star at
+                # +900 um; JDE: restart the acquisition, don't give up).
+                if tries >= self.args.guide_restarts:
+                    self.write(
+                        {
+                            "event": "partner_not_guiding",
+                            "index": i,
+                            "state": st.get("state"),
+                            "reason": st.get("reason"),
+                            "tries": tries,
+                        }
+                    )
+                    return None
+                tries += 1
+                await self.restart(
+                    self.partner, self.partner_params, None, "partner", st.get("state"), st
                 )
-                return None
+                st = await self.partner.status()
+            self.partner_params = _start_params(st, self.partner_params)
             r = await self.partner.focus_offset(pp["offset_steps"])
         except Exception as exc:
             self.write({"event": "partner_error", "index": i, "error": repr(exc)})
@@ -430,13 +503,32 @@ class Sweep:
         roi_restore = await self.widen_roi(points)
         try:
             for i, p in enumerate(points):
-                wind = await self.wait_for_calm()
-                moved = await self.move(p)
-                pp = await self.partner_move(i)
-                await self.sleep(a.settle)
-                st = await self.guiding()
-                out = await self.expose(p, st)
-                res = out["result"]
+                redos = 0
+                while True:
+                    wind = await self.wait_for_calm()
+                    moved = await self.move(p)
+                    pp = await self.partner_move(i)
+                    await self.sleep(a.settle)
+                    st = await self.guiding(p)
+                    out = await self.expose(p, st)
+                    res = out["result"]
+                    lost = out["guide"].get("lost_states")
+                    if not lost or redos >= a.guide_restarts:
+                        break
+                    # The star was lost while it exposed: that frame's
+                    # light is not the point's. Guide again, then redo it.
+                    redos += 1
+                    self.write(
+                        {
+                            "event": "point_redo",
+                            "index": i,
+                            **p,
+                            "redo": redos,
+                            "states": lost,
+                            "frame": res.get("file"),
+                            "job": out["job"],
+                        }
+                    )
                 if pp is not None:
                     await self.partner_light(i, pp, res.get("file"), fetch, pmask, a.light_adu)
                 self.write(
@@ -625,11 +717,23 @@ def _args(a: argparse.Namespace) -> dict[str, Any]:
     return {k: v for k, v in vars(a).items() if k not in ("func",)}
 
 
+def _start_params(st: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
+    """A restart's ``guide_start`` parameters, as the operator's: nothing
+    but the last acquisition's sky position, if it had one (the service
+    keeps the declination, and uses its default exposures, as for the
+    console's ``guide_start``); ``old`` if the status has none."""
+    radec = (st.get("acquisition_sample") or {}).get("target_radec")
+    return {"target_radec": list(radec)} if radec is not None else old
+
+
 def _guide_stats(samples: list[dict[str, Any]]) -> dict[str, Any]:
     """Means over the exposure of the guider's window statistics."""
     out: dict[str, Any] = {"samples": len(samples)}
     states = [s.get("state") for s in samples]
     out["all_guiding"] = bool(samples) and all(s == "guiding" for s in states)
+    #: States that mean the star was not held (a status read that failed
+    #: does not count): the point is redone (module doc, "Guiding lost").
+    out["lost_states"] = sorted({s for s in states if s is not None and s != "guiding"})
     for k in ("residual_rms", "residual_rms_arcsec", "flux", "fwhm", "fwhm_arcsec"):
         v = [
             float(s[k])
@@ -690,6 +794,16 @@ class FakeGuider:
             "focuser_position": round(target),
             "base": "autofocus",
         }
+
+    async def start(self, **params: Any) -> dict[str, Any]:
+        self.calls.append(("start", params))
+        self.state = "guiding"
+        return await self.status()
+
+    async def stop(self, reason: str = "requested") -> bool:
+        self.calls.append(("stop", reason))
+        self.state = "stopped"
+        return True
 
     async def roi_size(self, size: int) -> dict[str, Any]:
         self.calls.append(("roi_size", size))
@@ -879,6 +993,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--wind-poll", type=float, default=30.0, help="s between wind reads (30)")
     p.add_argument("--allow-unknown-wind", action="store_true")
     p.add_argument("--guide-wait", type=float, default=120.0, help="s to wait for guiding")
+    p.add_argument(
+        "--guide-restarts",
+        type=int,
+        default=3,
+        help="guiding restarts (and redos) per point before giving up on it (3)",
+    )
     p.add_argument("--job-timeout", type=float, default=300.0, help="s past exptime per frame")
     p.add_argument("--queue-wait", type=float, default=900.0, help="s in the KiwiSpec queue")
     p.add_argument(

@@ -9,6 +9,7 @@ import json
 import numpy as np
 import pytest
 
+from robofast.guider.base import GuiderError
 from robofast.sites.minerva import fiber_sweep as fs
 
 
@@ -347,36 +348,114 @@ async def test_a_hunt_inside_the_guide_window_leaves_it_alone(tmp_path):
 
 
 class _LosesStar(fs.FakeGuider):
-    """A partner whose star is lost after ``n`` status reads."""
+    """A guider whose star is lost (``state``) at its ``n``-th status read;
+    ``start`` brings it back unless ``dead``."""
 
-    def __init__(self, n: int) -> None:
+    def __init__(self, n: int, state: str = "failed", dead: bool = False) -> None:
         super().__init__()
-        self.n = n
+        self.n, self.lose, self.dead = n, state, dead
 
     async def status(self):
         self.n -= 1
-        if self.n < 0:
-            self.state = "stopped"
+        if self.n == 0:
+            self.state = self.lose
         return await super().status()
 
+    async def start(self, **params):
+        st = await super().start(**params)
+        if self.dead:
+            self.state = "failed"
+            raise GuiderError("guider: failed: acquisition failed: no star found")
+        return st
 
-async def test_regression_20261215_a_partner_that_is_not_guiding_ends_its_sweep(tmp_path):
+
+async def test_regression_20261215_a_hunted_guider_that_fails_is_restarted_and_the_point_redone(
+    tmp_path,
+):
+    """2026-12-15: T4's guider failed on its fourth star loss mid-hunt and
+    the hunt stopped. Its guiding is restarted on the same target, the
+    point whose spectrum saw the loss is redone, and the hunt goes on."""
+    g = _LosesStar(10, "failed")  # during the 4th point's exposure
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "16"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    ev = [x["event"] for x in r]
+    [redo] = [x for x in r if x["event"] == "point_redo"]
+    assert redo["states"] == ["failed"] and redo["redo"] == 1
+    [restarted] = [x for x in r if x["event"] == "guide_restarted"]
+    assert restarted["state"] == "failed"
+    assert ev.index("point_redo") < ev.index("guide_restarted")
+    # Every point logged once, the redone one after its restart.
+    points = [x for x in r if x["event"] == "point"]
+    n = len(fs.hunt_points(8.0, 16.0, 0.265))
+    assert [x["index"] for x in points] == list(range(n))
+    again = next(x for x in points if x["index"] == redo["index"])
+    assert r.index(again) > ev.index("guide_restarted")
+    assert (again["dx_px"], again["dy_px"]) == (redo["dx_px"], redo["dy_px"])
+    assert again["guide"]["all_guiding"]
+    assert [c[0] for c in g.calls].count("start") == 1
+    # The redone point's setpoint was put back after the restart.
+    i = max(j for j, c in enumerate(g.calls) if c[0] == "start")
+    assert g.calls[i + 1] == ("fiber_offset", (redo["dx_px"], redo["dy_px"]))
+    assert ev[-1] == "end"
+
+
+async def test_a_hunted_guider_that_cannot_be_restarted_stops_the_sweep_at_zero(tmp_path):
+    g = _LosesStar(10, "failed", dead=True)
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "16"]
+    args += ["--guide-restarts", "2"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 2
+    r = rows(log)
+    assert len([x for x in r if x["event"] == "guide_restart_failed"]) == 2
+    [stop] = [x for x in r if x["event"] == "stopped"]
+    assert "2 restarts did not guide" in stop["why"]
+    assert any(x["event"] == "zeroed" for x in r) and g.offset == (0.0, 0.0)
+
+
+async def test_regression_20261215_a_partner_that_is_not_guiding_is_restarted(tmp_path):
     """2026-12-15: T1 lost its star at +900 um and the partner kept stepping
-    focus (its rows after that were sky). A partner not guiding ends its
-    sweep at zero offset; the hunt goes on alone."""
+    focus (its rows after that were sky); its sweep was then dropped. JDE:
+    restart the acquisition rather than give up. A partner not guiding is
+    restarted (at zero focus offset) and its sweep goes on."""
     g = fs.FakeGuider()
-    p = _LosesStar(3)
+    p = _LosesStar(4, "stopped")
     k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))
     log = tmp_path / "hunt.jsonl"
     args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "16"]
     args += ["--with-telescope", "T1", "--with-offsets-um", "0,300,-300"]
     assert await fs.amain(args, fakes=(g, k, fs.FakeWeather()), partner=p) == 0
     r = rows(log)
-    assert len([x for x in r if x["event"] == "partner_point"]) == 3
-    [stop] = [x for x in r if x["event"] == "partner_stopped"]
-    assert stop["index"] == 3 and stop["state"] == "stopped"
-    assert stop["fiber_focus_offset"] == 0
-    assert len([x for x in r if x["event"] == "point"]) == len(fs.hunt_points(8.0, 16.0, 0.265))
-    focus = [c[1] for c in p.calls if c[0] == "focus_offset"]
-    assert focus[3:] == [0, 0]  # stopped, then the end's zero
+    n = len(fs.hunt_points(8.0, 16.0, 0.265))
+    assert len([x for x in r if x["event"] == "point"]) == n
+    [restarted] = [x for x in r if x["event"] == "partner_restarted"]
+    assert restarted["state"] == "stopped"
+    assert not [x for x in r if x["event"] in ("partner_stopped", "partner_not_guiding")]
+    # Every exposure has its partner point, cycling through its sweep.
+    pps = [x for x in r if x["event"] == "partner_point"]
+    assert [x["index"] for x in pps] == list(range(n))
+    assert [x["offset_um"] for x in pps][:6] == [0, 300, -300, 0, 300, -300]
+    # Restarted at zero focus offset, then stepped to its point.
+    i = [c[0] for c in p.calls].index("start")
+    assert p.calls[i - 1] == ("focus_offset", 0)
+    assert r[-1]["event"] == "end"
+
+
+async def test_a_partner_that_cannot_be_restarted_does_not_stop_the_hunt(tmp_path):
+    g = fs.FakeGuider()
+    p = _LosesStar(2, "failed", dead=True)
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "16"]
+    args += ["--with-telescope", "T1", "--guide-restarts", "2"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather()), partner=p) == 0
+    r = rows(log)
+    n = len(fs.hunt_points(8.0, 16.0, 0.265))
+    assert len([x for x in r if x["event"] == "point"]) == n
+    missed = [x for x in r if x["event"] == "partner_not_guiding"]
+    assert len(missed) == n - 1 and all(x["tries"] == 2 for x in missed)
+    assert len([x for x in r if x["event"] == "partner_restart_failed"]) == 2 * (n - 1)
     assert r[-1]["event"] == "end"

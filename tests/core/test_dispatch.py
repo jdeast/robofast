@@ -254,12 +254,13 @@ def test_multiply_priority_decides_between_equally_placed_targets():
 
 
 def test_multiply_setting_urgency_raises_f():
-    # Same placement (same airmass, one rising, one setting): the setting
-    # one, about to be lost, has the higher f.
-    rising, setting = group("rising", ha=-4.4), group("setting", ha=4.4)
-    assert _airmass(rising) == pytest.approx(_airmass(setting), rel=0.01)
+    # Airmass ~2, one rising, one setting (a little lower, so placed a
+    # little worse): the setting one, about to be lost, has the higher f.
+    rising, setting = group("rising", ha=-4.4), group("setting", ha=4.55)
+    assert 1.9 < _airmass(rising) < _airmass(setting) < 2.1
     c = by_id(make([rising, setting]))
-    assert c["setting-r"].terms["setting"] > 0
+    assert c["setting-r"].terms["placement"] < c["rising-r"].terms["placement"]
+    assert c["setting-r"].terms["setting"] > 0 == c["rising-r"].terms["setting"]
     assert c["setting-r"].terms["f"] > c["rising-r"].terms["f"]
 
 

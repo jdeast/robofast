@@ -1855,9 +1855,7 @@ def test_clock_fault_message_and_tolerance_config():
     assert config(1, "pwi2", pwi_clock_tolerance=None).pwi_clock_tolerance is None
 
 
-async def test_regression_20261215_a_pwi2_clock_2_32_ms_behind_refuses_radec_slews(
-    make, caplog
-):
+async def test_regression_20261215_a_pwi2_clock_2_32_ms_behind_refuses_radec_slews(make, caplog):
     """MINERVA T1, night 2026-12-14/15: PWI2's own status reported JD
     2461339.88 while the true JD was 2461389.59 -- exactly 2**32 ms
     (49.7103 d) behind, a 32-bit millisecond counter wrapping inside PWI2 --

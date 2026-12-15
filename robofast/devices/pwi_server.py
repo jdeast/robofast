@@ -875,7 +875,8 @@ class PWIMount:
             log.error("%s: RA/Dec slews refused until it is right", why)
         elif why is None and self.clock_error is not None:
             log.warning(
-                "PWI's clock is right again (JD %.5f, %+.1f s from this host): RA/Dec slews allowed",
+                "PWI's clock is right again (JD %.5f, %+.1f s from this host):"
+                " RA/Dec slews allowed",
                 st.julian_date,
                 self.clock_offset_s,
             )

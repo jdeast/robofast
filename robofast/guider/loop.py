@@ -183,15 +183,23 @@ class GuideConfig:
     coarse_settle: float = 2.0
     #: The sky-PA check of every acquisition (robofast.guider.rotation):
     #: moves of at least ``rotation_min_motion`` px are measured (scale
-    #: within ``rotation_scale_range``, else probably another star); seeing
-    #: of ``rotation_jitter_px`` px sets each move's weight and the
-    #: uncertainty; a disagreement over ``rotation_alarm`` deg and
-    #: ``rotation_sigmas`` sigma is significant (``skypa_mismatch``);
+    #: within ``rotation_scale_range``, else probably another star); the
+    #: star's position noise (below) sets the uncertainty; a disagreement
+    #: over ``rotation_alarm`` deg and ``rotation_sigmas`` sigma is
+    #: significant (``skypa_mismatch``);
     #: ``rotation_evidence_n`` significant acquisitions in a row that agree
     #: are evidence for a rotator home (``rotator_drift``); a move that left
     #: more than ``rotation_rescue_ratio`` of the distance (or went the wrong
-    #: way) rescues that acquisition with the measured rotation.
+    #: way) rescues that acquisition with the measured rotation, if
+    #: significant.
     #: ``rotation_learn`` false: measure and report only, never rescue.
+    #: The shake gate (JDE 2026-12-15): the star's position noise is the
+    #: largest of ``rotation_jitter_px``, its scatter on the guide frames of
+    #: the last ``rotation_noise_age`` s (else, when a significant rotation
+    #: is claimed, on ``rotation_noise_frames`` repeated acquisition frames;
+    #: 0: never take them) and the moves' fit residual; a move shorter than
+    #: ``rotation_noise_ratio`` times it measures the angle worse than
+    #: 1/ratio rad and is excluded (logged, counted toward nothing).
     rotation_learn: bool = True
     rotation_min_motion: float = 20.0
     rotation_scale_range: tuple[float, float] = (0.5, 2.0)
@@ -200,6 +208,9 @@ class GuideConfig:
     rotation_jitter_px: float = 1.5
     rotation_evidence_n: int = 3
     rotation_rescue_ratio: float = 0.5
+    rotation_noise_ratio: float = 5.0
+    rotation_noise_age: float = 600.0
+    rotation_noise_frames: int = 3
     #: Acquisition picks the star nearest the target ("nearest"), the
     #: brightest ("brightest"), or the one at the target's catalog position
     #: in a plate solve of the acquisition frame ("catalog":
@@ -926,7 +937,7 @@ class Guider:
 
     async def _acquire(self) -> Measurement | None:
         """One acquisition attempt, then its sky-PA check."""
-        self.rotation.begin()
+        self.rotation.begin(self._guide_noise())
         try:
             return await self._acquire_steps()
         finally:
@@ -943,20 +954,95 @@ class Guider:
             if rec is not None:
                 log.info(
                     "guider %s: sky PA check: %+.2f +- %.2f deg (%d moves, largest %.0f px,"
-                    " scale %.3f)%s%s%s",
+                    " scale %.3f; noise %.1f px from %s, %d moves excluded)%s%s%s%s",
                     self.config.scope,
                     rec["theta_deg"],
                     rec["sigma_deg"],
                     rec["moves"],
                     rec["largest_move_px"],
                     rec["scale"],
+                    rec["noise_px"],
+                    rec["noise_source"],
+                    rec["excluded_moves"],
                     f"; measured {rec['skypa_measured_deg']} vs configured"
                     f" {rec['skypa_config_deg']} deg, rotator {rec.get('rotator')}"
                     if "skypa_config_deg" in rec
                     else "",
                     " SIGNIFICANT" if rec["significant"] else "",
+                    " EXCLUDED (moves not large against the star's shake)"
+                    if rec["excluded"]
+                    else "",
                     " (rescued)" if rec["rescued"] else "",
                 )
+
+    def _guide_noise(self) -> float | None:
+        """The star's position scatter (px rms, both axes) on the valid
+        guide frames of the last ``rotation_noise_age`` s (None: fewer than
+        five): the shake the next acquisition's moves are measured
+        against (robofast.guider.rotation)."""
+        since = self.clock.now() - self.config.rotation_noise_age
+        recs = [r for r in self.records if r.valid and r.t >= since]
+        if len(recs) < 5:
+            return None
+        ex = np.array([r.ex for r in recs])
+        ey = np.array([r.ey for r in recs])
+        return float(np.sqrt(ex.var() + ey.var()))
+
+    async def _repeat_noise(self, m: Measurement) -> None:
+        """A significant rotation is claimed and the shake is unknown: take
+        ``rotation_noise_frames`` more frames without moving, ``coarse_settle``
+        apart like the moves' frames (shake seconds apart is correlated), and
+        measure the star's scatter on them and ``m``
+        (robofast.guider.rotation)."""
+        c = self.config
+        xs, ys = [m.x], [m.y]
+        for _ in range(c.rotation_noise_frames):
+            if self._stop.is_set():
+                return
+            await self.clock.sleep(c.coarse_settle)
+            frame = await self.camera.expose(c.acq_exposure, self._acq_roi(), c.gain)
+            if isinstance(self.clock, RealClock):
+                got = await asyncio.to_thread(self._same_star, frame, m)
+            else:
+                got = self._same_star(frame, m)
+            if got is not None:
+                xs.append(got.x)
+                ys.append(got.y)
+        if len(xs) < 2:
+            return
+        noise = float(np.sqrt(np.var(xs, ddof=1) + np.var(ys, ddof=1)))
+        self.rotation.set_noise(noise, f"{len(xs)} repeated frames")
+        log.info(
+            "guider %s: the star's scatter on %d repeated frames: %.1f px rms",
+            c.scope,
+            len(xs),
+            noise,
+        )
+
+    def _same_star(self, frame: Frame, m: Measurement) -> Measurement | None:
+        """The star nearest ``m`` in ``frame`` whose flux is within
+        ``lost_flux_fraction`` of its (None: none)."""
+        c = self.config
+        try:
+            data = np.asarray(frame.data)
+            bkg, _ = background_and_noise(data.astype(float, copy=False))
+            cands = find_stars(data, nsigma=5.0, max_stars=SELECT_STARS)
+            gx, gy = m.x - frame.roi.x, m.y - frame.roi.y
+            cands.sort(key=lambda s: (s[0] - gx) ** 2 + (s[1] - gy) ** 2)
+            for x, y, _ in cands:
+                if _hot_pixel(data, int(x), int(y), bkg, c.hot_pixel_fraction):
+                    continue
+                got = WindowedCOM().measure(frame, (x + frame.roi.x, y + frame.roi.y))
+                if not got.valid:
+                    continue
+                if m.flux > 0 and not (
+                    c.lost_flux_fraction * m.flux <= got.flux <= m.flux / c.lost_flux_fraction
+                ):
+                    continue
+                return got
+        except Exception as exc:  # measuring the shake must never stop acquiring
+            log.warning("guider %s: repeated frame: %r", c.scope, exc)
+        return None
 
     async def _acquire_steps(self) -> Measurement | None:
         c = self.config
@@ -1023,6 +1109,10 @@ class Guider:
                 used = self.rotation.step(
                     complex(predicted[0], predicted[1]), complex(m.x - before.x, m.y - before.y)
                 )
+                if self.rotation.needs_noise():
+                    # Before acting on it: is it the rotation or the shake?
+                    await self._repeat_noise(m)
+                    used = used and self.rotation.passes(float(np.hypot(*predicted)))
                 if used and prev is not None and prev > 0:
                     rescued = self.rotation.maybe_rescue(dist / prev, dist > prev)
             moved = None

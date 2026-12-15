@@ -8,7 +8,11 @@ single-telescope park (fakes; docs/rv_night.md, docs/console.md):
 * a spectrograph busy with another job (another enclosure) re-queues the
   spectrum, nobody's error;
 * a held telescope is not waited for by a leader;
-* the console parks one telescope now, never touching the roof.
+* the console parks one telescope now, never touching the roof; with no
+  generation running it parks an unparked telescope and leaves a parked
+  one alone;
+* while a lease waits, a telescope found not parked (held ones too) is
+  parked, never one under manual control (night 2026-12-14/15).
 """
 
 from __future__ import annotations
@@ -296,6 +300,91 @@ async def test_the_console_parks_one_telescope_now(make_rig, tmp_path):
         )
         assert not rig.tels[1].AtPark
         assert plan.holds == {}
+    finally:
+        serve.cancel()
+
+
+def _parks(rig, i: int) -> list:
+    commands = rig.timeline.commands(device=f"t{i + 1}.telescope", outcome="ok")
+    return [c for c in commands if c.what == "Park"]
+
+
+async def test_the_console_parks_an_unparked_telescope_with_no_generation(make_rig, tmp_path):
+    """Night 2026-12-14/15: T1, homed by hand with the roof closed, was left
+    at home; the console's ``park`` took it for "parked by the last cleanup"
+    and did nothing. With no generation running, ``park`` reads ``AtPark``
+    and parks an unparked telescope; a parked one is left alone."""
+    control = tmp_path / "control"
+    plan = OperatorHold(StaticPlan([], ["t1", "t2"]), ["t1", "t2"], control)
+    rig = make_rig(telescopes=2, plan=plan)
+    rig.tels[0]._parked = False  # homed by hand: not parked
+    send_command(control, "park", ["t1", "t2"], operator="obs", reason="left at home")
+    [res] = plan.take_in()
+    assert res["park_requested"] == {"t1": True, "t2": True}
+    await wait_until(lambda: len(events(rig, "operator_parked")) == 2, 10, what="both checked")
+    by = {e.detail["telescope"]: e.detail for e in events(rig, "operator_parked")}
+    assert by["t1"]["parked"] and by["t1"]["moved"] and by["t1"]["gen"] is None
+    assert by["t2"]["parked"] and not by["t2"]["moved"]
+    assert rig.tels[0].AtPark and rig.tels[1].AtPark
+    assert len(_parks(rig, 0)) == 1 and _parks(rig, 1) == []  # t2 left alone
+    assert rig.dome.opens == 0 and not rig.timeline.commands(device="dome")
+
+
+async def test_the_console_never_parks_a_telescope_under_manual_control(make_rig):
+    class Manual(StaticPlan):
+        def manual_session(self, telescope):
+            return object() if telescope == "t1" else None
+
+    rig = make_rig(plan=Manual([], ["t1"]))
+    rig.tel._parked = False
+    assert rig.sequencer.request_park("t1", "x") is False
+    await asyncio.sleep(1.0)
+    assert _parks(rig, 0) == [] and not rig.tel.AtPark
+
+
+@pytest.mark.parametrize("hold", ["observing", "pause", "manual"])
+async def test_an_unparked_telescope_is_parked_while_the_lease_waits(make_rig, tmp_path, hold):
+    """Night 2026-12-14/15: the supervisor refuses every lease while a
+    telescope is not parked, and the sequencer only ever parked in a
+    generation's cleanup, so a telescope homed by hand kept the roof closed.
+    Here t2 is left unparked before the first lease: while the lease waits,
+    the sequencer parks it (``observing``: it has light work; ``pause``:
+    held by the console, which blocks the lease as much), the lease is
+    granted and t1 observes. ``manual``: under an operator's manual control
+    it is never parked (and so the lease waits)."""
+    control = tmp_path / "control"
+    inner = StaticPlan([{**IMAGE, "exptime": 1.0, "count": 1000}], ["t1", "t2"])
+    plan = OperatorHold(inner, ["t1", "t2"], control, poll=0.05, hold_idle=0.3)
+    rig = make_rig(
+        telescopes=2,
+        plan=plan,
+        weather_safe=False,
+        supervise_parking=True,
+        seq=dict(lease_wait_recheck=0.5, idle_release_after=None),
+    )
+    if hold != "observing":
+        send_command(control, hold, ["t2"], operator="obs", reason="test")
+        plan.take_in()
+    await rig.start()
+    serve = asyncio.create_task(plan.serve())
+    try:
+        await wait_until(lambda: events(rig, "lease_waiting"), 10, what="waiting for a lease")
+        rig.tels[1]._parked = False  # homed by hand: at home, not parked
+        rig.weather.set_safe(True)
+        if hold == "manual":
+            await asyncio.sleep(10.0)
+            assert not events(rig, "park_while_waiting") and _parks(rig, 1) == []
+            assert not rig.timeline.events("lease_granted") and rig.dome_closed()
+            return
+        await wait_until(lambda: rig.cams[0].exposures_started > 0, 30, what="t1 observing")
+        [p] = events(rig, "park_while_waiting")
+        assert p.detail["telescope"] == "t2" and p.detail["parked"] is True
+        [park] = _parks(rig, 1)
+        [granted] = rig.timeline.events("lease_granted")
+        assert park.t < granted.t and park.source == "seq/park-while-waiting:t2"
+        assert rig.dome_open()
+        if hold == "pause":
+            assert rig.tels[1].AtPark and rig.cams[1].exposures_started == 0
     finally:
         serve.cancel()
 

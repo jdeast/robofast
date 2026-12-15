@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pytest
 
 from robofast.sites.minerva import fiber_sweep as fs
@@ -122,3 +123,260 @@ def test_the_command_line_dry_run(tmp_path, capsys):
     assert sum(1 for x in rows(log) if x.get("event") == "point") == 9
     with pytest.raises(SystemExit):
         fs.main(["focus", "--telescope", "T1", "--log", str(log)])  # no URLs
+
+
+# -- the hunt (T4, 2026-12-14: no light at the configured fiber pixel) -------------------
+
+
+def test_hunt_points_spiral_out_within_the_offset_limit():
+    pts = fs.hunt_points(8.0, 50.0, 0.265)
+    d = [(p["dx_px"] ** 2 + p["dy_px"] ** 2) ** 0.5 for p in pts]
+    assert (pts[0]["dx_px"], pts[0]["dy_px"]) == (0.0, 0.0)
+    assert d == sorted(d) and max(d) <= 50.0
+    assert len({(p["dx_px"], p["dy_px"]) for p in pts}) == len(pts)
+    assert all(max(abs(p["dx_px"]), abs(p["dy_px"])) <= 50 for p in pts)
+    assert fs.object_name(pts[1]) == "fibhunt+008+000"
+    # A radius past the guider's limit is clipped to it (MAX_FIBER_OFFSET).
+    assert all(max(abs(p["dx_px"]), abs(p["dy_px"])) <= 50 for p in fs.hunt_points(10, 80, 0.3))
+
+
+async def test_the_hunt_stops_where_the_light_is_and_ends_at_zero(tmp_path):
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(16.0, -8.0))
+    w = fs.FakeWeather()
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--exptime", "10"]
+    args += ["--found-min", "1000", "--found-factor", "5"]
+    assert await fs.amain(args, fakes=(g, k, w)) == 0
+    r = rows(log)
+    [found] = [x for x in r if x["event"] == "found"]
+    # The first point with light (partial overlap) stops it: within a step.
+    assert abs(found["dx_px"] - 16.0) <= 8 and abs(found["dy_px"] + 8.0) <= 8
+    assert found["light"] > 5 * found["baseline"]
+    points = [x for x in r if x["event"] == "point"]
+    assert points[0]["object"] == "fibhunt+000+000"
+    assert len(points) == found["index"] + 1 < len(fs.hunt_points(8.0, 50.0, 0.265))
+    assert g.offset == (0.0, 0.0) and r[-1]["event"] == "end"
+
+
+async def test_a_hunt_that_finds_nothing_covers_the_grid(tmp_path):
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=None)
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "16"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    assert not [x for x in r if x["event"] == "found"]
+    assert len([x for x in r if x["event"] == "point"]) == len(fs.hunt_points(8, 16, 0.265))
+    assert g.offset == (0.0, 0.0)
+
+
+async def test_regression_20261214_the_hunt_reads_the_light_from_the_frame(tmp_path):
+    """MINERVA has no exposure meter (every sidecar: expmeter_counts None):
+    the hunt measures the light in the raw frame (--frame-command)."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(-8.0, 16.0), expmeter=False)
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--frame-command", "cat {file}"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    [found] = [x for x in r if x["event"] == "found"]
+    assert abs(found["dx_px"] + 8.0) <= 8 and abs(found["dy_px"] - 16.0) <= 8
+    assert found["light_diff"] > 5.0e5
+    assert len(k.fetched) == found["index"] + 1
+    lights = [x for x in r if x["event"] == "light"]
+    assert lights[0]["light_diff"] == 0.0
+    assert g.offset == (0.0, 0.0)
+
+
+async def test_a_hunt_with_no_light_measure_stops(tmp_path):
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(8.0, 0.0), expmeter=False)
+    log = tmp_path / "hunt.jsonl"
+    assert (
+        await fs.amain(
+            ["hunt", "--telescope", "T4", "--log", str(log)], fakes=(g, k, fs.FakeWeather())
+        )
+        == 2
+    )
+    r = rows(log)
+    assert "cannot tell light" in next(x for x in r if x["event"] == "stopped")["why"]
+    assert g.offset == (0.0, 0.0)
+
+
+def test_the_light_ignores_cosmic_rays_and_sees_a_trace():
+    rng = np.random.default_rng(1)
+    raw = 512.0 + rng.normal(0.0, 4.0, (256, 256))
+    dark = fs.binned(raw)
+    hit = raw.copy()
+    hit[100, 100] += 20000.0  # a cosmic ray: one pixel
+    assert fs.excess(fs.binned(hit), dark) < 1.0e4
+    lit = raw.copy()
+    lit[60:63, 10:250] += 50.0  # a trace three pixels wide
+    assert fs.excess(fs.binned(lit), dark) > 0.5 * 50.0 * 3 * 240
+
+
+async def test_the_frame_command_fetches_the_named_frame(tmp_path):
+    from astropy.io import fits
+
+    data = np.full((64, 64), 500, dtype=np.uint16)
+    data[20:24, :] = 900
+    path = tmp_path / "n20261214.fibhunt+000+000.test.0001.fits"
+    fits.PrimaryHDU(data).writeto(path)
+    a = fs.parser().parse_args(
+        [
+            "hunt",
+            "--telescope",
+            "T4",
+            "--log",
+            str(tmp_path / "l"),
+            "--frame-command",
+            f"cat {tmp_path}/{{file}}",
+        ]
+    )
+    sw = fs.Sweep(a, None, None, None)
+    img = await sw.frame_light(path.name)
+    assert img.shape == (16, 16) and fs.excess(img) == 400.0 * 16 * 16
+    assert fs.excess(img, img) == 0.0
+
+
+@pytest.mark.parametrize("masked", [True, False])
+async def test_the_hunt_can_run_while_the_other_telescopes_observe(tmp_path, masked):
+    """T1/T2 feed KiwiSpec during T4's hunt: with --mask-frame their
+    traces are not counted and the hunt still finds T4's fiber; without
+    it, their light swamps T4's and the fiber is missed (why the mask)."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(16.0, 16.0), expmeter=False, others=True)
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--frame-command", "cat {file}"]
+    if masked:
+        args += ["--mask-frame", "mask"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    found = [x for x in r if x["event"] == "found"]
+    if masked:
+        assert next(x for x in r if x["event"] == "mask")["masked"] > 0.1
+        assert abs(found[0]["dx_px"] - 16.0) <= 8 and abs(found[0]["dy_px"] - 16.0) <= 8
+        assert k.fetched[0] == "mask"
+    else:
+        assert not found
+
+
+async def test_a_partner_runs_its_focus_sweep_in_the_same_exposures(tmp_path):
+    """JDE 2026-12-14: T1's fiber-focus sweep rides along with T4's hunt, in
+    the same exposures (its own trace): every job names both telescopes, the
+    partner cycles through its focus points, and ends back at zero."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))  # never found: full grid
+    w = fs.FakeWeather()
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--exptime", "10"]
+    args += ["--with-telescope", "T1", "--with-offsets-um", "0,600,0"]
+    assert await fs.amain(args, fakes=(g, k, w)) == 0
+    r = rows(log)
+    assert all(f["telescopes"] == ["T4", "T1"] for f in k.frames) and k.frames
+    pp = [x for x in r if x["event"] == "partner_point"]
+    assert len(pp) == len([x for x in r if x["event"] == "point"])
+    assert [x["offset_um"] for x in pp[:6]] == [0.0, 600.0, 0.0, 0.0, 600.0, 0.0]
+    assert all(x["telescope"] == "T1" for x in pp)
+    [z] = [x for x in r if x["event"] == "partner_zeroed"]
+    assert z["fiber_focus_offset"] == 0 and r[-1]["event"] == "end"
+
+
+async def test_regression_20261214_a_trace_frame_counts_only_the_hunted_fiber(tmp_path):
+    """--trace-frame (T4's daylight frame, n20261214.daysky_T4_test2): only
+    the bins of T4's traces count, so T1/T2 may observe (and sweep focus)
+    during the hunt and the fiber is still found."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(16.0, 16.0), expmeter=False, others=True)
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--frame-command", "cat {file}"]
+    args += ["--trace-frame", "trace"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    m = next(x for x in r if x["event"] == "mask")
+    assert m["trace_frame"] == "trace" and 0.5 < m["masked"] < 1.0
+    [found] = [x for x in r if x["event"] == "found"]
+    assert abs(found["dx_px"] - 16.0) <= 8 and abs(found["dy_px"] - 16.0) <= 8
+
+
+async def test_a_hunt_resumes_after_skip_points(tmp_path):
+    """--skip N resumes a stopped hunt at grid point N (2026-12-15: restarted
+    after 44 dark points without redoing them)."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--skip", "44"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    pts = [x for x in rows(log) if x["event"] == "point"]
+    grid = fs.hunt_points(8.0, 50.0, 0.265)
+    assert len(pts) == len(grid) - 44
+    assert (pts[0]["dx_px"], pts[0]["dy_px"]) == (grid[44]["dx_px"], grid[44]["dy_px"])
+
+
+async def test_regression_20261215_a_hunt_widens_the_guide_window_to_its_radius(tmp_path):
+    """2026-12-15: T4 lost its star at every hunt offset past ~28 px: the
+    guider recentres its 64 px window on a setpoint outside it, away from
+    the star. The hunt widens the window to its radius (plus margin) round
+    the fiber pixel first, and puts the old size back at the end."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))  # never found: full grid
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "48"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    [w] = [x for x in r if x["event"] == "roi_widened"]
+    assert w["from"] == 64 and w["to"] >= 2 * 48 + 2 * 4
+    rois = [c for c in g.calls if c[0] == "roi_size"]
+    assert rois == [("roi_size", w["to"]), ("roi_size", 64)] and g.roi == 64
+    # Widened at offset zero (centred on the fiber pixel), before any hunt point.
+    i = g.calls.index(("roi_size", w["to"]))
+    assert g.calls[i - 1] == ("fiber_offset", (0.0, 0.0))
+    assert not [c for c in g.calls[:i] if c[0] == "fiber_offset" and c[1] != (0.0, 0.0)]
+    assert [x for x in r if x["event"] == "roi_restored"]
+
+
+async def test_a_hunt_inside_the_guide_window_leaves_it_alone(tmp_path):
+    g = fs.FakeGuider()
+    g.roi = 256
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "24"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    assert not [c for c in g.calls if c[0] == "roi_size"]
+
+
+class _LosesStar(fs.FakeGuider):
+    """A partner whose star is lost after ``n`` status reads."""
+
+    def __init__(self, n: int) -> None:
+        super().__init__()
+        self.n = n
+
+    async def status(self):
+        self.n -= 1
+        if self.n < 0:
+            self.state = "stopped"
+        return await super().status()
+
+
+async def test_regression_20261215_a_partner_that_is_not_guiding_ends_its_sweep(tmp_path):
+    """2026-12-15: T1 lost its star at +900 um and the partner kept stepping
+    focus (its rows after that were sky). A partner not guiding ends its
+    sweep at zero offset; the hunt goes on alone."""
+    g = fs.FakeGuider()
+    p = _LosesStar(3)
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "16"]
+    args += ["--with-telescope", "T1", "--with-offsets-um", "0,300,-300"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather()), partner=p) == 0
+    r = rows(log)
+    assert len([x for x in r if x["event"] == "partner_point"]) == 3
+    [stop] = [x for x in r if x["event"] == "partner_stopped"]
+    assert stop["index"] == 3 and stop["state"] == "stopped"
+    assert stop["fiber_focus_offset"] == 0
+    assert len([x for x in r if x["event"] == "point"]) == len(fs.hunt_points(8.0, 16.0, 0.265))
+    focus = [c[1] for c in p.calls if c[0] == "focus_offset"]
+    assert focus[3:] == [0, 0]  # stopped, then the end's zero
+    assert r[-1]["event"] == "end"

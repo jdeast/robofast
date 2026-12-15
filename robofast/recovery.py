@@ -86,9 +86,11 @@ after each only to confirm (after ``MountConnect``, polled for at most
 
 After each rung the device must answer (``verify``: a read of a member,
 within ``verify_timeout``) or the next rung is tried. A PWI telescope must
-also be usable: ``Status`` shows it connected with both axes enabled and,
+also be usable: ``Status`` shows it connected with both axes enabled,
 if its steps include ``home``, homed (a mount that answers but is not homed
-fails the rung at once, so ``home`` comes next). Every rung is bounded
+fails the rung at once, so ``home`` comes next), and no ``clock_error``
+(PWI's own clock wrong, its RA/Dec slews refused: MINERVA T1 2026-12-15;
+``reconnect`` cannot fix it, the ``restart`` rung's PWI restart does). Every rung is bounded
 (``step_timeout``; ``home``: ``home_timeout``) and alarmed (the sequencer's
 :meth:`alarm`). A rung that
 worked is remembered: if the same device fails again within
@@ -745,7 +747,8 @@ class RecoveryLadder:
 
     async def _usable(self, probe, call, *, need_homed: bool) -> None:
         """Raise :class:`NotUsable` unless the PWI server's ``Status`` shows
-        the mount connected, both axes enabled and (``need_homed``) homed."""
+        the mount connected, both axes enabled, (``need_homed``) homed and
+        no ``clock_error`` (PWI's own clock wrong)."""
         st = await self._status(probe, call)
         if st is None:
             return
@@ -757,6 +760,11 @@ class RecoveryLadder:
             raise NotUsable(f"the {' and '.join(off)} axis is disabled")
         if need_homed and st.get("homed") is not True:
             raise NotUsable("the mount is not homed")
+        if st.get("clock_error"):
+            # PWI's own clock is wrong (its RA/Dec gotos point elsewhere; the
+            # server refuses them): only a PWI restart (``restart``, or a
+            # power cycle with ``requires_pwi_stop``) sets it right.
+            raise NotUsable(str(st["clock_error"]))
 
     def _mount_policy(self, kind: str) -> DevicePolicy:
         """The policy whose mount waits apply: ``kind``'s, or the

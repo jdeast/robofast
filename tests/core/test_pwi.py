@@ -1790,3 +1790,187 @@ def test_ota_status_reads_temperatures_and_fans_and_drops_no_sensor():
         "fans_on": True,
     }
     assert ota_status({})["fans_on"] is None
+
+
+# -- PWI's own clock (pwi_clock_tolerance) ---------------------------------------------------
+
+#: 2**32 ms in days: how far behind MINERVA T1's PWI2 clock ran (night 2026-12-14/15).
+TICK_WRAP_DAYS = 2**32 / 86_400_000.0
+
+
+def _radec_gotos(sim) -> list[str]:
+    """The RA/Dec gotos PWI received (PWI2 ``move`` with ``ra2000``; PWI4
+    ``goto_ra_dec_j2000``)."""
+    return [c for c in sim.model.commands if "ra2000=" in c or "goto_ra_dec" in c]
+
+
+def _true_target() -> tuple[float, float]:
+    """An RA/Dec 1 h west of the meridian by the true (host) clock, at Dec 20."""
+    from robofast.devices.tcsgo_sim import lst_hours
+
+    return (lst_hours(SIM_LONGITUDE) - 1.0) % 24, 20.0
+
+
+def _clock_errors(caplog) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == "ERROR" and "PWI's clock is wrong" in r.getMessage()
+    ]
+
+
+def test_julian_date_is_parsed_from_both_backends():
+    from robofast.devices.pwi_sim import CDK700Model, pwi4_status
+
+    m = CDK700Model()
+    now = time.time() / 86400.0 + 2440587.5
+    for st in (parse_pwi4_status(pwi4_status(m)), parse_pwi2_status(pwi2_status(m))):
+        assert st.julian_date == pytest.approx(now, abs=1e-4)
+        assert st.lst_hours is not None
+    m.clock_offset_days = -TICK_WRAP_DAYS
+    st = parse_pwi2_status(pwi2_status(m))
+    assert st.julian_date == pytest.approx(now - TICK_WRAP_DAYS, abs=1e-4)
+    # No Julian date reported: None, never a made-up one.
+    text = pwi2_status(m)
+    start, end = text.index("<jd>"), text.index("</jd>") + len("</jd>")
+    assert parse_pwi2_status(text[:start] + text[end:]).julian_date is None
+    lines = [x for x in pwi4_status(m).split("\n") if not x.startswith("mount.julian_date=")]
+    assert parse_pwi4_status("\n".join(lines)).julian_date is None
+
+
+def test_clock_fault_message_and_tolerance_config():
+    from robofast.devices.pwi_server import clock_fault
+
+    # The night's own numbers: PWI2 JD 2461339.88, the true JD 2461389.59.
+    why = clock_fault(2461339.88, 2461389.59, 60.0)
+    assert why is not None
+    assert "JD 2461339.88000" in why and "JD 2461389.59000" in why
+    assert "-49.7100 d" in why and "behind" in why and "2**32 ms" in why
+    assert "+3.69 h" in why  # the LST error: +3h41m
+    assert clock_fault(2461389.59 + 30 / 86400, 2461389.59, 60.0) is None
+    assert "2**32" not in (clock_fault(2461389.59 + 1.0, 2461389.59, 60.0) or "2**32")
+    with pytest.raises(ValueError, match="pwi_clock_tolerance"):
+        config(1, "pwi2", pwi_clock_tolerance=0)
+    assert config(1, "pwi2").pwi_clock_tolerance == 60.0
+    assert config(1, "pwi2", pwi_clock_tolerance=None).pwi_clock_tolerance is None
+
+
+async def test_regression_20261215_a_pwi2_clock_2_32_ms_behind_refuses_radec_slews(
+    make, caplog
+):
+    """MINERVA T1, night 2026-12-14/15: PWI2's own status reported JD
+    2461339.88 while the true JD was 2461389.59 -- exactly 2**32 ms
+    (49.7103 d) behind, a 32-bit millisecond counter wrapping inside PWI2 --
+    while the Windows clock was right. PWI2's LST was 3h41m off, and an
+    RA/Dec goto put the mount at alt 24 az 276 instead of on its target. A
+    PWI2 restart fixed it. The server now compares PWI's Julian date with
+    its own clock, logs the fault once, reports it in Status and refuses
+    RA/Dec slews instead of sending them."""
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    sim, server = make("pwi2")
+    sim.model.clock_offset_days = -TICK_WRAP_DAYS
+    tel = await device(server)
+    await tel.set("Tracking", True, timeout=T)
+    ra, dec = _true_target()
+    with pytest.raises(InvalidOperationException, match="PWI's clock is wrong") as exc:
+        await tel.call("SlewToCoordinatesAsync", ra, dec, timeout=T)
+    assert "2**32 ms" in str(exc.value) and "behind" in str(exc.value)
+    await tel.set("TargetRightAscension", ra, timeout=T)
+    await tel.set("TargetDeclination", dec, timeout=T)
+    with pytest.raises(InvalidOperationException, match="PWI's clock is wrong"):
+        await tel.put("SlewToTargetAsync", timeout=T)
+    assert _radec_gotos(sim) == []
+    status = json.loads(await tel.call("Action", "Status", "", timeout=T))
+    assert "PWI's clock is wrong" in status["clock_error"]
+    assert status["clock_offset_s"] == pytest.approx(-(2**32) / 1000.0, abs=5.0)
+    assert status["pwi"]["julian_date"] == pytest.approx(
+        time.time() / 86400.0 + 2440587.5 - TICK_WRAP_DAYS, abs=1e-3
+    )
+    # Logged once, not on every read (the limit watch reads every 0.1 s).
+    await asyncio.sleep(1.0)
+    assert len(_clock_errors(caplog)) == 1
+    await tel.aclose()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_pwi_clock_right_allows_radec_slews(make, caplog, backend):
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    sim, server = make(backend)
+    tel = await device(server)
+    await tel.set("Tracking", True, timeout=T)
+    await tel.call("SlewToCoordinatesAsync", *_true_target(), timeout=T)
+    assert len(_radec_gotos(sim)) == 1
+    await until(lambda: _not(tel.get("Slewing", timeout=T)), timeout=30, what="slew end")
+    status = json.loads(await tel.call("Action", "Status", "", timeout=T))
+    assert status["clock_error"] is None
+    assert abs(status["clock_offset_s"]) < 5.0
+    assert _clock_errors(caplog) == []
+    await tel.aclose()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_pwi_clock_fault_clears_once_the_clock_is_right(make, caplog, backend):
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    sim, server = make(backend)
+    sim.model.clock_offset_days = -TICK_WRAP_DAYS
+    tel = await device(server)
+    await tel.set("Tracking", True, timeout=T)
+    with pytest.raises(InvalidOperationException, match="PWI's clock is wrong"):
+        await tel.call("SlewToCoordinatesAsync", *_true_target(), timeout=T)
+    sim.model.clock_offset_days = 0.0  # PWI restarted (its clock right again)
+
+    async def cleared() -> bool:
+        st = json.loads(await tel.call("Action", "Status", "", timeout=T))
+        return st["clock_error"] is None
+
+    await until(cleared, what="clock fault cleared")
+    await tel.call("SlewToCoordinatesAsync", *_true_target(), timeout=T)
+    assert len(_radec_gotos(sim)) == 1
+    msgs = [r.getMessage() for r in caplog.records]
+    assert sum("PWI's clock is right again" in m for m in msgs) == 1
+    assert len(_clock_errors(caplog)) == 1
+    await tel.aclose()
+
+
+async def test_pwi_status_without_a_julian_date_raises_no_clock_fault(make, caplog):
+    """A PWI whose status carries no Julian date: nothing to compare, no
+    false alarm (PWI's clock wrong or not)."""
+    caplog.set_level("INFO", logger="robofast.devices.pwi_server")
+    sim, server = make("pwi2")
+    mount = server.mount
+    real = mount.pwi.status
+
+    async def status():
+        st = await real()
+        raw = {k: v for k, v in st.raw.items() if k != "status.jd"}
+        return dataclasses.replace(st, julian_date=None, raw=raw)
+
+    mount.pwi.status = status
+    sim.model.clock_offset_days = -TICK_WRAP_DAYS
+    tel = await device(server)
+    await tel.set("Tracking", True, timeout=T)
+    lst = await tel.get("SiderealTime", timeout=T)  # PWI's own (wrong) LST
+    await tel.call("SlewToCoordinatesAsync", (lst - 1.0) % 24, 20.0, timeout=T)
+    assert len(_radec_gotos(sim)) == 1
+    status_ = json.loads(await tel.call("Action", "Status", "", timeout=T))
+    assert status_["clock_error"] is None
+    assert _clock_errors(caplog) == []
+    await tel.aclose()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_park_and_altaz_slews_work_under_a_pwi_clock_fault(make, backend):
+    """Park is how the mount is made safe: a clock fault refuses RA/Dec
+    slews only."""
+    sim, server = make(backend)
+    sim.model.clock_offset_days = -TICK_WRAP_DAYS
+    tel = await device(server)
+    await tel.put("SlewToAltAzAsync", Altitude=50.0, Azimuth=150.0, timeout=T)
+    await until(lambda: _not(tel.get("Slewing", timeout=T)), timeout=30, what="alt/az slew")
+    assert abs(await tel.get("Altitude", timeout=T) - 50.0) < 0.1
+    await tel.call("Park", timeout=T)
+    await until(lambda: tel.get("AtPark", timeout=T), timeout=30, what="parked")
+    status = json.loads(await tel.call("Action", "Status", "", timeout=T))
+    assert "PWI's clock is wrong" in status["clock_error"]
+    assert _radec_gotos(sim) == []
+    await tel.aclose()

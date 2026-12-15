@@ -54,8 +54,13 @@ The model, from the legacy driver's use of PWI (``docs/pwi.md``):
   (MINERVA T2, 2026-11-09): disconnected and disabled, and ``connect`` is
   ignored -- also after a PWI restart -- until the next power cycle;
   :meth:`CDK700Model.pwi_restart`: PWI itself restarts (disconnected,
-  disabled, not homed, ``Default_Mount_Model.PXP`` loaded; ``--restarted``
-  starts a simulator in that state).
+  disabled, not homed, ``Default_Mount_Model.PXP`` loaded, its clock right;
+  ``--restarted`` starts a simulator in that state).
+* :attr:`CDK700Model.clock_offset_days` (``--clock-offset-days``): PWI's own
+  clock off the PC's by that much. Its Julian date (PWI4
+  ``mount.julian_date``, PWI2 ``status.jd``) and sidereal time follow it, and
+  so does where an RA/Dec goto points (MINERVA T1, night 2026-12-14/15: PWI2
+  2**32 ms behind, its LST 3h41m off, a goto 90 deg from its target).
 * PWI2 ``device=mount&cmd=setmodel&filename=F`` loads pointing model ``F``
   (reported as ``mount.pointing_model``; PWI4's ``mount.model.filename``),
   after ``model_delay`` s (default 0; MINERVA's T2 took over 3 s; None:
@@ -273,6 +278,12 @@ class CDK700Model:
         self._model_pending: tuple[str, float] | None = None
         self.ignored: list[str] = []
         self.commands: list[str] = []
+        #: PWI's own clock runs this many days off the PC's (MINERVA T1,
+        #: night 2026-12-14/15: PWI2 reported a Julian date 2**32 ms, 49.71
+        #: d, behind while Windows' clock was right): its reported JD and
+        #: sidereal time, and so the RA/Dec of its gotos, follow it. A PWI
+        #: restart (:meth:`pwi_restart`) sets it right.
+        self.clock_offset_days = 0.0
         self._t = time.monotonic()
 
     # -- geometry ------------------------------------------------------------------
@@ -293,8 +304,16 @@ class CDK700Model:
         """The mechanical angle of ``az`` nearest the current one (tracking)."""
         return self.mech + (az - self.mech + 180.0) % 360.0 - 180.0
 
+    def pwi_time(self) -> float:
+        """PWI's own idea of now (unix s): the PC's clock plus
+        :attr:`clock_offset_days`."""
+        return time.time() + self.clock_offset_days * 86400.0
+
+    def julian_date(self) -> float:
+        return self.pwi_time() / 86400.0 + 2440587.5
+
     def lst(self) -> float:
-        return lst_hours(self.lon)
+        return lst_hours(self.lon, self.pwi_time())
 
     def radec_now(self) -> tuple[float, float]:
         ha, dec = altaz_to_hadec(self.alt, self.az, self.lat)
@@ -547,6 +566,7 @@ class CDK700Model:
         self.enabled = [False, False]
         self.axes_homed = [False, False]
         self.model_file = model_file
+        self.clock_offset_days = 0.0
 
     def m3_goto(self, port: int) -> None:
         if self.m3_drops > 0:
@@ -598,6 +618,7 @@ class CDK700Model:
                 "ignored": list(self.ignored),
                 "commands": list(self.commands),
                 "model_file": self.model_file,
+                "clock_offset_days": self.clock_offset_days,
             }
 
 
@@ -623,7 +644,7 @@ def pwi4_status(m: CDK700Model) -> str:
         ("site.longitude_degs", repr(m.lon)),
         ("site.lmst_hours", repr(m.lst())),
         ("mount.is_connected", _b4(m.connected)),
-        ("mount.julian_date", repr(time.time() / 86400.0 + 2440587.5)),
+        ("mount.julian_date", repr(m.julian_date())),
         ("mount.ra_apparent_hours", repr(ra)),
         ("mount.dec_apparent_degs", repr(dec)),
         ("mount.ra_j2000_hours", repr(ra)),
@@ -812,7 +833,7 @@ def pwi2_status(m: CDK700Model) -> str:
         "<status>"
         + el("utc", time.strftime("%H:%M:%S", time.gmtime()))
         + el("lst", _sexa(m.lst(), hours=True, places=3))
-        + el("jd", f"{time.time() / 86400.0 + 2440587.5:.7f}")
+        + el("jd", f"{m.julian_date():.7f}")
         + "</status>",
         dev("focuser", m.focusers[sel], "Micron"),
         dev("focuser1", m.focusers[1], "Micron"),
@@ -1096,6 +1117,12 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="start as PWI does after a restart: not connected, not homed, default model",
     )
+    ap.add_argument(
+        "--clock-offset-days",
+        type=float,
+        default=0.0,
+        help="PWI's own clock off the PC's (days; 2**32 ms = 49.7102696 d)",
+    )
     args = ap.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -1120,6 +1147,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     if args.restarted:
         sim.model.pwi_restart(args.model_file or "Default_Mount_Model.PXP")
+    sim.model.clock_offset_days = args.clock_offset_days
     sim.start()
     print(f"{args.api} simulator on {sim.address}", flush=True)
     try:

@@ -31,7 +31,8 @@ This client
   something is sent once.
 * :meth:`PWIClient.status` returns a :class:`PWIStatus`, the same typed
   status for both backends (``None`` where a backend does not report a
-  value; never a made-up number).
+  value; never a made-up number), including PWI's own sidereal time
+  (``lst_hours``) and Julian date (``julian_date``).
 * The address must pass :func:`robofast.hwgate.check_endpoint` (the
   server and the jog tool do that); the constructor takes the IP literal
   and, without the hardware gate, a :class:`~robofast.hwgate.SimulatorGuard`
@@ -137,6 +138,10 @@ class PWIStatus:
     #: azimuth at the mechanical angle in [min, min + 360)).
     az_mech_deg: float | None = None
     az_wrap_min: float | None = None
+    #: PWI's own Julian date (PWI4 ``mount.julian_date``; PWI2 ``status.jd``):
+    #: the time PWI computes its sidereal time and RA/Dec gotos from, which
+    #: can be wrong while the PC's clock is right (the PWI server checks it).
+    julian_date: float | None = None
     raw: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
@@ -235,6 +240,7 @@ def parse_pwi4_status(text: str) -> PWIStatus:
         pointing_model=raw.get("mount.model.filename") or None,
         az_mech_deg=_f(raw.get("mount.axis0.position_degs")),
         az_wrap_min=_f(raw.get("mount.axis0_wrap_range_min_degs")),
+        julian_date=_f(raw.get("mount.julian_date")),
         raw=raw,
     )
 
@@ -326,6 +332,7 @@ def parse_pwi2_status(text: str) -> PWIStatus:
         rotator_mech_deg=_f(raw.get(f"{rot}.position")) if port else None,
         rotator_moving=_b(raw.get(f"{rot}.moving")) if f"{rot}.moving" in raw else None,
         pointing_model=raw.get("mount.pointing_model") or None,
+        julian_date=_f(raw.get("status.jd")),
         raw=raw,
     )
 

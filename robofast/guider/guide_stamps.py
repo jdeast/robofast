@@ -279,18 +279,26 @@ class GuideStamps:
             return True
         rows = list(self.pending)
         done: list[str] = []
+        work = asyncio.ensure_future(asyncio.to_thread(self._write, rows, done))
+        ok = False
         try:
-            await asyncio.to_thread(self._write, rows, done)
+            await asyncio.shield(work)
             ok = True
+        except asyncio.CancelledError:
+            # The thread cannot be stopped: let it finish, so what it wrote is
+            # counted and taken off pending. Otherwise stop()'s last flush
+            # wrote the same stamps again under new numbers (duplicates).
+            await asyncio.wait({work})
+            raise
         except Exception as exc:
             self.failures += 1
             self.last_error = f"{type(exc).__name__}: {exc}"
             log.warning("guide stamps %s: %s", self.config.dir, self.last_error)
-            ok = False
-        del self.pending[: len(done)]
-        self.written += len(done)
-        if done:
-            self.last_file = done[-1]
+        finally:
+            del self.pending[: len(done)]
+            self.written += len(done)
+            if done:
+                self.last_file = done[-1]
         if ok:
             self.last_error = None
         return ok

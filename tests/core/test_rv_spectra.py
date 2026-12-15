@@ -672,9 +672,7 @@ async def test_a_spectrum_does_not_expose_while_every_telescope_restarts_its_gui
     for g in rig.guiders:
         g.start_delay = 30.0  # the acquisitions take long (clouds)
         g.fail = "star lost 4 times"
-    await wait_until(
-        lambda: rig.spec.jobs[1]["state"] == "aborted", 5, what="exposure aborted"
-    )
+    await wait_until(lambda: rig.spec.jobs[1]["state"] == "aborted", 5, what="exposure aborted")
     assert {e.detail["telescope"] for e in events(rig, "guide_lost")} == {"t1", "t2"}
     assert not events(rig, "guide_restarted")
 

@@ -291,7 +291,8 @@ re-acquisition; the spectrum's record counts the restarts in
 frame starts while every telescope of the feed is restarting, and an
 exposure whose every telescope has dropped out or is restarting is
 stopped (kept past ``spectrum_keep_after``) or aborted, as when the whole
-feed drops out -- a spectrum never exposes on nobody's guiding. Only ``guide_restarts`` failed restarts in a row
+feed drops out -- a spectrum never exposes on nobody's guiding. Only
+``guide_restarts`` failed restarts in a row
 (a restart that guides for less than ``guide_restart_hold`` before the
 guider gives up again counts as failed) make it the telescope's error
 (it drops out of the spectrum, is made safe and backs off, as before);

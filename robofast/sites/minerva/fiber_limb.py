@@ -869,7 +869,10 @@ class LimbHunt(fs.Sweep):
             floor = a.light_adu
             self.write({"event": "mask", "frame": a.mask_frame, "masked": float(mask.mean())})
         if a.trace_frame:
-            on = fs.trace_mask(await fetch(a.trace_frame))
+            if a.trace_offset is not None:
+                on = pair_trace(await fetch(a.trace_frame), a.trace_offset)
+            else:
+                on = fs.trace_mask(await fetch(a.trace_frame))
             mask = ~on if mask is None else (mask | ~on)
             floor = a.light_adu
             self.write(
@@ -1312,6 +1315,12 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     g.add_argument(
         "--mount-name", help="limb: the telescope as the sequencer names it (default: lower case)"
     )
+    g.add_argument(
+        "--trace-offset",
+        type=float,
+        help="limb: the --trace-frame is lit through this fiber and one other, whose "
+        "traces lie this many raw rows away (theirs minus this one's: T1 -15, T2 +15)",
+    )
     g.add_argument("--operator", default="fiber_sweep", help="limb: who sends the slews")
     g.add_argument(
         "--object", help="limb: the spectra's OBJECT (and file name; default fibhunt-<telescope>)"
@@ -1380,7 +1389,7 @@ async def amain(a: argparse.Namespace, fakes: tuple[Any, ...] | None = None) -> 
         hunt = LimbHunt(a, guider, spec, weather, mount, ephem)
         hunt.use_clock(clock)
         if a.frame_command:
-            hunt.fetch = spec.fake_frame
+            hunt.fetch = fake_fetch(a, spec)
         return await hunt.run()
     if a.dry_run:
         return await dry_run(a, site)
@@ -1398,6 +1407,37 @@ async def amain(a: argparse.Namespace, fakes: tuple[Any, ...] | None = None) -> 
         )
     hunt = LimbHunt(a, guider, spec, fs.Weather(a.weather), mount, MoonEphemeris(site))
     return await hunt.run()
+
+
+def pair_trace(img: np.ndarray, offset_px: float, block: int = fs.BIN) -> np.ndarray:
+    """The traces of one fiber in a binned frame lit through two (no frame
+    of it alone: T1 and T2, n20261212.HD177329.0003): its trace bins are
+    those with the other fiber's trace ``offset_px`` raw rows away (the
+    other's row minus this one's, e.g. T1 at 968, T2 at 953: -15 for T1,
+    +15 for T2), within a bin; then grown by a bin, as
+    :func:`~robofast.sites.minerva.fiber_sweep.trace_mask`."""
+    on = fs.trace_mask(img, grow=0)
+    d = round(offset_px / block)
+    if d == 0:
+        raise ValueError("trace offset under a bin: the traces cannot be told apart")
+    partner = np.zeros_like(on)
+    for k in (d - 1, d, d + 1):
+        if k:
+            partner |= shift(on, -k, 0, False)  # partner[r] = on[r + k]
+    keep = on & partner & ~shift(on, d, 0, False)  # not itself the other's
+    return dilate(keep, 1)
+
+
+def fake_fetch(a: argparse.Namespace, spec: Any) -> Any:
+    """The fake spectrograph's frames, the real ``--trace-frame`` and
+    ``--mask-frame`` names standing for its own (they are not its jobs:
+    2026-12-15, a dry run with a real trace frame's name crashed)."""
+    names = {a.trace_frame: "trace", a.mask_frame: "mask"}
+
+    async def fetch(file: str) -> np.ndarray:
+        return await spec.fake_frame(names.get(file, file) if file else file)
+
+    return fetch
 
 
 async def dry_run(a: argparse.Namespace, site: tuple[float, ...]) -> int:
@@ -1428,11 +1468,8 @@ async def dry_run(a: argparse.Namespace, site: tuple[float, ...]) -> int:
         FakeMount(sky), ephem,
     )  # fmt: skip
     hunt.use_clock(clock)
-    if a.frame_command:
-        hunt.fetch = hunt.spec.fake_frame
-    else:
-        a.frame_command = "dry-run"
-        hunt.fetch = hunt.spec.fake_frame
+    a.frame_command = a.frame_command or "dry-run"
+    hunt.fetch = fake_fetch(a, hunt.spec)
     code = await hunt.run()
     print(f"rehearsal (fakes, hidden fiber at {fib}): exit {code}; log {a.log}")
     return code

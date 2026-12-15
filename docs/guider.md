@@ -226,12 +226,29 @@ With a sky PA configured, the result also reports
    pixel space, so a mirrored field's parity is untouched). Each
    acquisition combines its moves, weighting each by its size squared,
    into one estimate `theta_deg` with a sigma (the larger of the formal
-   error, from `rotation_jitter_px` centroid jitter, and the scatter).
+   error, noise / sqrt(sum of the moves' sizes squared), and the scatter).
    Only a move of at least `rotation_min_motion` pixels counts, a frame
    with no star breaks the pairing, and a scale outside
    `rotation_scale_range` is rejected (probably another star). With a
    live sky PA, the pixel-space theta is the sky PA's error, so the
    measured `rotator_offset` is the configured one + theta.
+
+   **Shake gate** (JDE 2026-12-15: T4 shook 10-20 px rms in gusts and its
+   short reacquisition moves read as a ~65 deg rotator error). A move of
+   `|p|` pixels against a star that wanders `noise` pixels rms from frame
+   to frame measures the angle to about noise/|p| radians. The noise is
+   the largest of `rotation_jitter_px` (1.5, the floor), the star's
+   scatter on the guide frames of the last `rotation_noise_age` (600) s,
+   and, from three moves on, the moves' own fit residual. With no recent
+   guide frames, an acquisition that claims a significant rotation first
+   takes `rotation_noise_frames` (3) more frames without moving,
+   `coarse_settle` apart, and measures the scatter on them (0: never). A move shorter than
+   `rotation_noise_ratio` (5) times the noise, worse than +-11.5 deg, is
+   excluded: logged and recorded, but it raises no `skypa_mismatch`,
+   counts toward no `rotator_drift` and triggers no rescue. An acquisition
+   whose moves are all excluded is recorded with `excluded: true` and
+   leaves the evidence run (and a pending post-home check) as it was.
+   Each record carries `noise_px`, `noise_source` and `excluded_moves`.
 
    The estimate is measured, logged and recorded, never applied by
    default. Every acquisition's log line says it ("sky PA check");
@@ -244,9 +261,9 @@ With a sky PA configured, the result also reports
    `ACQPAMIS` (significant). The recovery ladder is unchanged.
 
    **Rescue** (`rotation_learn`, on by default): only when the current
-   acquisition is visibly failing (a move left more than
-   `rotation_rescue_ratio` of the distance, or went the wrong way) is the
-   estimate applied, to the rest of that acquisition and to its mount
+   acquisition is visibly failing (a move that passed the shake gate left
+   more than `rotation_rescue_ratio` of the distance, or went the wrong
+   way) and the estimate is significant is the estimate applied, to the rest of that acquisition and to its mount
    guiding (alarm `rotation_rescue`). It is dropped when the next
    acquisition begins.
    Regression (onsky 2026-12-11): T4's rotator drifted ~8 deg/h from its
@@ -319,7 +336,12 @@ With a sky PA configured, the result also reports
 4. **Lost**: no valid star for `lost_frames` frames, flux below
    `lost_flux_fraction` of its running mean, or the star leaving the window
    -> state `lost`, alarm `star_lost`, back to step 2; after
-   `max_reacquire` attempts, `failed`.
+   `max_reacquire` failures in a row (losses and acquisitions that find
+   no star), `failed`. A star guided for `reacquire_reset` s (default 60)
+   before it is lost starts the count afresh, so the limit is on
+   consecutive failures, not on losses over the night (MINERVA
+   2026-12-15: T4 failed on its fourth loss of the night, each of the
+   first three reacquired and guided for up to 35 min).
 
 ### Fiber flux for the spectrograph
 

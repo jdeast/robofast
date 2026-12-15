@@ -267,3 +267,50 @@ async def test_a_far_pointing_error_is_searched_out_before_the_hunt(tmp_path):
     assert "searching" in steps[1]["why"] and steps[1]["fau"][0]["kind"] == "limb"
     end = [x for x in rows(log) if x["event"] in ("found", "estimate")][-1]
     assert code == 0 and math.hypot(end["x"] - hidden[0], end["y"] - hidden[1]) <= 3.0
+
+
+def test_regression_20261215_the_documented_dry_run_runs(tmp_path, capsys):
+    # The dry run with the real arguments, as documented: the trace frame's
+    # name (not a job of the fake spectrograph) crashed its fake fetch.
+    log = tmp_path / "limb_T4.jsonl"
+    code = fs.main(
+        ["limb", "--telescope", "T4", "--mount-name", "t4",
+         "--control-dir", str(tmp_path / "control"), "--guider", "http://127.0.0.1:8144",
+         "--kiwispec", "http://127.0.0.1:8130", "--weather", "127.0.0.1:11111",
+         "--frame-command", "kiwiframe.sh {file}",
+         "--trace-frame", "n20261214.daysky_T4_test2.0048.fits", "--light-adu", "5",
+         "--exptime", "2", "--max-steps", "20", "--log", str(log),
+         "--dry-run", "--at", "2026-12-16T01:00:00"]
+    )  # fmt: skip
+    out = capsys.readouterr().out
+    assert "first placement" in out and code in (0, 4)
+    r = rows(log)
+    assert any(x.get("trace_frame") == "n20261214.daysky_T4_test2.0048.fits" for x in r)
+    assert any(x["event"] in ("found", "estimate") for x in r)
+    assert not (tmp_path / "control").exists()  # nothing was sent
+
+
+def test_a_trace_frame_lit_through_two_fibers_gives_one_fibers_traces():
+    # T1 and T2 have no daylight frame of their own: a frame lit through
+    # both (T2's traces 15 raw rows above T1's, n20261212.HD177329.0003)
+    # gives either with --trace-offset.
+    rng = np.random.default_rng(3)
+    img = 512.0 + rng.normal(0.0, 1.0, (200, 120))
+    t2_rows, t1_rows = np.arange(10, 190, 19), np.arange(10, 190, 19) + 4
+    img[t2_rows, 5:115] += 800.0
+    img[t1_rows, 5:115] += 300.0
+    t1 = fl.pair_trace(img, -15.0)
+    t2 = fl.pair_trace(img, +15.0)
+    assert t1[t1_rows, 60].all() and not t1[t2_rows, 60].any()
+    assert t2[t2_rows, 60].all() and not t2[t1_rows, 60].any()
+    # The light counted on T1's traces is T1's alone.
+    lit_t1 = img.copy()
+    lit_t1[t1_rows, 5:115] += 50.0
+    assert fs.excess(lit_t1, mask=~t1, floor=5.0) > 0.9 * 50.0 * 16 * 110 * len(t1_rows)
+    # T2 observing meanwhile: its light is not counted on T1's traces.
+    t2_only = 512.0 + rng.normal(0.0, 1.0, img.shape)
+    t2_only[t2_rows, 5:115] += 800.0
+    assert fs.excess(t2_only, mask=~t1, floor=5.0) == 0.0
+    assert fs.excess(t2_only, mask=~t2, floor=5.0) > 1.0e6
+    with pytest.raises(ValueError):
+        fl.pair_trace(img, 1.0)

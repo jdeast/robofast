@@ -384,7 +384,10 @@ observing night"), and resets the next night.
 reach `guiding` within its acquisition timeout; each exposure first checks
 that the guider has not failed; the observation's end stops it. Cleanup
 and a telescope's error path stop the guider *before* aborting the slew
-and parking. A guider failure is that telescope's ordinary error. The
+and parking. A guider that gives up mid-observation is started again on
+the same target (`guide_restarted`); only `guide_restarts` (3) failed
+restarts in a row make it that telescope's ordinary error (sequencer
+module doc, "Guiding lost"). The
 guider is a separate service reached over HTTP (section 3.1,
 `docs/guider.md`); per telescope, `guider` in the enclosure config. A
 configuration with `guiding_config.extra_params.guide: "offset"` is

@@ -409,3 +409,133 @@ async def test_a_mount_calibration_jogs_large_by_default(tmp_path):
             np.testing.assert_allclose(cal.m, world.mount_matrix, rtol=0.05, atol=0.05)
     finally:
         await svc.stop()
+
+
+# -- wind shake (JDE 2026-12-15) ------------------------------------------------------
+
+#: T4 on n20261214: 9-23 mph gusts shook the star 6-17 px rms between 3 s
+#: guide frames, and reacquisitions after a lost star moved it 50-90 px.
+#: Here ~20 px rms (14 px an axis), slow enough to survive 3-5 s exposures.
+SHAKE = {"rms": 14.0, "knee": 0.1, "duration": 512.0, "dt": 0.02}
+T4_TIMING = {"exposure": 3.0, "acq_exposure": 5.0, "coarse_settle": 3.0, "capture_radius": 30.0}
+#: Three acquisitions: 130, 92 and 75 px from the fiber.
+SHAKE_STARS = (STAR, (250.0, 300.0), (380.0, 285.0))
+
+
+async def _windy_night(error_deg: float, shake: dict, config=None, seed: int = 4):
+    from robofast.guider.sim import Jitter
+
+    clock = VirtualClock()
+    g, world = _rig(clock, error_deg=error_deg, config={**T4_TIMING, **(config or {})})
+    g.camera.readout = 2.0
+    world.jitter = Jitter(seed=seed, **shake)
+    states = []
+    for star in SHAKE_STARS:
+        world.star = star
+        g.start()
+        states.append(await g.wait_state(("guiding", "failed"), 600))
+        if g.state == "guiding":
+            await clock.sleep(60.0)  # guide frames: the shake the next one is measured against
+        await g.stop()
+    return g, states
+
+
+ROTATION_ALARMS = {"skypa_mismatch", "rotator_drift", "rotation_rescue"}
+
+
+async def test_regression_20261215_wind_shake_does_not_raise_a_rotator_drift_alarm():
+    """T4, n20261214: the rotator was right where it said (or not: the
+    shake could not tell), yet three short reacquisitions in 20 px shake
+    read +62 to +70 deg, rescued with it and raised ``rotator_drift``. Each
+    move is now weighed against the star's shake: the guide frames before it,
+    or repeated frames when there are none."""
+    g, _ = await _windy_night(0.0, SHAKE)
+    assert not ROTATION_ALARMS & set(_kinds(g)), [(a.kind, a.message) for a in g.alarms]
+    recs = list(g.rotation.records)
+    assert len(recs) == 3 and g.rotation.evidence is None
+    # The shake was measured, not assumed: repeated frames on the first,
+    # the guide frames before it on the others.
+    assert recs[0]["noise_source"].endswith("repeated frames") and recs[0]["noise_px"] > 8.0
+    assert all(r["noise_source"] in ("guide frames", "move fit") for r in recs[1:])
+    assert all(r["noise_px"] > 8.0 for r in recs[1:])
+    # and the quoted sigma is the shake's (~noise / move), not 1.5 px seeing.
+    assert all(r["sigma_deg"] > 2.0 for r in recs)
+    # The same night without the gate (master's rule: 1.5 px seeing, every
+    # move counts) cried wolf.
+    g0, _ = await _windy_night(
+        0.0,
+        SHAKE,
+        {"rotation_noise_ratio": 0.0, "rotation_noise_frames": 0, "rotation_noise_age": 0.0},
+    )
+    assert ROTATION_ALARMS & set(_kinds(g0))
+
+
+async def test_a_real_65_deg_rotator_error_is_still_detected_and_rescued():
+    """The gate must not hide a real rotator error: 65 deg (T4's reading of
+    n20261214) on a steady night is rescued on every acquisition and is
+    evidence for a rotator home."""
+    g, states = await _windy_night(65.0, {"rms": 0.5})
+    assert states == ["guiding"] * 3
+    kinds = set(_kinds(g))
+    assert {"rotation_rescue", "skypa_mismatch", "rotator_drift"} <= kinds
+    ev = g.rotation_status()["evidence"]
+    assert ev is not None and abs(abs(ev["theta_deg"]) - 65.0) < 3.0
+    assert all(not r["excluded"] and r["excluded_moves"] == 0 for r in g.rotation.records)
+
+
+async def test_a_real_65_deg_error_shows_through_the_shake_on_long_moves():
+    """130 px moves in 20 px shake measure the angle to ~9 deg: a 65 deg
+    error is still evidence for a home."""
+    g, _ = await _windy_night(65.0, SHAKE, seed=2)
+    assert "rotator_drift" in _kinds(g)
+    ev = g.rotation_status()["evidence"]
+    assert abs(abs(ev["theta_deg"]) - 65.0) < 10.0
+
+
+def test_regression_20261215_t4s_short_reacquisition_moves_are_excluded():
+    """The numbers of T4's 19:20 MST reacquisition (n20261214): a 70 px move
+    read +68 deg after 16 px rms shake on the guide frames before it. 70 px
+    is 4.4 times the shake (+-13 deg a move): excluded, no alarm, and the
+    evidence run is left alone."""
+    m, alarms = _monitor()
+    for _ in range(2):
+        _acq(m, 42.0)  # two significant acquisitions in a row
+    m.begin(16.0)
+    p = complex(70.4, 0.0)
+    assert not m.step(p, p * 1.2 * cmath.rect(1.0, math.radians(68.2)))
+    assert m.estimate() is None
+    assert m.maybe_rescue(1.24, True) is None
+    rec = m.end({"scope": "t4", "port": "fau", "skypa": 145.5})
+    assert rec["excluded"] and not rec["significant"] and rec["excluded_moves"] == 1
+    assert abs(rec["theta_deg"] - 68.2) < 0.1 and rec["sigma_deg"] > 10.0
+    assert rec["noise_px"] == 16.0 and rec["noise_source"] == "guide frames"
+    assert [k for k, _ in alarms].count("skypa_mismatch") == 2  # the two before only
+    assert len(m._run) == 2 and m.evidence is None
+    # The same move on a still night counts.
+    m.begin(2.0)
+    assert m.step(p, p * cmath.rect(1.0, math.radians(68.2)))
+
+
+def test_a_significant_rotation_with_unknown_noise_asks_for_repeated_frames():
+    m, _ = _monitor()
+    m.begin()
+    p = complex(130.0, 0.0)
+    m.step(p, p * cmath.rect(1.0, math.radians(12.0)))
+    assert m.needs_noise()  # 12 deg on 1.5 px seeing: significant, if the seeing is all
+    m.set_noise(25.0, "4 repeated frames")
+    assert not m.needs_noise()
+    est = m.estimate()
+    assert est is not None and est["sigma_deg"] > 10.0  # 25 px / 130 px
+    assert m.maybe_rescue(0.9, False) is None  # not significant: no rescue
+
+
+def test_three_moves_measure_their_own_noise():
+    """From three moves on, their scatter about the common rotation is a
+    noise estimate (no guide frames needed)."""
+    m, _ = _monitor()
+    m.begin()
+    for size, theta in ((300.0, 2.0), (250.0, -4.0), (200.0, 6.0)):
+        p = complex(size, 0.0)
+        m.step(p, p * cmath.rect(1.0, math.radians(theta)))
+    noise, source = m.noise()
+    assert source == "move fit" and noise > 10.0

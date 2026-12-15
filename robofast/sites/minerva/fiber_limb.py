@@ -767,6 +767,8 @@ class LimbHunt(fs.Sweep):
         self.feas: Feasible | None = None
         self.mapping: Mapping | None = None
         self.lead = float(args.lead)
+        #: The first steps' radial search (arcsec) while no limb is seen.
+        self.radial = 0.0
 
     def use_clock(self, clock: VirtualClock) -> None:
         self.sleep, self.now, self.utc = clock.sleep, clock.now, clock.utc
@@ -875,7 +877,13 @@ class LimbHunt(fs.Sweep):
         return mask, floor
 
     def first_plan(self, moon: MoonState) -> Plan:
-        return plan_cut(moon, Mapping(1.0, 1, np.zeros(2)), None, (), None, 1e9)
+        """The bright limb's midpoint on the field centre, moved out (in) by
+        ``self.radial`` arcsec after frames that were all lit (all dark)."""
+        plan = plan_cut(moon, Mapping(1.0, 1, np.zeros(2)), None, (), None, 1e9)
+        if self.radial:
+            plan.offset = plan.offset + self.radial * unit_pa(moon.bright_pa)
+            plan.why += f', searching {self.radial:+.0f}" radially (no limb seen yet)'
+        return plan
 
     async def run(self) -> int:  # type: ignore[override]
         a = self.args
@@ -975,6 +983,12 @@ class LimbHunt(fs.Sweep):
                         cons = self.feas.constraint(i, light, fr, limb, move, a.fiber_radius, extra)
                         self.feas.constraints.append(cons)
                 no_limb = 0 if any(lm.kind == "limb" for _, lm in snaps) else no_limb + 1
+                if no_limb and snaps and (self.mapping is None or not self.mapping.known):
+                    # No edge: all lit, point farther out; all dark, farther in
+                    # (2/3 of the field's short side each time).
+                    fr0, lm0 = snaps[0]
+                    step = 0.67 * min(fr0.img.shape) * fr0.b * scale
+                    self.radial += step if lm0.lit.mean() > 0.5 else -step
                 classes, levels = classify(
                     lights, a.lit_frac, a.dark_frac, a.min_contrast, a.lit_min
                 )
@@ -1035,8 +1049,8 @@ class LimbHunt(fs.Sweep):
                     }
                 )
                 done += 1
-                if no_limb >= 3 and (self.mapping is None or not self.mapping.known):
-                    raise fs.SweepStopped("no limb in the FAU field in 3 steps: check the pointing")
+                if no_limb >= 5 and (self.mapping is None or not self.mapping.known):
+                    raise fs.SweepStopped("no limb in the FAU field in 5 steps: check the pointing")
                 if (
                     est is not None
                     and done >= a.min_steps

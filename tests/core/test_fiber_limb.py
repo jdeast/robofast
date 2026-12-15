@@ -250,3 +250,19 @@ async def test_the_guider_takes_a_snapshot_only_when_not_guiding(tmp_path):
                 svc.guider._task = None
     finally:
         await svc.stop()
+
+
+async def test_a_far_pointing_error_is_searched_out_before_the_hunt(tmp_path):
+    # T4 points 900 px off along the bright limb's normal: the first FAU
+    # frame is all sky. The hunt steps in until it sees the limb, then hunts.
+    hidden = (CONFIGURED[0] + 72.0, CONFIGURED[1] - 54.0)
+    sky, fakes = rig(hidden)
+    v = sky.J @ fl.unit_pa(sky.ephem.bright_pa)
+    sky.perr = -900.0 * v / np.hypot(*v)  # the limb 900 px off, the field beyond it
+    log = tmp_path / "far.jsonl"
+    code = await fs.amain(limb_args(log, "--max-steps", "24"), limb=fakes)
+    steps = [x for x in rows(log) if x["event"] == "limb_step"]
+    assert steps[0]["fau"][0]["kind"] == "none" and steps[0]["fau"][0]["lit_fraction"] == 0.0
+    assert "searching" in steps[1]["why"] and steps[1]["fau"][0]["kind"] == "limb"
+    end = [x for x in rows(log) if x["event"] in ("found", "estimate")][-1]
+    assert code == 0 and math.hypot(end["x"] - hidden[0], end["y"] - hidden[1]) <= 3.0

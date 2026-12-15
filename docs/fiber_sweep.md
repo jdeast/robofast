@@ -215,7 +215,8 @@ sigma ~1 px: `dx` +72, `dy` -53 from the configured pixel. On the sky:
    Each step is ~1 min (mostly KiwiSpec's readout): 20 steps ~25 min.
 3. If the first `limb_step` rows show `light` barely over the dark at
    every step, lengthen `--exptime` (3 s); if their `fau` show no `limb`
-   kind, the pointing is far off (it stops after 3 such steps).
+   kind, the pointing is far off: it searches outward (all lit) or inward (all
+   dark) by 2/3 of the field a step, and stops after 5 such steps.
 4. `release` T4; put `x`, `y` in T4's guider config (`guide.target`) and
    check it with an `xy` sweep on a star.
 

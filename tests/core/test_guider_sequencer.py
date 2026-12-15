@@ -123,13 +123,80 @@ async def test_guider_failing_to_acquire_is_the_telescopes_error(make_rig):
     assert [c[0] for c in g.calls][-1] == "stop"
 
 
-async def test_guider_failing_mid_observation_is_the_telescopes_error(make_rig):
+async def test_regression_20261215_a_guider_failing_mid_observation_is_restarted_on_the_target(
+    make_rig,
+):
+    """MINERVA T4, 2026-12-15: a guider that gave up mid-observation ("star
+    lost 4 times") ended it, and the telescope backed off. JDE: "we
+    shouldn't just give up, we should restart the acquisition". The guider
+    is started again on the same target and the observation completes."""
     plan = StaticPlan([{"name": "x", "exptime": 0.1, "count": 5, "guide": True}], ["t1"])
     rig = make_rig(plan=plan, seq=dict(max_consecutive_errors=1))
+    g = rig.sequencer.units["t1"].guider = FakeGuider(rig.timeline, fail_check_after=2)
+    real_start = g.start
+
+    async def start(**params):
+        if g.checks:
+            g.fail_check_after = None  # the restart guides again
+        await real_start(**params)
+
+    g.start = start
+    await _run(rig)
+    assert plan.history == [("t1", "x", "complete", 5)]
+    assert not _events(rig, "telescope_error")
+    [lost] = _events(rig, "guide_lost")
+    assert "star lost" in lost.detail["error"]
+    [restarted] = _events(rig, "guide_restarted")
+    assert restarted.detail["target"] == "x" and restarted.detail["failures"] == 0
+    starts = [c[1] for c in g.calls if c[0] == "start"]
+    assert len(starts) == 2 and starts[0] == starts[1]  # the same target
+    # Stopped, then started again, before the third exposure.
+    assert _events(rig, "exposure_started")[1].t < restarted.t
+    assert restarted.t < _events(rig, "exposure_started")[2].t
+
+
+async def test_a_guider_that_cannot_be_restarted_is_the_telescopes_error(make_rig):
+    plan = StaticPlan([{"name": "x", "exptime": 0.1, "count": 5, "guide": True}], ["t1"])
+    rig = make_rig(plan=plan, seq=dict(max_consecutive_errors=1, guide_restarts=2))
+    g = rig.sequencer.units["t1"].guider = FakeGuider(rig.timeline, fail_check_after=2)
+    real_check = g.check
+
+    async def check():
+        try:
+            await real_check()
+        except GuiderError:
+            g.fail_start = "no star found"  # the clouds stay
+            raise
+
+    g.check = check
+    await _run(rig)
+    error = _events(rig, "telescope_error")[0].detail["error"]
+    assert "star lost" in error and "2 failed restarts in a row" in error
+    assert len(_events(rig, "guide_restart_failed")) == 2
+    assert plan.history == [("t1", "x", "failed", 2)]
+    assert not g.guiding and rig.parked()
+
+
+async def test_restarts_that_do_not_hold_still_give_up(make_rig):
+    """A restart that guides, only for its guider to give up again within
+    guide_restart_hold, counts as failed: no endless restarts."""
+    plan = StaticPlan([{"name": "x", "exptime": 0.1, "count": 8, "guide": True}], ["t1"])
+    rig = make_rig(plan=plan, seq=dict(max_consecutive_errors=1, guide_restarts=3))
+    rig.sequencer.units["t1"].guider = FakeGuider(rig.timeline, fail_check_after=2)
+    await _run(rig)
+    assert "3 failed restarts in a row" in _events(rig, "telescope_error")[0].detail["error"]
+    assert [e.detail["failures"] for e in _events(rig, "guide_restarted")] == [0, 1, 2]
+    assert plan.history == [("t1", "x", "failed", 5)]
+
+
+async def test_guide_restarts_zero_keeps_the_old_behaviour(make_rig):
+    plan = StaticPlan([{"name": "x", "exptime": 0.1, "count": 5, "guide": True}], ["t1"])
+    rig = make_rig(plan=plan, seq=dict(max_consecutive_errors=1, guide_restarts=0))
     g = rig.sequencer.units["t1"].guider = FakeGuider(rig.timeline, fail_check_after=2)
     await _run(rig)
     assert "star lost" in _events(rig, "telescope_error")[0].detail["error"]
     assert plan.history == [("t1", "x", "failed", 2)]
+    assert not _events(rig, "guide_restarted")
     assert not g.guiding and rig.parked()
 
 

@@ -36,11 +36,28 @@ failure to get back is logged as `zero_failed` and must be fixed by hand:
 while it is, for up to `--wind-wait` s (default 900), then stops (exit
 code 2). The wind is the weather server's ObservingConditions `windspeed`
 (and `windgust`, logged); unreadable counts as too windy unless
-`--allow-unknown-wind`. If the guider is not guiding within
-`--guide-wait` s (default 120) after a move, it stops.
+`--allow-unknown-wind`.
 
-What it touches: the guider's `POST /focus_offset` and `POST
-/fiber_offset` (the guider service must run a release that has them), and
+**Guiding lost**: a guider that has given up (`failed`, `stopped`,
+`idle`), or is not guiding within `--guide-wait` s (default 120) after a
+move, is started again on the same target (`POST /start`, as the
+console's `guide_start`; logged `guide_restarted` or
+`guide_restart_failed`); a focus sweep restarts at zero focus offset and
+then steps back to the point. A point whose spectrum saw the star lost or
+reacquired is redone (`point_redo`). Up to `--guide-restarts` (default 3)
+restarts and redos per point; restarts that all fail stop the sweep (exit
+code 2, at zero), and a point that keeps losing its star is logged as it
+is. A `--with-telescope` partner that is not guiding is restarted the
+same way (`partner_restarted`), up to `--guide-restarts` tries per point;
+if it does not guide, that exposure has no `partner_point`
+(`partner_not_guiding`) and it is tried again at the next point. MINERVA
+2026-12-15: T4's guider failed on its fourth star loss of the night and
+the hunt stopped; JDE: "we shouldn't just give up, we should restart the
+acquisition".
+
+What it touches: the guider's `POST /focus_offset`, `POST /fiber_offset`
+and, when guiding is lost, `POST /stop` and `POST /start` (the guider
+service must run a release that has them), and
 the KiwiSpec service's `POST /expose` (through its queue, as client
 `fiber_sweep/<telescope>`, waiting up to `--queue-wait` s behind other
 clients). It never slews and never takes or releases the manual session.

@@ -69,10 +69,11 @@ async def test_regression_20261215_a_moon_limb_hunt_finds_a_fiber_far_from_its_c
     assert 2.0 * max(end["sx"], end["sy"]) <= 3.0
     steps = [x for x in r if x["event"] == "limb_step"]
     assert len(steps) == end["steps"] == len(mount.calls) == len(spec.frames)
-    # Short spectra of this telescope alone, named fiblimbNN.
+    # Short spectra of this telescope alone, named fibhunt-T4 (OBJECT and file name).
     assert {f["exptime"] for f in spec.frames} == {2.0}
     assert all(f["telescopes"] == ["T4"] for f in spec.frames)
-    assert spec.frames[0]["object"] == "fiblimb00"
+    assert {f["object"] for f in spec.frames} == {"fibhunt-T4"}
+    assert spec.frames[3]["header"]["telescopes"]["T4"]["limb_step"] == 3
     # Lit, dark (and maybe straddling) steps; the sky->FAU mapping learnt
     # (the fake's FAU is mirrored: the guider's parity hint was wrong).
     classes = [x for x in r if x["event"] == "limb_estimate"][-1]["classes"]

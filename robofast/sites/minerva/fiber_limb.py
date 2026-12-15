@@ -806,7 +806,7 @@ class LimbHunt(fs.Sweep):
                 snaps.append(s)
 
         await snap()
-        name = f"fiblimb{i:02d}"
+        name = a.object or f"fibhunt-{tel}"
         frame: dict[str, Any] = {
             "kind": "science",
             "exptime": a.exptime,
@@ -815,6 +815,7 @@ class LimbHunt(fs.Sweep):
             "header": {
                 "telescopes": {
                     tel: {
+                        "limb_step": i,
                         "limb_psi": round(plan.psi, 2),
                         "moon_east": round(float(plan.offset[0]), 1),
                         "moon_north": round(float(plan.offset[1]), 1),
@@ -1312,6 +1313,9 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
         "--mount-name", help="limb: the telescope as the sequencer names it (default: lower case)"
     )
     g.add_argument("--operator", default="fiber_sweep", help="limb: who sends the slews")
+    g.add_argument(
+        "--object", help="limb: the spectra's OBJECT (and file name; default fibhunt-<telescope>)"
+    )
     g.add_argument("--max-steps", type=int, default=20, help="limb: spectra at most (20)")
     g.add_argument("--min-steps", type=int, default=6, help="limb: spectra at least (6)")
     g.add_argument(

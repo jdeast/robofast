@@ -53,14 +53,32 @@ names a bright frame of theirs: their traces, and bins under
 the hunt. Without ``--frame-command`` the exposure meter's counts are
 used, where a spectrograph has one.
 
+A **Moon-limb hunt** (``limb``, :mod:`robofast.sites.minerva.fiber_limb`)
+finds a fiber anywhere in the FAU field in ~10-20 short spectra, with the
+Moon's bright limb as a moving half-plane: each step slews (the
+sequencer's manual ``slew``) so the limb crosses the field, takes a 1-3 s
+spectrum and FAU frames (the guider's ``/snapshot``) at the same time; the
+trace's light says whether the fiber was lit, dark or on the edge, the FAU
+frame which pixels were lit, and the next limb halves the pixels still
+possible. It needs the telescope in a manual session, not guiding, the
+Moon over 20 deg; it moves nothing but the telescope, only by ``slew``.
+
 Run it (docs/fiber_sweep.md)::
 
     python -m robofast.sites.minerva.fiber_sweep focus --telescope T1 \\
         --guider http://127.0.0.1:8141 --kiwispec http://127.0.0.1:8130 \\
         --weather 127.0.0.1:11111 --log fibfoc_t1.jsonl
 
+    python -m robofast.sites.minerva.fiber_sweep limb --telescope T4 \\
+        --control-dir <the enclosure's control dir> --guider http://127.0.0.1:8144 \\
+        --kiwispec http://127.0.0.1:8130 --weather 127.0.0.1:11111 \\
+        --frame-command '<command printing {file}>' --trace-frame <T4 daylight frame> \\
+        --light-adu 5 --exptime 2 --max-steps 20 --log limb.jsonl
+
 ``--dry-run`` runs the same sweep against in-process fakes (no network,
-seconds instead of exposures), for rehearsing the arguments and the log.
+seconds instead of exposures), for rehearsing the arguments and the log;
+for ``limb`` it first prints the first placement for the real Moon (now,
+or ``--at``).
 """
 
 from __future__ import annotations
@@ -800,13 +818,13 @@ def parser() -> argparse.ArgumentParser:
         prog="python -m robofast.sites.minerva.fiber_sweep",
         description="Fiber-focus or fiber-position sweep on one guiding telescope.",
     )
-    p.add_argument("sweep", choices=("focus", "xy", "hunt"))
+    p.add_argument("sweep", choices=("focus", "xy", "hunt", "limb"))
     p.add_argument("--telescope", required=True, help="as the KiwiSpec service names it (T1)")
     p.add_argument("--guider", help="the telescope's guider service URL")
     p.add_argument("--kiwispec", help="the KiwiSpec service URL")
     p.add_argument("--weather", help="the weather server (host:port, Alpaca)")
     p.add_argument("--log", required=True, help="JSONL log (appended)")
-    p.add_argument("--exptime", type=float, default=60.0, help="s per spectrum (60)")
+    p.add_argument("--exptime", type=float, help="s per spectrum (60; limb 2)")
     p.add_argument("--iodine", default="out", help="in, out or none (service default)")
     p.add_argument(
         "--offsets-um",
@@ -885,6 +903,9 @@ def parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="against in-process fakes; nothing is contacted"
     )
     p.add_argument("--dry-wind", type=float, default=8.0, help="the dry run's wind, mph")
+    from robofast.sites.minerva import fiber_limb
+
+    fiber_limb.add_arguments(p)
     return p
 
 
@@ -892,10 +913,17 @@ async def amain(
     argv: list[str] | None = None,
     fakes: tuple[Any, Any, Any] | None = None,
     partner: Any = None,
+    limb: tuple[Any, ...] | None = None,
 ) -> int:
     a = parser().parse_args(argv)
     if a.iodine == "none":
         a.iodine = None
+    if a.sweep == "limb":
+        from robofast.sites.minerva import fiber_limb
+
+        return await fiber_limb.amain(a, fakes=limb)
+    if a.exptime is None:
+        a.exptime = 60.0
     if a.dry_run or fakes is not None:
         guider, spec, weather = fakes or (FakeGuider(), FakeKiwiSpec(), FakeWeather(a.dry_wind))
     else:

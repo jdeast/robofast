@@ -1,0 +1,1420 @@
+"""The Moon-limb fiber finder: ``fiber_sweep limb`` (JDE 2026-12-15).
+
+Finds a fiber whose pixel on the FAU guide camera is unknown, anywhere in
+the FAU field, in ~10-20 spectra, using the Moon's bright limb as a moving
+half-plane:
+
+1. The telescope is slewed (the sequencer's manual ``slew``, through
+   robofast's pointing model) so the Moon's limb crosses the FAU field.
+2. One short KiwiSpec spectrum (``--exptime``, 1-3 s) is taken, and FAU
+   frames (the guider's ``POST /snapshot``) before, during and after it.
+3. The light on the telescope's trace says whether the fiber was on the
+   lit side of the limb (``lit``), the dark side (``dark``), or on the
+   edge (``straddle``: intermediate light, the best information of all).
+4. The FAU frame says exactly which pixels were lit: the constraint is a
+   mask on the FAU pixels (lit side, dark side, or a band along the
+   edge), measured, not modelled, so the limb's curvature, the
+   terminator, the Moon's drift and pointing errors do not bias it.
+5. Every pixel counts the constraints it violates; the feasible region is
+   the pixels with the fewest (an intersection of half-planes when all
+   agree; one misjudged step does not empty it). The next limb is placed
+   to cut the region in half, along its longest direction, from a set of
+   limb orientations near the bright limb's midpoint (``--angles``).
+6. It stops when the region is under ``--stop-px`` across, or after
+   ``--max-steps``, and logs the estimate (centroid, scatter, extent).
+
+The mount tracks sidereal; the Moon drifts ~0.5"/s against it (~2 FAU
+px/s). Each step re-slews to the Moon's topocentric place (astropy) at the
+expected middle of the spectrum plus the planned offset, and the FAU frame
+nearest the spectrum's middle is shifted by the drift the ephemeris
+predicts between the two. How the sky maps onto the FAU (rotation,
+parity, pointing error) is learnt as it goes: each fitted limb circle (the
+Moon's radius tonight over the plate scale) gives the Moon's centre in
+pixels for a known sky offset.
+
+Light classes: ``light`` is the trace excess as in the hunt (the trace
+frame's bins only); the lowest light seen is dark, the highest lit; a
+step is lit over ``--lit-frac`` of the way, dark under ``--dark-frac``,
+else straddle (all are reclassified at every step). If the spread is
+under ``--min-contrast`` every step is lit if over ``--lit-min``, else
+dark.
+
+Safety: it moves only the telescope, only with the sequencer's manual
+``slew`` (the sequencer checks the manual session, its lease and the open
+enclosure), never more than ``--max-offset`` from the Moon's centre; it
+refuses to start, and stops, with the Moon under ``--min-moon-alt``
+(default 20 deg), and refuses while the guider is guiding. The FAU frames
+come from the guider's ``/snapshot`` (which refuses while guiding); the
+spectra through the KiwiSpec queue. Nothing else is touched; it ends where
+it is (the operator releases the telescope).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import math
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from robofast.sites.minerva import fiber_sweep as fs
+
+MOON_RADIUS_KM = 1737.4
+#: MINERVA (Mt Hopkins): latitude, longitude east, elevation m.
+MINERVA_SITE = (31.680, -110.878, 2316.0)
+#: The limb orientations tried (deg from the bright limb's midpoint): the
+#: crescent is wide enough there that the terminator stays out of the field.
+ANGLES = (-45.0, -22.5, 0.0, 22.5, 45.0)
+
+
+# -- the Moon ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MoonState:
+    when: datetime
+    ra_h: float
+    dec: float
+    #: Angular radius (arcsec, topocentric).
+    radius: float
+    #: Position angle (deg, east of north) of the bright limb's midpoint.
+    bright_pa: float
+    #: Illuminated fraction (0..1).
+    illuminated: float
+    alt: float
+    az: float
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "utc": self.when.isoformat(timespec="seconds"),
+            "ra_h": round(self.ra_h, 6),
+            "dec": round(self.dec, 5),
+            "radius_arcsec": round(self.radius, 1),
+            "bright_pa": round(self.bright_pa, 2),
+            "illuminated": round(self.illuminated, 3),
+            "alt": round(self.alt, 2),
+            "az": round(self.az, 2),
+        }
+
+
+class MoonEphemeris:
+    """The Moon's topocentric place, size, bright-limb angle and phase
+    (astropy, offline IERS), interpolated on a ``grid`` s grid."""
+
+    def __init__(self, site: tuple[float, float, float] = MINERVA_SITE, grid: float = 60.0):
+        self.site, self.grid = site, grid
+        self._cache: dict[int, MoonState] = {}
+
+    def exact(self, when: datetime) -> MoonState:
+        from astropy.coordinates import AltAz, get_body
+        from astropy.time import Time
+
+        from robofast.sky import Site, offline_iers
+
+        offline_iers()
+        loc = Site(*self.site).location
+        t = Time(when)
+        moon = get_body("moon", t, loc)
+        sun = get_body("sun", t, loc)
+        aa = moon.transform_to(AltAz(obstime=t, location=loc))
+        dm = float(moon.distance.to_value("km"))
+        ds = float(sun.distance.to_value("km"))
+        elong = float(moon.separation(sun).rad)
+        phase = math.atan2(ds * math.sin(elong), dm - ds * math.cos(elong))
+        return MoonState(
+            when,
+            float(moon.ra.deg) / 15.0,
+            float(moon.dec.deg),
+            math.degrees(math.asin(MOON_RADIUS_KM / dm)) * 3600.0,
+            float(moon.position_angle(sun).deg) % 360.0,
+            (1.0 + math.cos(phase)) / 2.0,
+            float(aa.alt.deg),
+            float(aa.az.deg),
+        )
+
+    def _node(self, k: int) -> MoonState:
+        if k not in self._cache:
+            self._cache[k] = self.exact(datetime.fromtimestamp(k * self.grid, UTC))
+        return self._cache[k]
+
+    def at(self, when: datetime) -> MoonState:
+        ts = when.timestamp() / self.grid
+        k = math.floor(ts)
+        a, b = self._node(k), self._node(k + 1)
+        f = ts - k
+        dra = ((b.ra_h - a.ra_h + 12.0) % 24.0) - 12.0
+        return MoonState(
+            when,
+            (a.ra_h + f * dra) % 24.0,
+            a.dec + f * (b.dec - a.dec),
+            a.radius + f * (b.radius - a.radius),
+            a.bright_pa,
+            a.illuminated,
+            a.alt + f * (b.alt - a.alt),
+            a.az,
+        )
+
+
+def offset_of(ra_h: float, dec: float, ref: MoonState) -> np.ndarray:
+    """(east, north) arcsec of (``ra_h``, ``dec``) from the Moon's centre."""
+    dra = (((ra_h - ref.ra_h + 12.0) % 24.0) - 12.0) * 15.0
+    return np.array([dra * math.cos(math.radians(ref.dec)) * 3600.0, (dec - ref.dec) * 3600.0])
+
+
+def place_at(ref: MoonState, o: np.ndarray) -> tuple[float, float]:
+    """(ra hours, dec deg) at offset ``o`` (east, north arcsec) from the Moon."""
+    dec = ref.dec + float(o[1]) / 3600.0
+    cosd = max(1e-6, math.cos(math.radians(ref.dec)))
+    return (ref.ra_h + float(o[0]) / 3600.0 / 15.0 / cosd) % 24.0, dec
+
+
+def unit_pa(pa_deg: float) -> np.ndarray:
+    """The (east, north) unit vector at position angle ``pa_deg``."""
+    r = math.radians(pa_deg)
+    return np.array([math.sin(r), math.cos(r)])
+
+
+# -- images ------------------------------------------------------------------------------
+
+
+def _window_sum(a: np.ndarray, r: int) -> np.ndarray:
+    """Sum over the (2r+1)^2 window round each pixel (zero outside)."""
+    c = np.pad(a, ((r + 1, r), (r + 1, r))).cumsum(0).cumsum(1)
+    w = 2 * r + 1
+    return c[w:, w:] - c[:-w, w:] - c[w:, :-w] + c[:-w, :-w]
+
+
+def box_mean(a: np.ndarray, r: int) -> np.ndarray:
+    """The (2r+1)^2 box mean (the edges average what is on the frame)."""
+    a = np.asarray(a, dtype=float)
+    if r <= 0:
+        return a.copy()
+    return _window_sum(a, r) / _window_sum(np.ones_like(a), r)
+
+
+def dilate(m: np.ndarray, r: int) -> np.ndarray:
+    """``m`` grown by ``r`` pixels (a square)."""
+    if r <= 0:
+        return m.copy()
+    return _window_sum(m.astype(np.int32), r) > 0
+
+
+def shift(m: np.ndarray, dy: int, dx: int, fill: bool) -> np.ndarray:
+    """``m`` moved by (dy, dx) pixels; what comes in is ``fill``."""
+    out = np.full_like(m, fill)
+    h, w = m.shape
+    if abs(dy) >= h or abs(dx) >= w:
+        return out
+    ys, yd = (slice(0, h - dy), slice(dy, h)) if dy >= 0 else (slice(-dy, h), slice(0, h + dy))
+    xs, xd = (slice(0, w - dx), slice(dx, w)) if dx >= 0 else (slice(-dx, w), slice(0, w + dx))
+    out[yd, xd] = m[ys, xs]
+    return out
+
+
+def shift_frac(a: np.ndarray, dy: float, dx: float) -> np.ndarray:
+    """``a`` moved by (dy, dx) pixels, interpolated linearly; what comes in
+    from off the frame repeats the edge."""
+    a = np.asarray(a, dtype=float)
+    h, w = a.shape
+    iy, ix = math.floor(dy), math.floor(dx)
+    fy, fx = dy - iy, dx - ix
+    out = np.zeros_like(a)
+    for ddy, wy in ((0, 1.0 - fy), (1, fy)):
+        for ddx, wx in ((0, 1.0 - fx), (1, fx)):
+            if wy * wx > 0:
+                rows = np.clip(np.arange(h) - iy - ddy, 0, h - 1)
+                cols = np.clip(np.arange(w) - ix - ddx, 0, w - 1)
+                out += wy * wx * a[rows][:, cols]
+    return out
+
+
+@dataclass
+class FauFrame:
+    """One FAU snapshot: ``img[row, col]`` is the bin of detector pixels
+    from (x0 + col*b, y0 + row*b)."""
+
+    img: np.ndarray
+    x0: int
+    y0: int
+    b: int
+    exposure: float
+    utc_mid: datetime
+    max_adu: float | None = None
+
+    @classmethod
+    def from_doc(cls, doc: dict[str, Any], fallback: datetime) -> FauFrame:
+        from robofast.frameview import decode_array
+
+        img = doc["image"] if "image" in doc else decode_array(doc)
+        roi = doc.get("roi") or {"x": 0, "y": 0}
+        exp = float(doc.get("exposure") or 0.0)
+        end = doc.get("utc_end")
+        t_end = datetime.fromisoformat(end) if end else fallback
+        if t_end.tzinfo is None:
+            t_end = t_end.replace(tzinfo=UTC)
+        return cls(
+            np.asarray(img, dtype=float),
+            int(roi.get("x", 0)),
+            int(roi.get("y", 0)),
+            int(doc.get("binning") or 1),
+            exp,
+            t_end - timedelta(seconds=exp / 2.0),
+            doc.get("max_adu"),
+        )
+
+    def xy(self) -> tuple[np.ndarray, np.ndarray]:
+        """Detector coordinates of the bins' centres (X, Y; grid shaped)."""
+        h, w = self.img.shape
+        x = self.x0 + (np.arange(w) + 0.5) * self.b - 0.5
+        y = self.y0 + (np.arange(h) + 0.5) * self.b - 0.5
+        return np.meshgrid(x, y)
+
+
+@dataclass
+class Limb:
+    """What one FAU frame shows: ``kind`` ``limb`` (a circle of the Moon's
+    radius fits the edge), ``edge`` (an edge, not the limb: e.g. the
+    terminator; a line fit), or ``none`` (no edge: all ``lit`` or all dark).
+    ``normal`` points from the lit side to the dark side at ``point`` (the
+    edge's point nearest the field centre); detector px."""
+
+    kind: str
+    lit: np.ndarray
+    sky: float
+    level: float
+    saturated: float
+    centre: np.ndarray | None = None
+    normal: np.ndarray | None = None
+    point: np.ndarray | None = None
+    rms: float | None = None
+    n_edge: int = 0
+
+    def as_json(self) -> dict[str, Any]:
+        def r(v: Any) -> Any:
+            return None if v is None else [round(float(x), 2) for x in v]
+
+        return {
+            "kind": self.kind,
+            "lit_fraction": round(float(self.lit.mean()), 4),
+            "sky": round(self.sky, 1),
+            "level": round(self.level, 1),
+            "saturated": round(self.saturated, 4),
+            "centre": r(self.centre),
+            "normal": r(self.normal),
+            "point": r(self.point),
+            "rms": None if self.rms is None else round(self.rms, 2),
+            "n_edge": self.n_edge,
+        }
+
+
+def analyse(
+    fr: FauFrame,
+    radius_px: float,
+    saturation: float = 60000.0,
+    lit_adu: float = 2000.0,
+    min_contrast: float = 200.0,
+) -> Limb:
+    """The lit mask of a FAU frame and the limb fitted to its edge.
+
+    The mask is the frame (3x3 smoothed) over halfway between the sky and
+    the lit level (iterated), cleaned of specks: saturation only makes the
+    lit side flat, so a saturated Moon still gives its edge (moved out by
+    the light scattered round it; the exposure is shortened for the next
+    frame). The edge pixels are fitted with a circle of the Moon's radius
+    (lit inside), robustly; if a line fits better it is an ``edge`` (the
+    terminator, or the limb in a corner)."""
+    img = fr.img
+    sm = box_mean(img, 1)
+    lo, hi = (float(v) for v in np.percentile(sm, [2.0, 98.0]))
+    noise = 1.4826 * float(np.median(np.abs(img - sm))) + 1e-9
+    if hi - lo < max(min_contrast, 12.0 * noise):
+        med = float(np.median(sm))
+        all_lit = med > lit_adu
+        return Limb(
+            "none",
+            np.full(img.shape, all_lit),
+            sky=med if not all_lit else lo,
+            level=med,
+            saturated=float(np.mean(img >= 0.95 * saturation)),
+        )
+    t = 0.5 * (lo + hi)
+    lit = sm > t
+    sky = level = t
+    for _ in range(3):
+        if lit.all() or not lit.any():
+            break
+        level, sky = float(np.median(sm[lit])), float(np.median(sm[~lit]))
+        t = 0.5 * (level + sky)
+        lit = sm > t
+    lit = box_mean(lit.astype(float), 2) > 0.5
+    sat = float(np.mean(img[lit] >= 0.95 * saturation)) if lit.any() else 0.0
+    out = Limb("none", lit, sky=sky, level=level, saturated=sat)
+    if lit.all() or not lit.any():
+        return out
+    edge = lit & (box_mean(lit.astype(float), 1) < 0.999)
+    edge[:2, :] = edge[-2:, :] = False
+    edge[:, :2] = edge[:, -2:] = False
+    iy, ix = np.nonzero(edge)
+    if len(ix) < 10:
+        return out
+    step = max(1, len(ix) // 4000)
+    X, Y = fr.xy()
+    pts = np.column_stack([X[iy[::step], ix[::step]], Y[iy[::step], ix[::step]]])
+    lit_c = np.array([X[lit].mean(), Y[lit].mean()])
+    h, w = img.shape
+    fc = np.array([fr.x0 + w * fr.b / 2.0 - 0.5, fr.y0 + h * fr.b / 2.0 - 0.5])
+    _fit(out, pts, lit_c, fc, radius_px, fr.b)
+    return out
+
+
+def _fit(out: Limb, pts: np.ndarray, lit_c: np.ndarray, fc: np.ndarray, R: float, b: int):
+    m = pts.mean(axis=0)
+    evals, evecs = np.linalg.eigh(np.cov((pts - m).T))
+    n = evecs[:, 0]
+    if float(np.dot(m - lit_c, n)) < 0:
+        n = -n  # lit -> dark
+    line_rms = math.sqrt(max(float(evals[0]), 0.0))
+    # A circle of radius R, its centre on the lit side.
+    c = m - R * n
+    keep = np.ones(len(pts), bool)
+    rms = float("inf")
+    for it in range(40):
+        d = pts - c
+        r = np.hypot(d[:, 0], d[:, 1])
+        res = r - R
+        if it >= 3:
+            keep = np.abs(res) < max(3.0 * rms, 2.0 * b)
+            if keep.sum() < 10:
+                break
+        jac = -d[keep] / r[keep, None]
+        dc, *_ = np.linalg.lstsq(jac, -res[keep], rcond=None)
+        c = c + dc
+        rms = float(np.sqrt(np.mean(res[keep] ** 2)))
+        if float(np.hypot(*dc)) < 1e-3 and it >= 4:
+            break
+    out.n_edge = int(keep.sum())
+    if rms <= max(1.5 * b, 1.2 * line_rms):
+        v = fc - c
+        u = v / max(float(np.hypot(*v)), 1e-9)
+        out.kind, out.centre, out.rms = "limb", c, rms
+        out.point, out.normal = c + R * u, u
+    else:
+        t = float(np.dot(fc - m, n))
+        out.kind, out.normal, out.rms = "edge", n, line_rms
+        out.point = fc - t * n
+        out.n_edge = len(pts)
+
+
+# -- the sky -> FAU mapping ---------------------------------------------------------------
+
+
+class Mapping:
+    """Where the Moon's centre falls on the FAU: ``C = c0 - J o`` for the
+    telescope pointed ``o`` (east, north arcsec) from it; ``J`` is the
+    plate scale times a rotation and a parity, ``c0`` the field centre plus
+    the pointing error. Fitted to the limb circles' centres (recent ones
+    weigh more: the field may rotate slowly), with a weak prior that the
+    pointing error is small."""
+
+    def __init__(self, scale: float, parity: int, centre: np.ndarray, prior_px: float = 300.0):
+        self.s = 1.0 / scale  # px per arcsec
+        self.hint = 1 if parity >= 0 else -1
+        self.parity = self.hint
+        self.theta: float | None = None
+        self.c0 = np.asarray(centre, float)
+        self.field_centre = np.asarray(centre, float)
+        self.prior = prior_px
+        self.samples: list[tuple[np.ndarray, np.ndarray]] = []
+
+    @property
+    def known(self) -> bool:
+        return self.theta is not None
+
+    def J(self, theta: float | None = None, parity: int | None = None) -> np.ndarray:
+        th = math.radians(self.theta if theta is None else theta)
+        p = self.parity if parity is None else parity
+        rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+        return self.s * rot @ np.diag([float(p), 1.0])
+
+    def add(self, o: np.ndarray, centre: np.ndarray) -> None:
+        self.samples.append((np.asarray(o, float), np.asarray(centre, float)))
+        self.fit()
+
+    def _cost(self, thetas: np.ndarray, p: int) -> tuple[np.ndarray, np.ndarray]:
+        o = np.array([s[0] for s in self.samples])  # (n, 2)
+        C = np.array([s[1] for s in self.samples])
+        n = len(self.samples)
+        w = 0.85 ** np.arange(n - 1, -1, -1, dtype=float)
+        lam = (5.0 / self.prior) ** 2
+        th = np.radians(thetas)[:, None]
+        cos, sin = np.cos(th), np.sin(th)
+        # J o for each theta: s * R(th) @ (p*oe, on)
+        ox, oy = p * o[:, 0][None, :], o[:, 1][None, :]
+        jx = self.s * (cos * ox - sin * oy)
+        jy = self.s * (sin * ox + cos * oy)
+        ax, ay = C[:, 0][None, :] + jx, C[:, 1][None, :] + jy  # c0 per sample
+        sw = w.sum() + lam
+        cx = (ax @ w + lam * self.field_centre[0]) / sw
+        cy = (ay @ w + lam * self.field_centre[1]) / sw
+        cost = ((ax - cx[:, None]) ** 2 + (ay - cy[:, None]) ** 2) @ w + lam * (
+            (cx - self.field_centre[0]) ** 2 + (cy - self.field_centre[1]) ** 2
+        )
+        return cost, np.column_stack([cx, cy])
+
+    def fit(self) -> None:
+        if not self.samples:
+            return
+        best: dict[int, tuple[float, float, np.ndarray]] = {}
+        for p in (self.hint, -self.hint):
+            grid = np.arange(0.0, 360.0, 0.5)
+            cost, _ = self._cost(grid, p)
+            th0 = float(grid[int(np.argmin(cost))])
+            fine = th0 + np.arange(-0.6, 0.6, 0.02)
+            cost, c0 = self._cost(fine, p)
+            k = int(np.argmin(cost))
+            best[p] = (float(cost[k]), float(fine[k]) % 360.0, c0[k])
+        ch, other = best[self.hint], best[-self.hint]
+        # The other parity only when the data say so (one sample fits both).
+        p = -self.hint if other[0] < 0.5 * ch[0] - 1.0 else self.hint
+        self.parity = p
+        _, self.theta, self.c0 = best[p]
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "theta": None if self.theta is None else round(self.theta, 2),
+            "parity": self.parity,
+            "c0": [round(float(v), 1) for v in self.c0],
+            "samples": len(self.samples),
+        }
+
+
+# -- the constraints -----------------------------------------------------------------------
+
+
+@dataclass
+class Constraint:
+    """One step: the fiber's light predicted for every FAU bin (the lit
+    fraction of a fiber there, from the FAU frame at the spectrum's
+    middle; NaN where unknown), and the light measured (``frac``, 0 dark
+    .. 1 lit, set from all the steps' lights by :func:`classify`)."""
+
+    index: int
+    light: float
+    pred: np.ndarray
+    cls: str = "?"
+    frac: float = float("nan")
+
+
+def classify(
+    lights: list[float],
+    lit_frac: float = 0.6,
+    dark_frac: float = 0.25,
+    min_contrast: float = 1.0e5,
+    lit_min: float = 1.5e5,
+) -> tuple[list[str], dict[str, float]]:
+    """Each step's class from its light: the darkest seen is dark, the
+    brightest lit; between, by the fraction of the way (module doc)."""
+    if not lights:
+        return [], {}
+    lo, hi = min(lights), max(lights)
+    if hi - lo < min_contrast:
+        c = "lit" if lo > lit_min else "dark"
+        return [c] * len(lights), {"dark": lo, "lit": hi, "contrast": hi - lo}
+    out = []
+    for v in lights:
+        f = (v - lo) / (hi - lo)
+        out.append("lit" if f >= lit_frac else "dark" if f <= dark_frac else "straddle")
+    return out, {"dark": lo, "lit": hi, "contrast": hi - lo}
+
+
+def light_fractions(
+    lights: list[float], classes: list[str], levels: dict[str, float], min_contrast: float
+) -> list[float]:
+    """Each step's light as a fraction of the way from dark to lit."""
+    if not lights:
+        return []
+    if levels.get("contrast", 0.0) < min_contrast:
+        return [1.0 if c == "lit" else 0.0 for c in classes]
+    lo, hi = levels["dark"], levels["lit"]
+    return [min(1.0, max(0.0, (v - lo) / (hi - lo))) for v in lights]
+
+
+class Feasible:
+    """Every FAU bin's misfit: the sum over the steps of the squared
+    difference between the light measured and the light a fiber in that
+    bin would have had (in units of ``sigma``, each step's capped at 3
+    sigma, so one misjudged step cannot rule the fiber out). A lit step
+    wants the fiber fully lit, a dark one fully dark (the Moon's surface is
+    not uniformly bright: lit is lit), a straddle the fraction measured. With lit and
+    dark steps alone this is the intersection of half-planes; a straddle
+    (intermediate light) puts the fiber on the edge. The region is the bins
+    within ``delta`` of the best."""
+
+    def __init__(self, fr: FauFrame, sigma: float = 0.15, delta: float = 4.0) -> None:
+        self.shape = fr.img.shape
+        self.x0, self.y0, self.b = fr.x0, fr.y0, fr.b
+        self.X, self.Y = fr.xy()
+        self.sigma, self.delta = sigma, delta
+        self.constraints: list[Constraint] = []
+
+    def matches(self, fr: FauFrame) -> bool:
+        return (fr.img.shape, fr.x0, fr.y0, fr.b) == (self.shape, self.x0, self.y0, self.b)
+
+    def constraint(
+        self,
+        index: int,
+        light: float,
+        fr: FauFrame,
+        limb: Limb,
+        move_px: np.ndarray,
+        fiber_radius: float,
+        blur: float = 0.0,
+    ) -> Constraint:
+        """From the frame used, moved by ``move_px`` (detector px) to the
+        spectrum's middle; averaged over the fiber (``fiber_radius`` px)
+        and any extra ``blur`` px (the drift, when it cannot be predicted)."""
+        if limb.kind == "none" or limb.level <= limb.sky:
+            norm = np.full(self.shape, 1.0 if limb.lit.all() else 0.0)
+        else:
+            norm = np.clip((box_mean(fr.img, 1) - limb.sky) / (limb.level - limb.sky), 0.0, 1.0)
+        norm = shift_frac(norm, float(move_px[1]) / self.b, float(move_px[0]) / self.b)
+        # A square of the fiber's area (and the blur).
+        r = max(0, round((math.sqrt(math.pi) * (fiber_radius + blur) / self.b - 1.0) / 2.0))
+        pred = box_mean(norm, r)
+        return Constraint(index, light, pred.astype(np.float32))
+
+    def score(self) -> np.ndarray:
+        s = np.zeros(self.shape)
+        for c in self.constraints:
+            if not math.isfinite(c.frac):
+                continue
+            diff = c.pred - c.frac
+            if c.cls == "lit":  # as bright as the brightest: a darker surface, not less fiber
+                diff = np.minimum(diff, 0.0)
+            elif c.cls == "dark":
+                diff = np.maximum(diff, 0.0)
+            d = (diff / self.sigma) ** 2
+            s += np.nan_to_num(np.minimum(d, 9.0), nan=0.0)
+        return s
+
+    def region(self) -> tuple[np.ndarray, float]:
+        s = self.score()
+        m = float(s.min())
+        return s <= m + self.delta, m
+
+    def estimate(self) -> dict[str, Any]:
+        s = self.score()
+        m = float(s.min())
+        reg = s <= m + self.delta
+        w = np.exp(-0.5 * (s[reg] - m))
+        x, y = self.X[reg], self.Y[reg]
+        mx, my = float(np.average(x, weights=w)), float(np.average(y, weights=w))
+        return {
+            "x": round(mx, 2),
+            "y": round(my, 2),
+            "sx": round(math.sqrt(float(np.average((x - mx) ** 2, weights=w))), 2),
+            "sy": round(math.sqrt(float(np.average((y - my) ** 2, weights=w))), 2),
+            "extent": round(float(max(np.ptp(x), np.ptp(y))), 2),
+            "n_px": int(reg.sum()) * self.b * self.b,
+            "misfit": round(m, 2),
+        }
+
+
+@dataclass
+class Plan:
+    psi: float
+    offset: np.ndarray
+    point: np.ndarray | None = None
+    normal: np.ndarray | None = None
+    why: str = ""
+
+    def as_json(self) -> dict[str, Any]:
+        def r(v: Any) -> Any:
+            return None if v is None else [round(float(x), 2) for x in v]
+
+        return {
+            "psi": round(self.psi, 2),
+            "offset_arcsec": r(self.offset),
+            "aim_point": r(self.point),
+            "aim_normal": r(self.normal),
+            "why": self.why,
+        }
+
+
+def plan_cut(
+    moon: MoonState,
+    mapping: Mapping,
+    feas: Feasible | None,
+    angles: tuple[float, ...],
+    last_psi: float | None,
+    max_offset: float,
+) -> Plan:
+    """Where to point (offset from the Moon) so the limb halves the region."""
+    R = moon.radius
+    if not mapping.known or feas is None:
+        psi = moon.bright_pa
+        return Plan(psi, R * unit_pa(psi), why="the bright limb's midpoint on the field centre")
+    reg, _ = feas.region()
+    pts = np.column_stack([feas.X[reg], feas.Y[reg]])
+    if len(pts) > 20000:
+        pts = pts[:: len(pts) // 20000]
+    c = pts.mean(axis=0)
+    J = mapping.J()
+    best = None
+    for a in angles:
+        psi = (moon.bright_pa + a) % 360.0
+        v = J @ unit_pa(psi)
+        n = v / np.hypot(*v)
+        spread = float(np.std((pts - c) @ n))
+        if last_psi is not None and abs(((psi - last_psi + 180) % 360) - 180) < 1e-6:
+            spread *= 0.85  # alternate
+        if best is None or spread > best[0]:
+            best = (spread, psi, n, float(np.hypot(*v)) * R)
+    _, psi, n, r_px = best
+    d = pts - c
+    proj = d @ n
+    perp = d @ np.array([-n[1], n[0]])
+    t = float(np.median(proj + perp**2 / (2.0 * r_px)))
+    L = c + t * n
+    C = L - r_px * n
+    o = np.linalg.solve(J, mapping.c0 - C)
+    norm = float(np.hypot(*o))
+    if norm > max_offset:
+        o = o * (max_offset / norm)
+    return Plan(psi, o, L, n, why="halve the region")
+
+
+# -- the telescope ----------------------------------------------------------------------
+
+
+class ManualMount:
+    """Slews through the sequencer's manual-control channel (the operator
+    holds the telescope in Manual control: the sequencer checks the lease
+    and the open enclosure and applies the pointing model)."""
+
+    def __init__(
+        self,
+        control_dir: str,
+        name: str,
+        operator: str,
+        reason: str = "fiber_sweep limb",
+        timeout: float = 180.0,
+        poll: float = 1.0,
+    ) -> None:
+        self.dir, self.name, self.operator, self.reason = Path(control_dir), name, operator, reason
+        self.timeout, self.poll = timeout, poll
+
+    def session(self) -> dict[str, Any]:
+        from robofast.console.hold import read_holds
+
+        return ((read_holds(self.dir) or {}).get("manual") or {}).get(self.name) or {}
+
+    async def slew(self, ra_h: float, dec: float) -> dict[str, Any]:
+        from robofast.console.hold import read_done, send_command
+
+        cid = send_command(
+            self.dir,
+            "command",
+            [self.name],
+            operator=self.operator,
+            reason=self.reason,
+            manual={"op": "slew", "ra_hours": round(ra_h, 7), "dec_deg": round(dec, 6)},
+        )
+        t0 = asyncio.get_running_loop().time()
+        while asyncio.get_running_loop().time() - t0 < self.timeout:
+            for r in self.session().get("results", []):
+                if r.get("id") == cid:
+                    if not r.get("ok"):
+                        raise fs.SweepStopped(f"slew refused: {r}")
+                    return r
+            done = read_done(self.dir, cid)
+            if done and (done.get("result") or {}).get("ok") is False:
+                raise fs.SweepStopped(f"slew refused: {done.get('result')}")
+            await asyncio.sleep(self.poll)
+        raise fs.SweepStopped(f"slew {cid} not done in {self.timeout} s")
+
+
+# -- the hunt ------------------------------------------------------------------------------
+
+
+class VirtualClock:
+    """The fakes' clock: every wait passes at once."""
+
+    def __init__(self, start: datetime) -> None:
+        self.start, self.t = start, 0.0
+
+    def now(self) -> float:
+        return self.t
+
+    def utc(self) -> datetime:
+        return self.start + timedelta(seconds=self.t)
+
+    async def sleep(self, s: float) -> None:
+        self.t += max(float(s), 0.0)
+        await asyncio.sleep(0)
+
+
+class LimbHunt(fs.Sweep):
+    def __init__(self, args, guider, spec, weather, mount, ephem) -> None:
+        super().__init__(args, guider, spec, weather)
+        self.mount, self.ephem = mount, ephem
+        self.utc = lambda: datetime.now(UTC)
+        self.fau_exp = float(args.fau_exptime)
+        self.feas: Feasible | None = None
+        self.mapping: Mapping | None = None
+        self.lead = float(args.lead)
+
+    def use_clock(self, clock: VirtualClock) -> None:
+        self.sleep, self.now, self.utc = clock.sleep, clock.now, clock.utc
+
+    # -- one snapshot --
+
+    async def snapshot(self) -> FauFrame | None:
+        """One FAU frame; the next one's exposure set from it (unsaturated,
+        not too faint; a cheap look at every fourth pixel)."""
+        a = self.args
+        try:
+            doc = await self.guider.snapshot(self.fau_exp, max_side=a.fau_max)
+        except Exception as exc:
+            self.write({"event": "snapshot_error", "error": repr(exc)})
+            return None
+        fr = FauFrame.from_doc(doc, self.utc())
+        sub = fr.img[::4, ::4]
+        lo, hi = (float(v) for v in np.percentile(sub, [2.0, 99.0]))
+        lit = sub > 0.5 * (lo + hi)
+        sat = float(np.mean(sub[lit] >= 0.95 * a.fau_saturation)) if lit.any() else 0.0
+        if sat > 0.3:
+            self.fau_exp = max(a.fau_min_exptime, self.fau_exp / 4.0)
+        elif 200.0 < hi - lo < 0.2 * a.fau_saturation:
+            self.fau_exp = min(a.fau_max_exptime, self.fau_exp * 2.0)
+        return fr
+
+    async def expose_step(self, i: int, plan: Plan) -> dict[str, Any]:
+        """One spectrum, with FAU frames before, during and after it."""
+        a, tel = self.args, self.args.telescope
+        snaps: list[FauFrame] = []
+
+        async def snap() -> None:
+            s = await self.snapshot()
+            if s is not None:
+                snaps.append(s)
+
+        await snap()
+        name = f"fiblimb{i:02d}"
+        frame: dict[str, Any] = {
+            "kind": "science",
+            "exptime": a.exptime,
+            "object": name,
+            "telescopes": [tel],
+            "header": {
+                "telescopes": {
+                    tel: {
+                        "limb_psi": round(plan.psi, 2),
+                        "moon_east": round(float(plan.offset[0]), 1),
+                        "moon_north": round(float(plan.offset[1]), 1),
+                    }
+                }
+            },
+        }
+        if a.iodine is not None:
+            frame["iodine"] = a.iodine
+        t_sub = self.utc()
+        job = await self.spec.expose(**frame)
+        t0 = self.now()
+        while True:
+            covering = self.utc() < t_sub + timedelta(seconds=a.exptime + a.snap_after)
+            if covering:
+                await snap()
+                view = await self.spec.job(job["id"], wait=0.0)
+            else:
+                view = await self.spec.job(job["id"], wait=min(5.0, a.exptime))
+            if view.get("state") in ("done", "failed", "aborted"):
+                break
+            if self.now() - t0 > a.exptime + a.job_timeout:
+                await self.spec.abort(f"fiber limb: not finished in {a.exptime + a.job_timeout} s")
+                raise fs.SweepStopped(f"spectrum job {job['id']} overran")
+            await self.sleep(0.0)
+        if len(snaps) < 3:
+            await snap()  # one after, if the spectrum outran the snapshots
+        if view.get("state") != "done":
+            raise fs.SweepStopped(
+                f"spectrum job {job['id']} {view.get('state')}: {view.get('error')}"
+            )
+        res = (view.get("results") or [{}])[-1]
+        start = res.get("start_utc")
+        t_start = datetime.fromisoformat(start) if start else t_sub
+        if t_start.tzinfo is None:
+            t_start = t_start.replace(tzinfo=UTC)
+        return {
+            "job": job["id"],
+            "result": res,
+            "t_mid": t_start + timedelta(seconds=float(a.exptime) / 2.0),
+            "snaps": snaps,
+        }
+
+    # -- the run --
+
+    async def setup_masks(self, fetch: Any) -> tuple[np.ndarray | None, float]:
+        a = self.args
+        mask, floor = None, 0.0
+        if a.mask_frame:
+            mask = fs.trace_mask(await fetch(a.mask_frame))
+            floor = a.light_adu
+            self.write({"event": "mask", "frame": a.mask_frame, "masked": float(mask.mean())})
+        if a.trace_frame:
+            on = fs.trace_mask(await fetch(a.trace_frame))
+            mask = ~on if mask is None else (mask | ~on)
+            floor = a.light_adu
+            self.write(
+                {"event": "mask", "trace_frame": a.trace_frame, "masked": float(mask.mean())}
+            )
+        return mask, floor
+
+    def first_plan(self, moon: MoonState) -> Plan:
+        return plan_cut(moon, Mapping(1.0, 1, np.zeros(2)), None, (), None, 1e9)
+
+    async def run(self) -> int:  # type: ignore[override]
+        a = self.args
+        moon = self.ephem.at(self.utc())
+        calm, rec = await self.wind()
+        self.write(
+            {"event": "start", "sweep": "limb", "args": fs._args(a), "moon": moon.as_json(), **rec}
+        )
+        if not calm:
+            self.write({"event": "refused", "why": "wind", **rec, "max_wind_mph": a.max_wind})
+            return 3
+        if moon.alt < a.min_moon_alt:
+            why = f"the Moon is at {moon.alt:.1f} deg, under {a.min_moon_alt}"
+            self.write({"event": "refused", "why": why})
+            return 3
+        st = await self.guider.status()
+        if st.get("state") in ("guiding", "acquiring", "lost"):
+            self.write(
+                {"event": "refused", "why": f"the guider is {st.get('state')}: guide_stop first"}
+            )
+            return 3
+        scale = float(a.plate_scale or st.get("plate_scale") or 0.0)
+        if scale <= 0:
+            raise SystemExit("no plate scale: give --plate-scale (MINERVA FAU 0.265)")
+        configured = st.get("fiber_nominal") or st.get("target")
+        parity = a.parity
+        if parity is None:
+            mc = ((st.get("calibrations") or {}).get("mount") or {}) if isinstance(st, dict) else {}
+            parity = int(mc.get("parity") or 1)
+        fetch = self.fetch or (self.frame_light if a.frame_command else None)
+        if fetch is None:
+            raise SystemExit("limb needs --frame-command (the light on the trace)")
+        mask, floor = await self.setup_masks(fetch)
+        lights: list[float] = []
+        last_psi: float | None = None
+        no_limb = 0
+        done = 0
+        found = False
+        try:
+            for i in range(a.max_steps):
+                wind = await self.wait_for_calm()
+                now = self.utc()
+                moon = self.ephem.at(now)
+                if moon.alt < a.min_moon_alt:
+                    raise fs.SweepStopped(
+                        f"the Moon is at {moon.alt:.1f} deg, under {a.min_moon_alt}"
+                    )
+                radius_px = moon.radius / scale
+                if self.mapping is not None and self.mapping.known:
+                    plan = plan_cut(
+                        moon, self.mapping, self.feas, tuple(a.angles), last_psi, a.max_offset
+                    )
+                else:
+                    plan = self.first_plan(moon)
+                last_psi = plan.psi
+                aim = self.ephem.at(now + timedelta(seconds=self.lead))
+                ra, dec = place_at(aim, plan.offset)
+                moved = await self.mount.slew(ra, dec)
+                await self.sleep(a.limb_settle)
+                out = await self.expose_step(i, plan)
+                res, frames, t_mid = out["result"], out["snaps"], out["t_mid"]
+                # The frame nearest the spectrum's middle says where the limb was.
+                snaps = []
+                if frames:
+                    fr = min(frames, key=lambda f: abs((f.utc_mid - t_mid).total_seconds()))
+                    snaps = [(fr, analyse(fr, radius_px, a.fau_saturation, a.fau_lit_adu))]
+                self.lead = max(5.0, (t_mid - now).total_seconds())
+                light = fs.excess(await fetch(res.get("file")), mask=mask, floor=floor)
+                lights.append(light)
+                # The mapping, from every limb seen.
+                if self.mapping is None and snaps:
+                    fr0 = snaps[0][0]
+                    h, w = fr0.img.shape
+                    centre = np.array(
+                        [fr0.x0 + w * fr0.b / 2.0 - 0.5, fr0.y0 + h * fr0.b / 2.0 - 0.5]
+                    )
+                    self.mapping = Mapping(scale, parity, centre)
+                for fr, limb in snaps:
+                    if limb.kind == "limb" and limb.centre is not None and self.mapping is not None:
+                        o_eff = offset_of(ra, dec, self.ephem.at(fr.utc_mid))
+                        self.mapping.add(o_eff, limb.centre)
+                # The constraint, from that frame moved to the spectrum's middle.
+                cons = None
+                if snaps:
+                    fr, limb = snaps[0]
+                    if self.feas is None:
+                        self.feas = Feasible(fr, a.light_sigma)
+                    if self.feas.matches(fr):
+                        o_snap = offset_of(ra, dec, self.ephem.at(fr.utc_mid))
+                        o_mid = offset_of(ra, dec, self.ephem.at(t_mid))
+                        extra = 0.0
+                        if self.mapping is not None and self.mapping.known:
+                            move = -self.mapping.J() @ (o_mid - o_snap)
+                        else:
+                            move = np.zeros(2)
+                            extra = float(np.hypot(*(o_mid - o_snap))) / scale
+                        cons = self.feas.constraint(i, light, fr, limb, move, a.fiber_radius, extra)
+                        self.feas.constraints.append(cons)
+                no_limb = 0 if any(lm.kind == "limb" for _, lm in snaps) else no_limb + 1
+                classes, levels = classify(
+                    lights, a.lit_frac, a.dark_frac, a.min_contrast, a.lit_min
+                )
+                fracs = light_fractions(lights, classes, levels, a.min_contrast)
+                if self.feas is not None:
+                    for c in self.feas.constraints:
+                        c.cls = classes[c.index]
+                        c.frac = fracs[c.index]
+                est = self.feas.estimate() if self.feas is not None else None
+                if est is not None and configured:
+                    est["dx"] = round(est["x"] - float(configured[0]), 2)
+                    est["dy"] = round(est["y"] - float(configured[1]), 2)
+                self.write(
+                    {
+                        "event": "limb_step",
+                        "index": i,
+                        **plan.as_json(),
+                        "slew": {"ra_h": round(ra, 7), "dec": round(dec, 6)},
+                        "slew_result": moved,
+                        "moon": moon.as_json(),
+                        "lead_s": round(self.lead, 1),
+                        **wind,
+                        "frame": res.get("file"),
+                        "exptime": res.get("exptime"),
+                        "test": res.get("test"),
+                        "job": out["job"],
+                        "t_mid": t_mid.isoformat(timespec="milliseconds"),
+                        "snapshots": [
+                            {
+                                "utc_mid": f.utc_mid.isoformat(timespec="milliseconds"),
+                                "exposure": f.exposure,
+                                "max_adu": f.max_adu,
+                            }
+                            for f in frames
+                        ],
+                        "fau": [
+                            {
+                                "utc_mid": f.utc_mid.isoformat(timespec="milliseconds"),
+                                "exposure": f.exposure,
+                                **lm.as_json(),
+                            }
+                            for f, lm in snaps
+                        ],
+                        "fau_exptime_next": self.fau_exp,
+                        "light": light,
+                        "class": classes[-1],
+                        "constrained": cons is not None,
+                        "mapping": None if self.mapping is None else self.mapping.as_json(),
+                    }
+                )
+                self.write(
+                    {
+                        "event": "limb_estimate",
+                        "index": i,
+                        "classes": classes,
+                        "levels": levels,
+                        "estimate": est,
+                    }
+                )
+                done += 1
+                if no_limb >= 3 and (self.mapping is None or not self.mapping.known):
+                    raise fs.SweepStopped("no limb in the FAU field in 3 steps: check the pointing")
+                if (
+                    est is not None
+                    and done >= a.min_steps
+                    and 2.0 * max(est["sx"], est["sy"]) <= a.stop_px
+                    and levels.get("contrast", 0.0) >= a.min_contrast
+                ):
+                    found = True
+                    break
+        except fs.SweepStopped as exc:
+            self.write({"event": "stopped", "why": str(exc), "done": done})
+            return 2
+        est = self.feas.estimate() if self.feas is not None else None
+        if est is not None and configured:
+            est["dx"] = round(est["x"] - float(configured[0]), 2)
+            est["dy"] = round(est["y"] - float(configured[1]), 2)
+        self.write(
+            {
+                "event": "found" if found else "estimate",
+                "steps": done,
+                "configured": configured,
+                **(est or {}),
+            }
+        )
+        self.write({"event": "end", "done": done})
+        return 0 if found else 4
+
+
+# -- the fakes ----------------------------------------------------------------------------
+
+
+class LinearMoon:
+    """An ephemeris for the fakes: the Moon moving uniformly on the sky."""
+
+    def __init__(
+        self,
+        t0: datetime,
+        ra_h: float = 1.5,
+        dec: float = 8.0,
+        rate: tuple[float, float] = (0.45, 0.25),
+        radius: float = 900.0,
+        bright_pa: float = 250.0,
+        illuminated: float = 0.38,
+        alt: float = 50.0,
+    ) -> None:
+        self.t0, self.ra_h, self.dec, self.rate = t0, ra_h, dec, rate
+        self.radius, self.bright_pa, self.illuminated, self.alt = (
+            radius,
+            bright_pa,
+            illuminated,
+            alt,
+        )
+
+    @classmethod
+    def like(cls, m: MoonState, rate: tuple[float, float] = (0.45, 0.25)) -> LinearMoon:
+        return cls(m.when, m.ra_h, m.dec, rate, m.radius, m.bright_pa, m.illuminated, m.alt)
+
+    def at(self, when: datetime) -> MoonState:
+        dt = (when - self.t0).total_seconds()
+        dec = self.dec + self.rate[1] * dt / 3600.0
+        ra = self.ra_h + self.rate[0] * dt / 3600.0 / 15.0 / math.cos(math.radians(self.dec))
+        return MoonState(
+            when, ra % 24.0, dec, self.radius, self.bright_pa, self.illuminated, self.alt, 180.0
+        )
+
+
+class FakeMoonSky:
+    """The FAU's view of the Moon: a lit crescent (limb and terminator,
+    seeing-blurred, saturating) where the mount points, the Moon drifting
+    off it at its own rate, a pointing error and a random jitter per slew;
+    and the hidden fiber's light."""
+
+    def __init__(
+        self,
+        clock: VirtualClock,
+        ephem: Any,
+        *,
+        sensor: tuple[int, int] = (1936, 1216),
+        scale: float = 0.265,
+        theta: float = 103.0,
+        parity: int = -1,
+        pointing_error: tuple[float, float] = (60.0, -40.0),
+        jitter: float = 8.0,
+        fiber: tuple[float, float] = (951.0, 621.0),
+        fiber_radius: float = 3.0,
+        seeing: float = 4.0,
+        sky: float = 300.0,
+        rate: float = 2.0e5,
+        noise: float = 8.0,
+        saturation: float = 65535.0,
+        seed: int = 1,
+    ) -> None:
+        self.clock, self.ephem, self.sensor, self.scale = clock, ephem, sensor, scale
+        th = math.radians(theta)
+        rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+        self.J = rot @ np.diag([float(parity), 1.0]) / scale
+        self.Jinv = np.linalg.inv(self.J)
+        self.c_field = np.array([sensor[0] / 2.0 - 0.5, sensor[1] / 2.0 - 0.5])
+        self.perr = np.array(pointing_error, float)
+        self.jitter, self.fiber, self.fiber_radius = jitter, np.array(fiber, float), fiber_radius
+        self.seeing, self.sky, self.rate, self.noise, self.sat = (
+            seeing,
+            sky,
+            rate,
+            noise,
+            saturation,
+        )
+        self.rng = np.random.default_rng(seed)
+        self.pointing: tuple[float, float] | None = None
+        self.jit = np.zeros(2)
+
+    def centre(self, when: datetime) -> np.ndarray:
+        m = self.ephem.at(when)
+        if self.pointing is None:
+            return np.array([1e9, 1e9])
+        o = offset_of(self.pointing[0], self.pointing[1], m)
+        return self.c_field + self.perr + self.jit - self.J @ o
+
+    def lit(self, X: np.ndarray, Y: np.ndarray, when: datetime) -> np.ndarray:
+        """0..1: how lit each detector point is (a ramp over the seeing)."""
+        m = self.ephem.at(when)
+        C = self.centre(when)
+        R = m.radius / self.scale
+        dx, dy = X - C[0], Y - C[1]
+        limb = R - np.hypot(dx, dy)
+        sx = self.Jinv[0, 0] * dx + self.Jinv[0, 1] * dy  # arcsec east
+        sy = self.Jinv[1, 0] * dx + self.Jinv[1, 1] * dy  # arcsec north
+        u = unit_pa(m.bright_pa)
+        along = sx * u[0] + sy * u[1]
+        across = -sx * u[1] + sy * u[0]
+        xt = (1.0 - 2.0 * m.illuminated) * np.sqrt(np.maximum(m.radius**2 - across**2, 0.0))
+        term = (along - xt) / self.scale
+        return np.clip(0.5 + np.minimum(limb, term) / self.seeing, 0.0, 1.0)
+
+    def image(self, exposure: float, b: int, when: datetime) -> np.ndarray:
+        w, h = self.sensor[0] // b, self.sensor[1] // b
+        x = (np.arange(w) + 0.5) * b - 0.5
+        y = (np.arange(h) + 0.5) * b - 0.5
+        X, Y = np.meshgrid(x, y)
+        img = self.sky + self.rate * exposure * self.lit(X, Y, when)
+        img = img + self.rng.normal(0.0, self.noise, img.shape)
+        return np.clip(img, 0.0, self.sat)
+
+    def fiber_light(self, start: datetime, exptime: float) -> float:
+        """The fraction of the fiber lit, over the exposure."""
+        r = self.fiber_radius
+        ang = np.linspace(0, 2 * math.pi, 8, endpoint=False)
+        px = np.concatenate([[0.0], 0.5 * r * np.cos(ang), r * np.cos(ang)]) + self.fiber[0]
+        py = np.concatenate([[0.0], 0.5 * r * np.sin(ang), r * np.sin(ang)]) + self.fiber[1]
+        f = [
+            float(self.lit(px, py, start + timedelta(seconds=exptime * (k + 0.5) / 5)).mean())
+            for k in range(5)
+        ]
+        return float(np.mean(f))
+
+
+class FakeMount:
+    def __init__(self, sky: FakeMoonSky, slew_time: float = 4.0) -> None:
+        self.sky, self.slew_time = sky, slew_time
+        self.calls: list[tuple[float, float]] = []
+
+    async def slew(self, ra_h: float, dec: float) -> dict[str, Any]:
+        self.calls.append((ra_h, dec))
+        await self.sky.clock.sleep(self.slew_time)
+        self.sky.pointing = (ra_h, dec)
+        self.sky.jit = self.sky.rng.normal(0.0, self.sky.jitter, 2)
+        return {"ok": True, "ra_hours": round(ra_h, 6), "dec_deg": round(dec, 5)}
+
+
+class FakeLimbGuider:
+    """A guider that is not guiding and answers ``/snapshot``."""
+
+    def __init__(self, sky: FakeMoonSky, readout: float = 0.8, state: str = "idle") -> None:
+        self.sky, self.readout, self.state = sky, readout, state
+        self.fiber = [879.0, 675.0]
+        self.snapshots: list[float] = []
+
+    async def status(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "plate_scale": self.sky.scale,
+            "fiber_nominal": self.fiber,
+            "target": self.fiber,
+        }
+
+    async def snapshot(
+        self, exposure: float, *, max_side: int = 1024, timeout: float = 60.0
+    ) -> dict[str, Any]:
+        if self.state in ("guiding", "acquiring", "lost"):
+            raise RuntimeError("guider: 409 guiding: stop the guide loop before a snapshot")
+        self.snapshots.append(exposure)
+        clock = self.sky.clock
+        b = max(1, math.ceil(max(self.sky.sensor) / max_side))
+        await clock.sleep(exposure)
+        end = clock.utc()
+        img = self.sky.image(exposure, b, end - timedelta(seconds=exposure / 2))
+        await clock.sleep(self.readout)
+        return {
+            "image": img,
+            "binning": b,
+            "roi": {"x": 0, "y": 0, "width": self.sky.sensor[0], "height": self.sky.sensor[1]},
+            "exposure": exposure,
+            "utc_end": end.isoformat(),
+            "max_adu": float(img.max()),
+        }
+
+
+class FakeMoonKiwiSpec(fs.FakeKiwiSpec):
+    """KiwiSpec seeing the hidden fiber's share of the Moon (with the
+    surface's brightness varying by ``surface`` from place to place)."""
+
+    def __init__(
+        self,
+        sky: FakeMoonSky,
+        lit_counts: float = 1.0e5,
+        readout: float = 20.0,
+        surface: float = 0.15,
+    ) -> None:
+        super().__init__(expmeter=False)
+        self.sky, self.lit_counts, self.readout, self.surface = sky, lit_counts, readout, surface
+        self.starts: list[datetime] = []
+
+    async def expose(self, **frame: Any) -> dict[str, Any]:
+        self.frames.append(frame)
+        start = self.sky.clock.utc()
+        self.starts.append(start)
+        f = self.sky.fiber_light(start, float(frame["exptime"]))
+        var = 1.0 + self.surface * math.sin(0.7 * len(self.frames))
+        self.counts.append(120.0 + self.lit_counts * f * var)
+        return {"id": len(self.frames), "state": "queued"}
+
+    async def job(self, job_id: int, wait: float = 0.0) -> dict[str, Any]:
+        f = self.frames[job_id - 1]
+        end = self.starts[job_id - 1] + timedelta(seconds=float(f["exptime"]) + self.readout)
+        clock = self.sky.clock
+        left = (end - clock.utc()).total_seconds()
+        if left > 0 and wait > 0:
+            await clock.sleep(min(wait, left))
+            left = (end - clock.utc()).total_seconds()
+        if left > 0:
+            return {"id": job_id, "state": "running", "results": []}
+        name = f"n20261216.{f['object']}.test.{job_id:04d}.fits"
+        res = {
+            "file": name,
+            "exptime": f["exptime"],
+            "test": True,
+            "start_utc": self.starts[job_id - 1].isoformat(),
+        }
+        return {"id": job_id, "state": "done", "results": [res]}
+
+
+# -- the command line ------------------------------------------------------------------
+
+
+def add_arguments(p: argparse.ArgumentParser) -> None:
+    """``limb``'s own options (fiber_sweep's parser)."""
+    g = p.add_argument_group("limb (the Moon-limb fiber finder)")
+    g.add_argument("--control-dir", help="limb: the enclosure's sequencer control directory")
+    g.add_argument(
+        "--mount-name", help="limb: the telescope as the sequencer names it (default: lower case)"
+    )
+    g.add_argument("--operator", default="fiber_sweep", help="limb: who sends the slews")
+    g.add_argument("--max-steps", type=int, default=20, help="limb: spectra at most (20)")
+    g.add_argument("--min-steps", type=int, default=6, help="limb: spectra at least (6)")
+    g.add_argument(
+        "--stop-px",
+        type=float,
+        default=3.0,
+        help="limb: stop when the estimate's 2 sigma is under (3)",
+    )
+    g.add_argument("--min-moon-alt", type=float, default=20.0, help="limb: deg (20)")
+    g.add_argument(
+        "--max-offset", type=float, default=2400.0, help="limb: arcsec from the Moon at most"
+    )
+    g.add_argument(
+        "--angles",
+        type=fs._floats,
+        default=list(ANGLES),
+        help="limb: limb orientations, deg from the bright limb's midpoint",
+    )
+    g.add_argument("--limb-settle", type=float, default=2.0, help="limb: s after each slew (2)")
+    g.add_argument("--lead", type=float, default=25.0, help="limb: first slew's lead, s (25)")
+    g.add_argument("--snap-after", type=float, default=1.0, help="limb: FAU frames until s after")
+    g.add_argument("--fau-exptime", type=float, default=0.05, help="limb: first FAU exposure s")
+    g.add_argument("--fau-min-exptime", type=float, default=0.001)
+    g.add_argument("--fau-max-exptime", type=float, default=1.0)
+    g.add_argument("--fau-max", type=int, default=1024, help="limb: FAU frame side at most (px)")
+    g.add_argument("--fau-saturation", type=float, default=60000.0)
+    g.add_argument(
+        "--fau-lit-adu", type=float, default=2000.0, help="limb: a flat FAU frame over this is lit"
+    )
+    g.add_argument("--parity", type=int, help="limb: FAU parity (+1/-1; default the guider's)")
+    g.add_argument("--fiber-radius", type=float, default=3.0, help="limb: FAU px (3)")
+    g.add_argument(
+        "--light-sigma", type=float, default=0.15, help="limb: light fraction's scatter (0.15)"
+    )
+    g.add_argument("--lit-frac", type=float, default=0.6)
+    g.add_argument("--dark-frac", type=float, default=0.25)
+    g.add_argument("--min-contrast", type=float, default=1.0e5, help="limb: lit-dark ADU (1e5)")
+    g.add_argument("--lit-min", type=float, default=1.5e5, help="limb: ADU (1.5e5)")
+    g.add_argument(
+        "--site",
+        type=fs._floats,
+        default=list(MINERVA_SITE),
+        help="limb: lat,lon east,elev m (MINERVA)",
+    )
+    g.add_argument("--at", help="limb --dry-run: the UTC time to plan for (default now)")
+    g.add_argument(
+        "--dry-fiber",
+        type=fs._floats,
+        default=[72.0, -54.0],
+        help="limb --dry-run: the hidden fiber's offset from the configured pixel",
+    )
+
+
+async def amain(a: argparse.Namespace, fakes: tuple[Any, ...] | None = None) -> int:
+    if a.exptime is None:
+        a.exptime = 2.0
+    if not 0 < a.exptime <= 10.0:
+        raise SystemExit("limb: --exptime must be short (0-10 s; 1-3 s)")
+    site = tuple(a.site)
+    if fakes is not None:
+        guider, spec, weather, mount, ephem, clock = fakes
+        hunt = LimbHunt(a, guider, spec, weather, mount, ephem)
+        hunt.use_clock(clock)
+        if a.frame_command:
+            hunt.fetch = spec.fake_frame
+        return await hunt.run()
+    if a.dry_run:
+        return await dry_run(a, site)
+    if not (a.guider and a.kiwispec and a.weather and a.control_dir):
+        raise SystemExit("--guider, --kiwispec, --weather and --control-dir are required")
+    from robofast.devices.kiwispec_service import KiwiSpecRemote
+    from robofast.guider.service import GuiderRemote
+
+    guider = GuiderRemote(a.guider, scope=a.telescope, timeout=30.0)
+    spec = KiwiSpecRemote(a.kiwispec, client=f"fiber_sweep/{a.telescope}", queue_wait=a.queue_wait)
+    mount = ManualMount(a.control_dir, a.mount_name or a.telescope.lower(), a.operator)
+    if not mount.session().get("active"):
+        raise SystemExit(
+            f"{mount.name} is not in an active manual session in {a.control_dir}: take it first"
+        )
+    hunt = LimbHunt(a, guider, spec, fs.Weather(a.weather), mount, MoonEphemeris(site))
+    return await hunt.run()
+
+
+async def dry_run(a: argparse.Namespace, site: tuple[float, ...]) -> int:
+    """Print the first placement for the real Moon (now or ``--at``), then
+    rehearse the whole hunt against fakes with that Moon."""
+    when = datetime.fromisoformat(a.at) if a.at else datetime.now(UTC)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    moon = MoonEphemeris(site).exact(when)  # type: ignore[arg-type]
+    print(f"Moon at {when.isoformat(timespec='seconds')}: {moon.as_json()}")
+    if moon.alt < a.min_moon_alt:
+        print(f"refused: the Moon is at {moon.alt:.1f} deg, under {a.min_moon_alt}")
+        return 3
+    scale = a.plate_scale or 0.265
+    plan = plan_cut(moon, Mapping(scale, 1, np.zeros(2)), None, (), None, a.max_offset)
+    ra, dec = place_at(moon, plan.offset)
+    print(
+        f'first placement: limb PA {plan.psi:.1f} deg, offset east {plan.offset[0]:.1f}"'
+        f' north {plan.offset[1]:.1f}" -> slew ra {ra:.6f} h, dec {dec:.5f} deg '
+        f'(Moon radius {moon.radius:.0f}" = {moon.radius / scale:.0f} FAU px)'
+    )
+    clock = VirtualClock(when)
+    ephem = LinearMoon.like(moon)
+    fib = (879.0 + a.dry_fiber[0], 675.0 + a.dry_fiber[1])
+    sky = FakeMoonSky(clock, ephem, scale=scale, fiber=fib)
+    hunt = LimbHunt(
+        a, FakeLimbGuider(sky), FakeMoonKiwiSpec(sky), fs.FakeWeather(a.dry_wind),
+        FakeMount(sky), ephem,
+    )  # fmt: skip
+    hunt.use_clock(clock)
+    if a.frame_command:
+        hunt.fetch = hunt.spec.fake_frame
+    else:
+        a.frame_command = "dry-run"
+        hunt.fetch = hunt.spec.fake_frame
+    code = await hunt.run()
+    print(f"rehearsal (fakes, hidden fiber at {fib}): exit {code}; log {a.log}")
+    return code

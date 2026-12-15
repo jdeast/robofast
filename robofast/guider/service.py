@@ -50,6 +50,13 @@ calibrated) or 503 (a device failed).
   operator's sky-PA override (shown in the status, kept with its date).
 * ``POST /locate`` -- find the fiber with the backlight; it becomes the
   target. 409 while guiding.
+* ``POST /snapshot`` (or ``GET /snapshot?...``) ``{"exposure"?: s,
+  "max"?: N, "x"?, "y"?, "width"?, "height"?}`` -- one exposure now
+  (default: the guide exposure, the whole sensor), binned to at most N
+  pixels a side (default 1024, at most 4096) and encoded as ``/frame``,
+  with ``roi``, ``binning``, ``sensor``, ``exposure``, ``utc_end`` and
+  ``max_adu`` (unbinned). A frame on demand while not guiding (the fiber
+  hunt's Moon limb, docs/fiber_sweep.md). 409 while guiding or busy.
 * ``POST /reconnect`` -- stop guiding (if it is), close the guide camera and
   open it again (the recovery ladder's ``reconnect`` rung for the
   ``guider`` device, docs/recovery.md; legacy ``imager.recover()``'s
@@ -893,6 +900,40 @@ class GuiderService:
             "scope": self.config.scope,
         }
 
+    async def snapshot(self, args: dict[str, Any]) -> dict[str, Any]:
+        """One exposure of ``exposure`` s (default: the guide exposure) of
+        the window ``x``, ``y``, ``width``, ``height`` (default: the whole
+        sensor), binned to at most ``max`` px a side (default 1024), encoded
+        as ``/frame`` encodes its frame. Refused (409) while the guide loop
+        runs or the camera is busy: it never disturbs guiding."""
+        g = self.guider
+        self._refuse_if_busy()
+        if g.running:
+            raise _HTTPError(409, "guiding: stop the guide loop before a snapshot")
+        exposure = _positive(args.get("exposure", g.config.exposure), 60.0)
+        max_side = max(8, min(int(args.get("max", 1024)), 4096))
+        w, h = g.camera.sensor
+        roi = None
+        if any(k in args for k in ("x", "y", "width", "height")):
+            x, y = int(args.get("x", 0)), int(args.get("y", 0))
+            rw, rh = int(args.get("width", w - x)), int(args.get("height", h - y))
+            if x < 0 or y < 0 or rw < 4 or rh < 4 or x + rw > w or y + rh > h:
+                raise _HTTPError(400, f"window {x},{y} {rw}x{rh} not on the {w}x{h} sensor")
+            roi = ROI(x, y, rw, rh)
+        async with self._hold("snapshot"):
+            f = await g.camera.expose(exposure, roi, g.config.gain)
+        binned, factor = bin_to(f.data, max_side)
+        return {
+            **encode_array(binned),
+            "binning": factor,
+            "roi": f.roi.as_json(),
+            "sensor": [w, h],
+            "exposure": f.exposure,
+            "utc_end": None if f.utc_end is None else f.utc_end.isoformat(),
+            "max_adu": float(np.max(f.data)),
+            "scope": self.config.scope,
+        }
+
     async def _respond(self, method: str, target: str, body: bytes) -> tuple[int, Any]:
         g = self.guider
         url = urlparse(target)
@@ -911,6 +952,10 @@ class GuiderService:
                 return 200, self.registry.as_json()
             if method == "GET" and parts == ["frame"]:
                 return 200, self.frame(int(query.get("max", 128)))
+            if parts == ["snapshot"] and method in ("GET", "POST"):
+                # One exposure on demand, not guiding (the fiber hunt's
+                # Moon limb: robofast.sites.minerva.fiber_limb).
+                return 200, await self.snapshot({**query, **args})
             if method != "POST":
                 raise _HTTPError(404, f"no {method} {url.path}")
             if parts == ["stop"]:
@@ -1650,6 +1695,15 @@ class GuiderRemote:
     async def fiber_offset(self, dx: float, dy: float) -> dict[str, Any]:
         """The guide setpoint to the fiber pixel plus ``(dx, dy)`` FAU px."""
         return await self._call("POST", "/fiber_offset", {"dx": dx, "dy": dy})
+
+    async def snapshot(
+        self, exposure: float, *, max_side: int = 1024, timeout: float = 60.0
+    ) -> dict[str, Any]:
+        """One full-sensor exposure while not guiding (``POST /snapshot``):
+        the encoded, binned frame with its ``roi``, ``binning``, ``exposure``
+        and ``utc_end`` (:func:`robofast.frameview.decode_array`)."""
+        body = {"exposure": float(exposure), "max": int(max_side)}
+        return await self._call("POST", "/snapshot", body, timeout=timeout)
 
     async def roi_size(self, size: int) -> dict[str, Any]:
         """The guide window's side (px), centred on the setpoint."""

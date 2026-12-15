@@ -1,0 +1,252 @@
+"""The Moon-limb fiber finder (``fiber_sweep limb``,
+robofast.sites.minerva.fiber_limb) against its fakes: the limb fit, the
+light classes and the feasible region, the whole hunt with the Moon
+drifting and the mount jittering, its refusals, its slews through the
+sequencer's manual channel, and the guider's ``/snapshot``."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+from datetime import UTC, datetime
+
+import httpx
+import numpy as np
+import pytest
+
+from robofast.frameview import decode_array
+from robofast.guider.service import GuiderRemote, GuiderService
+from robofast.sites.minerva import fiber_limb as fl
+from robofast.sites.minerva import fiber_sweep as fs
+
+from .test_guider_loop import _service_config
+
+T0 = datetime(2026, 12, 16, 1, 0, tzinfo=UTC)
+CONFIGURED = (879.0, 675.0)
+
+
+def rows(path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def rig(fiber, *, seed=2, alt=50.0, jitter=8.0, parity=-1, state="idle"):
+    """The fakes: a Moon drifting 2 FAU px/s (0.53"/s) off a sidereal mount."""
+    clock = fl.VirtualClock(T0)
+    ephem = fl.LinearMoon(T0, rate=(0.45, 0.28), alt=alt)
+    sky = fl.FakeMoonSky(clock, ephem, fiber=fiber, seed=seed, jitter=jitter, parity=parity)
+    guider = fl.FakeLimbGuider(sky, state=state)
+    spec = fl.FakeMoonKiwiSpec(sky)
+    mount = fl.FakeMount(sky)
+    return sky, (guider, spec, fs.FakeWeather(5.0), mount, ephem, clock)
+
+
+def limb_args(log, *extra):
+    return [
+        "limb", "--telescope", "T4", "--log", str(log), "--frame-command", "fetch {file}",
+        "--trace-frame", "trace", "--exptime", "2", "--max-steps", "20", *extra,
+    ]  # fmt: skip
+
+
+async def test_regression_20261215_a_moon_limb_hunt_finds_a_fiber_far_from_its_configured_pixel(
+    tmp_path,
+):
+    # T4's fiber was not within 45 px of its configured pixel (the star grid
+    # hunt, 2026-12-15); the limb hunt finds one 90 px away, anywhere in the
+    # field, with the Moon drifting 2 px/s and 8 px of pointing jitter.
+    hidden = (CONFIGURED[0] + 72.0, CONFIGURED[1] - 54.0)
+    assert math.hypot(hidden[0] - CONFIGURED[0], hidden[1] - CONFIGURED[1]) == 90.0
+    _, fakes = rig(hidden)
+    _, spec, _, mount, _, _ = fakes
+    log = tmp_path / "limb.jsonl"
+    code = await fs.amain(limb_args(log), limb=fakes)
+    r = rows(log)
+    end = [x for x in r if x["event"] in ("found", "estimate")][-1]
+    assert code == 0 and end["event"] == "found"
+    assert end["steps"] <= 20
+    assert math.hypot(end["x"] - hidden[0], end["y"] - hidden[1]) <= 3.0
+    assert math.hypot(end["dx"] - 72.0, end["dy"] + 54.0) <= 3.0
+    assert 2.0 * max(end["sx"], end["sy"]) <= 3.0
+    steps = [x for x in r if x["event"] == "limb_step"]
+    assert len(steps) == end["steps"] == len(mount.calls) == len(spec.frames)
+    # Short spectra of this telescope alone, named fiblimbNN.
+    assert {f["exptime"] for f in spec.frames} == {2.0}
+    assert all(f["telescopes"] == ["T4"] for f in spec.frames)
+    assert spec.frames[0]["object"] == "fiblimb00"
+    # Lit, dark (and maybe straddling) steps; the sky->FAU mapping learnt
+    # (the fake's FAU is mirrored: the guider's parity hint was wrong).
+    classes = [x for x in r if x["event"] == "limb_estimate"][-1]["classes"]
+    assert {"lit", "dark"} <= set(classes)
+    assert steps[-1]["mapping"]["parity"] == -1
+    assert abs(((steps[-1]["mapping"]["theta"] - 103.0 + 180) % 360) - 180) < 1.0
+    # Every step re-slews near the Moon, never far from it.
+    for s in steps:
+        assert math.hypot(*s["offset_arcsec"]) < 1300.0
+        assert s["fau"] and s["fau"][0]["kind"] in ("limb", "edge", "none")
+    assert r[-1]["event"] == "end"
+
+
+async def test_a_straddle_puts_the_fiber_on_the_edge():
+    # A frame lit left of x = 500 (detector px), a 4 px ramp.
+    h, w, b = 100, 400, 2
+    x = (np.arange(w) + 0.5) * b - 0.5
+    img = np.tile(300.0 + 2.0e4 * np.clip(0.5 + (500.0 - x) / 4.0, 0, 1), (h, 1))
+    fr = fl.FauFrame(img, 0, 0, b, 0.05, T0)
+    limb = fl.analyse(fr, radius_px=3400.0)
+    assert limb.kind in ("limb", "edge")
+    assert limb.normal[0] == pytest.approx(1.0, abs=0.02)  # lit -> dark: +x
+    assert limb.point[0] == pytest.approx(500.0, abs=1.5)
+
+    def region(cls: str, frac: float) -> tuple[float, float]:
+        f = fl.Feasible(fr)
+        c = f.constraint(0, 0.0, fr, limb, np.zeros(2), fiber_radius=3.0)
+        c.cls, c.frac = cls, frac
+        f.constraints.append(c)
+        reg, _ = f.region()
+        xs = f.X[reg]
+        return float(xs.min()), float(xs.max())
+
+    lo, hi = region("straddle", 0.5)
+    assert 490.0 < lo and hi < 510.0  # the edge, and nowhere else
+    assert region("lit", 1.0)[1] < 505.0
+    assert region("dark", 0.0)[0] > 495.0
+    # The light: darkest dark, brightest lit, between is a straddle.
+    classes, levels = fl.classify([6.1e4, 3.0e5, 1.8e5, 2.6e5, 6.3e4])
+    assert classes == ["dark", "lit", "straddle", "lit", "dark"]
+    assert levels["contrast"] == pytest.approx(2.39e5)
+    fracs = fl.light_fractions([6.1e4, 3.0e5, 1.8e5], classes[:3], levels, 1.0e5)
+    assert fracs[2] == pytest.approx(0.498, abs=0.01)
+    # Too little contrast: all dark (or all lit over --lit-min).
+    assert fl.classify([6.0e4, 6.3e4])[0] == ["dark", "dark"]
+    assert fl.classify([3.0e5, 3.1e5])[0] == ["lit", "lit"]
+
+
+async def test_the_limb_fit_is_right_on_a_saturated_disc():
+    sky, (guider, *_rest, clock) = rig((900.0, 600.0))
+    sky.pointing = fl.place_at(sky.ephem.at(T0), 900.0 * fl.unit_pa(250.0 + 20.0))
+    doc = await guider.snapshot(2.0, max_side=1024)  # 4e5 ADU/s x 2 s: far over 65535
+    fr = fl.FauFrame.from_doc(doc, T0)
+    assert float((fr.img >= 65535.0).mean()) > 0.2
+    R = 900.0 / 0.265
+    limb = fl.analyse(fr, R)
+    assert limb.kind == "limb" and limb.saturated > 0.9
+    truth = sky.centre(fr.utc_mid)
+    # The edge is where the light falls to half the saturation level: out
+    # by under 2 px for this ramp; the centre is that far along the normal.
+    d = math.hypot(*(limb.point - truth)) - R
+    assert abs(d) < 2.5
+    assert np.hypot(*(limb.centre - truth)) < 8.0
+    u = (limb.point - truth) / np.hypot(*(limb.point - truth))
+    assert float(np.dot(u, limb.normal)) > math.cos(math.radians(1.0))
+    # The hunt shortens the next FAU exposure.
+    a = fs.parser().parse_args(limb_args("x.jsonl", "--fau-exptime", "2"))
+    hunt = fl.LimbHunt(a, guider, None, None, None, sky.ephem)
+    hunt.use_clock(clock)
+    await hunt.snapshot()
+    assert hunt.fau_exp == 0.5
+
+
+@pytest.mark.parametrize("why", ["moon_low", "guiding"])
+async def test_the_limb_hunt_refuses_with_the_moon_low_or_the_guider_guiding(tmp_path, why):
+    _, fakes = rig((900.0, 600.0), alt=15.0 if why == "moon_low" else 50.0,
+                   state="guiding" if why == "guiding" else "idle")  # fmt: skip
+    log = tmp_path / "l.jsonl"
+    assert await fs.amain(limb_args(log), limb=fakes) == 3
+    refused = [x for x in rows(log) if x["event"] == "refused"]
+    assert refused and ("deg, under 20" in refused[0]["why"] or "guiding" in refused[0]["why"])
+    assert fakes[3].calls == [] and fakes[1].frames == []  # nothing moved, nothing exposed
+
+
+async def test_the_limb_hunt_stops_when_the_moon_sets(tmp_path):
+    _, fakes = rig((900.0, 600.0))
+    ephem = fakes[4]
+    at = ephem.at
+
+    def setting(when):  # under 20 deg from the third step on
+        m = at(when)
+        late = (when - T0).total_seconds() > 60.0
+        return fl.MoonState(m.when, m.ra_h, m.dec, m.radius, m.bright_pa, m.illuminated,
+                            15.0 if late else 50.0, m.az)  # fmt: skip
+
+    ephem.at = setting
+    log = tmp_path / "l.jsonl"
+    assert await fs.amain(limb_args(log), limb=fakes) == 2
+    stopped = next(x for x in rows(log) if x["event"] == "stopped")
+    assert "under 20" in stopped["why"] and 0 < stopped["done"] < 5
+
+
+def test_the_command_line_dry_run_prints_the_first_placement(tmp_path, capsys):
+    log = tmp_path / "dry.jsonl"
+    code = fs.main(
+        ["limb", "--telescope", "T4", "--log", str(log), "--dry-run",
+         "--at", "2026-12-16T00:00:00", "--max-steps", "8"]
+    )  # fmt: skip
+    out = capsys.readouterr().out
+    assert "first placement" in out and "'alt': 50.7" in out
+    assert code in (0, 4)  # rehearsed against fakes: nothing was contacted
+    assert any(x["event"] == "limb_step" for x in rows(log))
+    late = fs.main(
+        ["limb", "--telescope", "T4", "--log", str(log), "--dry-run",
+         "--at", "2026-12-16T08:00:00"]
+    )  # fmt: skip
+    assert late == 3 and "refused" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        fs.main(["limb", "--telescope", "T4", "--log", str(log), "--exptime", "30", "--dry-run"])
+
+
+async def test_the_limb_hunt_slews_only_through_the_manual_channel(tmp_path):
+    control = tmp_path / "control"
+    m = fl.ManualMount(str(control), "t4", "tester", timeout=5.0, poll=0.01)
+
+    async def sequencer(ok: bool) -> None:
+        # The sequencer: pick the command up, answer in holds.json.
+        while not list((control / "inbox").glob("*.json")):
+            await asyncio.sleep(0.01)
+        (path,) = list((control / "inbox").glob("*.json"))
+        cmd = json.loads(path.read_text())
+        path.unlink()
+        assert cmd["action"] == "command" and cmd["telescopes"] == ["t4"]
+        assert cmd["manual"] == {"op": "slew", "ra_hours": 22.5, "dec_deg": -7.25}
+        res = {"id": cmd["id"], "ok": ok, "op": "slew"}
+        if not ok:
+            res["error"] = "the enclosure is not open yet"
+        (control / "holds.json").write_text(json.dumps({"manual": {"t4": {"results": [res]}}}))
+
+    task = asyncio.create_task(sequencer(True))
+    r = await m.slew(22.5, -7.25)
+    await task
+    assert r["ok"]
+    task = asyncio.create_task(sequencer(False))
+    with pytest.raises(fs.SweepStopped, match="not open"):
+        await m.slew(22.5, -7.25)
+    await task
+
+
+async def test_the_guider_takes_a_snapshot_only_when_not_guiding(tmp_path):
+    svc = await GuiderService(_service_config(tmp_path / "g", calibrations={})).start()
+    remote = GuiderRemote(svc.url, scope="t2")
+    try:
+        doc = await remote.snapshot(0.01, max_side=256)
+        w, h = svc.guider.camera.sensor
+        assert doc["roi"] == {"x": 0, "y": 0, "width": w, "height": h}
+        assert doc["sensor"] == [w, h] and doc["exposure"] == 0.01 and doc["utc_end"]
+        img = decode_array(doc)
+        assert max(img.shape) <= 256 and img.shape[1] == w // doc["binning"]
+        fr = fl.FauFrame.from_doc(doc, T0)
+        assert fr.b == doc["binning"] and fr.utc_mid.tzinfo is not None
+        async with httpx.AsyncClient(base_url=svc.url, trust_env=False, timeout=30) as http:
+            r = await http.get("/snapshot?exposure=0.01&x=10&y=20&width=64&height=32&max=64")
+            assert r.status_code == 200
+            assert r.json()["roi"] == {"x": 10, "y": 20, "width": 64, "height": 32}
+            bad = await http.post("/snapshot", json={"x": w - 2, "width": 64})
+            assert bad.status_code == 400
+            # While the guide loop runs: refused, guiding untouched.
+            svc.guider._task = asyncio.create_task(asyncio.sleep(30))
+            try:
+                r = await http.post("/snapshot", json={"exposure": 0.01})
+                assert r.status_code == 409 and "guiding" in r.json()["error"]
+            finally:
+                svc.guider._task.cancel()
+                svc.guider._task = None
+    finally:
+        await svc.stop()

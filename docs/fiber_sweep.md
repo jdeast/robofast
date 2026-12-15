@@ -1,4 +1,4 @@
-# Fiber-focus and fiber-position sweeps, and the fiber hunt
+# Fiber-focus and fiber-position sweeps, and the fiber hunts
 
 How to measure `autofocus.fiber_focus_offset` and `guide.fiber_offset`
 (docs/guider.md, "Fiber offsets") on the sky, one telescope at a time,
@@ -90,6 +90,134 @@ the first point.
 A find is within one step of the fiber (the first partial overlap stops
 it): refine it with an `xy` sweep there, then put the offset in the
 guider config's `guide.fiber_offset`.
+
+## Finding a fiber anywhere in the field: the Moon's limb
+
+The grid hunt searches a disc of ~50 px around the configured pixel, at
+~1 min a point. When the fiber is farther out (T4, 2026-12-15: ~95 % of
+the disc within 45 px ruled out, the fiber known to transmit), `limb`
+finds it anywhere in the FAU field in ~10-20 short spectra, with the
+Moon's bright limb as a moving edge
+(`robofast/sites/minerva/fiber_limb.py`):
+
+1. **Place the limb.** The telescope is slewed, through the sequencer's
+   manual-control channel (`slew`, through robofast's pointing model), to
+   the Moon's topocentric place (astropy) at the expected middle of the
+   next spectrum plus an offset that puts the bright limb across the FAU
+   field. The mount tracks sidereal, so the Moon drifts ~0.3-0.5"/s
+   (1-2 FAU px/s) against it; every step re-slews.
+2. **Expose.** One short KiwiSpec spectrum (`--exptime`, default 2 s, at
+   most 10), and FAU frames from the guider's `POST /snapshot` before,
+   during and just after it (the guider must not be guiding: `/snapshot`
+   refuses then). The FAU exposure starts at `--fau-exptime` (0.05 s; the
+   FAU is a 2 % pickoff) and is quartered while the lit side saturates,
+   doubled while it is faint.
+3. **Light.** The light on the telescope's trace (as the hunt measures
+   it: `--frame-command`, `--trace-frame`, `--light-adu`) is a fraction
+   of the way from the darkest step seen (dark) to the brightest (lit):
+   over `--lit-frac` (0.6) the fiber was lit, under `--dark-frac` (0.25)
+   dark, between it **straddled** the edge. All steps are reclassified at
+   every step. With less than `--min-contrast` (1e5 ADU) between them, all
+   are lit if over `--lit-min` (1.5e5), else dark.
+4. **Where the limb was.** The FAU frame nearest the spectrum's middle is
+   cut at halfway between the sky and the lit level (smoothed, despeckled:
+   saturation only flattens the lit side), and moved by the Moon's drift
+   the ephemeris predicts to the spectrum's middle. Averaged over the
+   fiber (`--fiber-radius`, 3 px) it predicts, for every FAU pixel, the
+   light a fiber there would have had. The edge is also fitted with a
+   circle of the Moon's radius tonight over the plate scale (robustly; a
+   line if that fits better: the terminator), and logged.
+5. **Where the fiber can be.** Each pixel's misfit is the sum over the
+   steps of the squared difference between the light measured and the
+   light predicted, in units of `--light-sigma` (0.15), each capped at 3
+   sigma: a lit step counts only light missing, a dark one only light too
+   much (the Moon's surface is not uniformly bright), a straddle both. With
+   lit and dark steps alone this is the intersection of half-planes; a
+   straddle puts the fiber on the edge, the best information of all; one
+   misjudged step does not empty the region. The region is the pixels
+   within 4 of the best misfit; the estimate their centroid (weighted by
+   the likelihood) with its scatter.
+6. **Halve it.** The next limb is placed through the region so it cuts it
+   in half, oriented along the region's longest direction among the limb
+   orientations `--angles` (deg from the bright limb's midpoint, default
+   -45,-22.5,0,22.5,45: there the crescent is wide enough that the
+   terminator stays out of the field). How the sky maps onto the FAU
+   (rotation, parity, pointing error) is learnt from the fitted limb
+   circles; the first step puts the bright limb's midpoint on the field's
+   centre, whatever the rotation.
+7. **Stop** when the estimate's 2-sigma is under `--stop-px` (3 px), after
+   at least `--min-steps` (6), with lit and dark both seen (logged as
+   `found`); or after `--max-steps` (20; logged as `estimate`, exit code
+   4). Exit codes: 0 found, 2 stopped, 3 refused, 4 not converged.
+
+The log has, per step, a `limb_step` row (the orientation `psi`, the
+offset from the Moon, the slew, the Moon's place and altitude, the
+spectrum, the FAU frames' times and exposures, the fitted edge, its kind
+and saturation, the light, its class, the sky->FAU mapping) and a
+`limb_estimate` row (all the classes, the dark and lit levels, the
+estimate). The result is the FAU pixel `x`, `y` (and `dx`, `dy` from the
+configured fiber pixel), which goes into the guider config's
+`guide.target`, after a refining `xy` sweep on a star there.
+
+**Safety.** It moves only the telescope, only with the sequencer's manual
+`slew` (the sequencer checks the manual session, its lease and the open
+enclosure), never more than `--max-offset` (2400") from the Moon's
+centre. It refuses to start while the guider is guiding, and refuses, or
+stops, with the Moon under `--min-moon-alt` (20 deg). It does not touch
+the guider's setpoint, focus or window, and ends where it is: `release`
+the telescope in the console.
+
+**Counts.** On KiwiSpec (2026-12-14, `--light-adu 5`, T4's daylight trace
+frame) a dark T4 trace measures ~6.1e4 +- 2e3, and Markab (V 2.5) gave
+~2e6 in 10 s on T1's trace. The Moon's bright limb, ~4-5 mag/arcsec^2,
+fills the fiber (~2 arcsec^2): roughly half Markab's rate, ~1e5 ADU/s,
+so 2 s gives a few 1e5, well over the dark. On the FAU (0.265"/px) the
+limb is ~1e5 ADU/s a pixel through the 2 % pickoff: 0.05 s is a few
+thousand ADU; the exposure adapts either way.
+
+### Worked example (2026-12-16, T4)
+
+At 01:00 UTC the Moon is at alt 51, az 192, 38 % lit, radius 916" (3458
+FAU px), its bright limb at PA 247.7. The dry run (nothing contacted)
+prints the first placement and rehearses the hunt against fakes with that
+Moon, a hidden fiber 90 px from the configured pixel, 2 px/s drift and 8
+px pointing jitter:
+
+```
+$ python -m robofast.sites.minerva.fiber_sweep limb --telescope T4 \
+    --log limb_dry.jsonl --dry-run --at 2026-12-16T01:00:00
+Moon at 2026-12-16T01:00:00+00:00: {... 'radius_arcsec': 916.3, 'bright_pa': 247.66,
+    'illuminated': 0.38, 'alt': 50.85, 'az': 192.1}
+first placement: limb PA 247.7 deg, offset east -847.5" north -348.3" -> slew
+    ra 22.704333 h, dec -7.01531 deg (Moon radius 916" = 3458 FAU px)
+rehearsal (fakes, hidden fiber at (951.0, 621.0)): exit 0; log limb_dry.jsonl
+```
+
+The log's last rows: steps alternating between PA 202.7 and 292.7 (the
+limb's orientations 45 deg either side of the midpoint), lit and dark
+steps and two straddles, then `found` after 18 steps at (950.98, 621.87),
+sigma ~1 px: `dx` +72, `dy` -53 from the configured pixel. On the sky:
+
+1. In the console's **Manual control**, `take` T4 (the enclosure open; do
+   not `guide_start`).
+2. Run, with the other telescopes free to observe (their traces are not
+   counted):
+
+   ```
+   python -m robofast.sites.minerva.fiber_sweep limb --telescope T4 \
+       --control-dir <the enclosure's control directory> \
+       --guider http://<T4 guider> --kiwispec http://<kiwispec> \
+       --weather <weather server> --frame-command '<command printing {file}>' \
+       --trace-frame <a daylight frame of T4's trace> --light-adu 5 \
+       --exptime 2 --max-steps 20 --log limb_T4_<night>.jsonl
+   ```
+
+   Each step is ~1 min (mostly KiwiSpec's readout): 20 steps ~25 min.
+3. If the first `limb_step` rows show `light` barely over the dark at
+   every step, lengthen `--exptime` (3 s); if their `fau` show no `limb`
+   kind, the pointing is far off (it stops after 3 such steps).
+4. `release` T4; put `x`, `y` in T4's guider config (`guide.target`) and
+   check it with an `xy` sweep on a star.
 
 ## Running it
 

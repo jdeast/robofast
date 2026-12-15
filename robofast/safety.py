@@ -615,6 +615,12 @@ class SafetySupervisor:
         self._stale_data: str | None = None
         self._dome = dome.grant(name, privileged=True)
         self._sm = safety_monitor.grant(name)
+        # Read-only and passive: why the monitor is unsafe (the robofast
+        # weather server's Action("WeatherStatus"); best effort, never
+        # disturbs the IsSafe reads' connection).
+        self._sm_why = safety_monitor.grant(f"{name}/weather-why", passive=True)
+        #: The weather bridge's reasons behind the last unsafe verdict, if read.
+        self._unsafe_why: list[str] | None = None
         self._oc = observing_conditions.grant(name) if observing_conditions else None
         self._tels = [t.grant(name) for t in telescopes]
         if self.config.park_before_close and not self._tels:
@@ -1301,7 +1307,11 @@ class SafetySupervisor:
             self._safe = False
             self._safe_since = None
             if changed:
-                self.timeline.event(self.name, "unsafe", reason=reason)
+                why = self._unsafe_why if reason == self._unsafe_verdict else None
+                if why:
+                    self.timeline.event(self.name, "unsafe", reason=reason, why=why)
+                else:
+                    self.timeline.event(self.name, "unsafe", reason=reason)
             self._revoke_lease(f"unsafe: {reason}")
             self._wake.set()
         self._reason = reason
@@ -1368,13 +1378,34 @@ class SafetySupervisor:
             return False, f"weather read failed: {exc}", False
         self._stale_data = None
         if is_safe is not True:
-            self._unsafe_verdict = f"SafetyMonitor.IsSafe={is_safe!r}"
+            verdict = f"SafetyMonitor.IsSafe={is_safe!r}"
+            if self._safe or verdict != self._reason:
+                # A new unsafe verdict: its "unsafe" event says why.
+                self._unsafe_why = await self._weather_why()
+            self._unsafe_verdict = verdict
             return False, self._unsafe_verdict, True
         self._unsafe_verdict = None
         if age is not None and not (0 <= float(age) <= self.config.stale_after):
             self._stale_data = f"weather data stale ({float(age):.1f} s old)"
             return False, self._stale_data, True
         return True, "safe", True
+
+    async def _weather_why(self) -> list[str] | None:
+        """The weather bridge's reasons for its unsafe verdict, from the
+        safety monitor's ``Action("WeatherStatus")`` (robofast's weather
+        server; docs/weather_bridge.md), bounded by 1 s; None if the monitor
+        does not say (another driver, an error, no reasons)."""
+        try:
+            raw = await self._sm_why.call(
+                "Action", "WeatherStatus", "", timeout=min(1.0, self.config.read_timeout)
+            )
+            reasons = json.loads(raw).get("reasons")
+        except Exception as exc:  # best effort: the verdict stands without it
+            log.debug("%s: weather status unreadable: %r", self.name, exc)
+            return None
+        if not isinstance(reasons, list) or not reasons:
+            return None
+        return [str(r)[:200] for r in reasons[:10]]
 
     async def _weather_loop(self) -> None:
         while not self._stopping:

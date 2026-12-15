@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import ipaddress
 import json
+import mimetypes
 import os
 import signal
 import smtplib
@@ -125,6 +126,11 @@ class EmailSink:
         msg["X-Robofast-Kind"] = n.kind
         msg["X-Robofast-Level"] = n.level
         msg.set_content(n.body)
+        for path in n.attachments:
+            p = Path(path)
+            ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+            maintype, subtype = ctype.split("/", 1)
+            msg.add_attachment(p.read_bytes(), maintype=maintype, subtype=subtype, filename=p.name)
         return msg
 
     def send_sync(self, n: Notification) -> None:

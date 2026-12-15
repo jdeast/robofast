@@ -11,10 +11,32 @@ Every coarse acquisition move measures it for free: the move should have
 taken the star by the offset it was given (``p`` pixels) and took it by
 ``q``. The ratio ``q/p`` (pixel space, as a complex number: rotation and
 scale, so a mirrored field's parity does not matter) is the calibration's
-error. A move of ``|p|`` pixels against ``jitter`` pixels of seeing
-measures the angle to ``jitter/|p|`` radians, so an acquisition's estimate
-weights its moves by ``|p|**2``; its uncertainty is the larger of that and
-the moves' scatter.
+error.
+
+**Noise and the shake gate** (JDE 2026-12-15: T4's 25 px wind shake read
+as a ~65 deg rotator error). The star's position on any one frame is off
+by ``noise`` pixels (rms, both axes together): seeing, and wind shake,
+which can be ten times the seeing. ``q`` is the difference of two such
+positions, so its component across ``p`` is off by ``noise`` pixels too,
+and one move measures the angle to ``sigma ~ noise / |p|`` radians. The
+noise is the largest of:
+
+* ``rotation_jitter_px``, the floor (seeing on a still night);
+* the star's scatter on the guide frames of the last
+  ``rotation_noise_age`` seconds (a reacquisition after a lost star, or the
+  previous target's guiding), or, when there are none and a significant
+  rotation is claimed, on ``rotation_noise_frames`` repeated acquisition
+  frames taken before acting on it (the loop measures; :meth:`set_noise`);
+* the moves' own fit residual, once there are three (four degrees of
+  freedom).
+
+A move shorter than ``rotation_noise_ratio`` times the noise (5: 1/5 rad,
++-11.5 deg a move) is **excluded**: logged and kept in the record, but it
+counts toward nothing (no ``skypa_mismatch``, no ``rotator_drift``, no
+rescue). An acquisition whose moves are all excluded is recorded with
+``excluded`` set and leaves the evidence run as it was. The estimate
+weights the remaining moves by ``|p|**2``; its uncertainty is the larger
+of ``noise / sqrt(sum |p|**2)`` and the moves' scatter.
 
 What is done with it, in order:
 
@@ -23,9 +45,10 @@ What is done with it, in order:
    ``rotation_alarm`` degrees and ``rotation_sigmas`` sigma) on one
    acquisition is a ``skypa_mismatch`` alarm at once. It is **not**
    applied.
-2. **Rescue**: an acquisition visibly failing (a move left more than
-   ``rotation_rescue_ratio`` of the distance, or went the wrong way) uses
-   the measured correction for the rest of that acquisition and its guiding
+2. **Rescue**: an acquisition visibly failing (a move that passed the gate
+   left more than ``rotation_rescue_ratio`` of the distance, or went the
+   wrong way) with a significant measured rotation uses the measured
+   correction for the rest of that acquisition and its guiding
    only (alarm ``rotation_rescue``). The next acquisition starts from the
    configured angle again.
 3. **Evidence**: ``rotation_evidence_n`` acquisitions in a row each
@@ -67,6 +90,16 @@ def _unit(theta_deg: float) -> complex:
     return cmath.rect(1.0, math.radians(theta_deg))
 
 
+def _fit(steps: list[tuple[complex, float]]) -> tuple[complex, float, float]:
+    """The moves' common correction, weighted by ``|p|**2``: (rotation and
+    scale as one complex number, the angle in degrees, the scale)."""
+    w = [m * m for _, m in steps]
+    z = sum(wi * t / abs(t) for wi, (t, _) in zip(w, steps, strict=True))
+    theta = _deg(z)
+    scale = sum(wi * abs(t) for wi, (t, _) in zip(w, steps, strict=True)) / sum(w)
+    return cmath.rect(scale, math.radians(theta)), theta, scale
+
+
 class RotationMonitor:
     """One guider's sky-PA check (module doc). ``config`` is the guider's
     :class:`~robofast.guider.loop.GuideConfig`; ``alarm(kind, message,
@@ -84,9 +117,14 @@ class RotationMonitor:
         self._alarm = alarm
         self.now_utc = now_utc or (lambda: datetime.now(UTC).isoformat(timespec="seconds"))
         self.changed: Callable[[], None] | None = None
-        #: This acquisition's accepted moves: (correction vs the base, |p|).
+        #: This acquisition's moves of a plausible scale: (correction vs the
+        #: base, |p|); the shake gate picks the ones used (module doc).
         self._steps: list[tuple[complex, float]] = []
         self._rejected = 0
+        #: This acquisition's measured position noise (px rms, both axes;
+        #: None: unmeasured) and where it came from.
+        self._noise: float | None = None
+        self._noise_source = ""
         #: Applied within this acquisition and its guiding only.
         self.rescue: complex = 1 + 0j
         #: Operator-visible override (after skypa_offset_changed): rotation
@@ -114,14 +152,64 @@ class RotationMonitor:
 
     # -- one acquisition -----------------------------------------------------------
 
-    def begin(self) -> None:
+    def begin(self, noise_px: float | None = None, source: str = "guide frames") -> None:
+        """A new acquisition; ``noise_px``: the star's recent position
+        scatter (px rms, both axes), if known."""
         self._steps = []
         self._rejected = 0
         self.rescue = 1 + 0j
+        self._noise = None
+        self._noise_source = ""
+        if noise_px is not None:
+            self.set_noise(noise_px, source)
+
+    def set_noise(self, noise_px: float, source: str) -> None:
+        """The star's measured position scatter (px rms, both axes)."""
+        if math.isfinite(noise_px):
+            self._noise = float(noise_px)
+            self._noise_source = source
+
+    @property
+    def noise_measured(self) -> bool:
+        return self._noise is not None
+
+    def noise(self) -> tuple[float, str]:
+        """The position noise used now (px rms, both axes) and its source:
+        the largest of the floor, the measured scatter and the moves' fit
+        residual (module doc)."""
+        best = (float(self.config.rotation_jitter_px), "floor")
+        if self._noise is not None and self._noise > best[0]:
+            best = (self._noise, self._noise_source)
+        fit = self._fit_noise()
+        if fit is not None and fit > best[0]:
+            best = (fit, "move fit")
+        return best
+
+    def _fit_noise(self) -> float | None:
+        """The position noise implied by the moves' scatter about their
+        common rotation and scale (three moves or more)."""
+        n = len(self._steps)
+        if n < 3:
+            return None
+        z = _fit(self._steps)[0]
+        # A move's displacement residual |p| |t - z| carries two positions'
+        # noise (2 noise**2); the fit took 2 of the 2n degrees of freedom.
+        ss = sum((m * abs(t - z)) ** 2 for t, m in self._steps)
+        return math.sqrt(ss / (2 * (n - 1)))
+
+    def passes(self, move_px: float) -> bool:
+        """Whether a move of ``move_px`` pixels passes the shake gate now
+        (module doc)."""
+        return move_px >= self.config.rotation_noise_ratio * self.noise()[0]
+
+    def _used(self) -> list[tuple[complex, float]]:
+        """The moves that pass the shake gate."""
+        return [s for s in self._steps if self.passes(s[1])]
 
     def step(self, predicted: complex, observed: complex) -> bool:
         """One coarse move: should have moved ``predicted`` pixels, moved
-        ``observed``. Returns whether the move was used."""
+        ``observed``. Returns whether the move is used (a plausible scale
+        and not shorter than the shake gate)."""
         c = self.config
         p, q = complex(predicted), complex(observed)
         if abs(p) < c.rotation_min_motion or abs(q) < c.rotation_min_motion:
@@ -134,30 +222,46 @@ class RotationMonitor:
             self._rejected += 1
             return False  # probably another star after the move
         self._steps.append((total, abs(p)))
-        return True
+        return self.passes(abs(p))
 
-    def estimate(self) -> dict[str, Any] | None:
-        """This acquisition's estimate so far (relative to the base)."""
-        if not self._steps:
-            return None
-        jitter = self.config.rotation_jitter_px
-        w = [m * m for _, m in self._steps]
-        z = sum(wi * t / abs(t) for wi, (t, _) in zip(w, self._steps, strict=True))
-        theta = _deg(z)
-        scale = sum(wi * abs(t) for wi, (t, _) in zip(w, self._steps, strict=True)) / sum(w)
-        formal = math.degrees(jitter / math.sqrt(sum(w)))
+    def _describe(self, steps: list[tuple[complex, float]]) -> dict[str, Any]:
+        noise, source = self.noise()
+        _, theta, scale = _fit(steps)
+        w = [m * m for _, m in steps]
+        formal = math.degrees(noise / math.sqrt(sum(w)))
         scatter = 0.0
-        if len(self._steps) >= 2:
-            d = [_deg(t / _unit(theta)) for t, _ in self._steps]
+        if len(steps) >= 2:
+            d = [_deg(t / _unit(theta)) for t, _ in steps]
             var = sum(wi * di * di for wi, di in zip(w, d, strict=True)) / sum(w)
             scatter = math.sqrt(var / (len(d) - 1))
         return {
             "theta_deg": round(theta, 2),
             "sigma_deg": round(max(formal, scatter), 2),
             "scale": round(scale, 4),
-            "moves": len(self._steps),
-            "largest_move_px": round(max(m for _, m in self._steps), 1),
+            "moves": len(steps),
+            "largest_move_px": round(max(m for _, m in steps), 1),
+            "noise_px": round(noise, 2),
+            "noise_source": source,
+            "excluded_moves": sum(not self.passes(m) for _, m in self._steps),
         }
+
+    def estimate(self) -> dict[str, Any] | None:
+        """This acquisition's estimate so far (relative to the base), from
+        the moves that pass the shake gate; None: none does."""
+        used = self._used()
+        return self._describe(used) if used else None
+
+    def _significant(self, theta: float, sigma: float) -> bool:
+        c = self.config
+        return abs(theta) > c.rotation_alarm and abs(theta) > c.rotation_sigmas * sigma
+
+    def needs_noise(self) -> bool:
+        """Whether a significant rotation is claimed with no measured noise
+        (the loop then measures it on repeated frames before acting)."""
+        if self._noise is not None or self.config.rotation_noise_frames <= 0:
+            return False
+        est = self.estimate()
+        return est is not None and self._significant(est["theta_deg"], est["sigma_deg"])
 
     def maybe_rescue(self, ratio: float, wrong_way: bool) -> dict[str, Any] | None:
         """The acquisition is visibly failing: apply this acquisition's
@@ -167,8 +271,8 @@ class RotationMonitor:
         if not c.rotation_learn or not (wrong_way or ratio > c.rotation_rescue_ratio):
             return None
         est = self.estimate()
-        if est is None:
-            return None
+        if est is None or not self._significant(est["theta_deg"], est["sigma_deg"]):
+            return None  # nothing measured past the shake: not the rotation
         z = cmath.rect(est["scale"], math.radians(est["theta_deg"]))
         if abs(self.rescue - z) < 1e-6:
             return None
@@ -189,14 +293,18 @@ class RotationMonitor:
         (``skypa_offset_changed``). ``context``: scope, port, the live sky
         PA's terms (skypa, parang, rotator) where known. Returns the
         record (None: nothing measured)."""
-        c = self.config
         est = self.estimate()
+        excluded = est is None
+        if excluded and self._steps:
+            # Every move shorter than the shake gate: kept for the record
+            # (what the moves said, all of them), counted toward nothing.
+            est = self._describe(self._steps)
         self._steps = []
         self.current = None
         if est is None:
             return None
         theta, sigma = est["theta_deg"], est["sigma_deg"]
-        significant = abs(theta) > c.rotation_alarm and abs(theta) > c.rotation_sigmas * sigma
+        significant = not excluded and self._significant(theta, sigma)
         over = _deg(self.override) if self.override != 1 else 0.0
         rec: dict[str, Any] = {
             "utc": self.now_utc(),
@@ -206,6 +314,7 @@ class RotationMonitor:
             "theta_vs_config_deg": round(theta + over, 2),
             "override_deg": round(over, 2) if self.override != 1 else None,
             "significant": significant,
+            "excluded": excluded,
             "rescued": self.rescued,
         }
         if "skypa" in context and context["skypa"] is not None:
@@ -223,7 +332,9 @@ class RotationMonitor:
                 f" {rec.get('skypa_config_deg', '?')} deg, rotator {context.get('rotator', '?')})",
                 **rec,
             )
-        if self.verify_pending:
+        if excluded:
+            pass  # shake: no evidence either way, and no verdict after a home
+        elif self.verify_pending:
             self._verify(rec)
         else:
             self._evidence(rec)

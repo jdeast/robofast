@@ -876,8 +876,21 @@ class LimbHunt(fs.Sweep):
             mask = ~on if mask is None else (mask | ~on)
             floor = a.light_adu
             self.write(
-                {"event": "mask", "trace_frame": a.trace_frame, "masked": float(mask.mean())}
+                {
+                    "event": "mask",
+                    "trace_frame": a.trace_frame,
+                    "trace_offset": a.trace_offset,
+                    "on_trace": float(on.mean()),
+                    "masked": float(mask.mean()),
+                }
             )
+            if float(on.mean()) < a.min_trace:
+                # Nothing could ever look lit (2026-12-15: a --trace-offset
+                # with no partner trace left no bins, and 20 steps all dark).
+                raise TraceRefused(
+                    f"the trace mask from {a.trace_frame} keeps {on.mean():.2%} of the frame,"
+                    f" under {a.min_trace:.2%}: check --trace-frame and --trace-offset"
+                )
         return mask, floor
 
     def first_plan(self, moon: MoonState) -> Plan:
@@ -920,7 +933,11 @@ class LimbHunt(fs.Sweep):
         fetch = self.fetch or (self.frame_light if a.frame_command else None)
         if fetch is None:
             raise SystemExit("limb needs --frame-command (the light on the trace)")
-        mask, floor = await self.setup_masks(fetch)
+        try:
+            mask, floor = await self.setup_masks(fetch)
+        except TraceRefused as exc:
+            self.write({"event": "refused", "why": str(exc)})
+            return 3
         lights: list[float] = []
         last_psi: float | None = None
         no_limb = 0
@@ -1055,6 +1072,19 @@ class LimbHunt(fs.Sweep):
                 done += 1
                 if no_limb >= 5 and (self.mapping is None or not self.mapping.known):
                     raise fs.SweepStopped("no limb in the FAU field in 5 steps: check the pointing")
+                if (
+                    len(lights) >= a.max_dark_steps
+                    and levels.get("contrast", 0.0) < a.min_contrast
+                    and set(classes) == {"dark"}
+                ):
+                    # The limb was seen but the trace never lit: the fiber is
+                    # not in the field, or the light is not measured (the
+                    # trace mask, --light-adu, --exptime).
+                    raise fs.SweepStopped(
+                        f"no light on the trace in {len(lights)} steps (contrast"
+                        f" {levels.get('contrast', 0.0):.3g} under {a.min_contrast:.3g}): the fiber"
+                        " is outside the FAU field, or check --trace-frame, --light-adu, --exptime"
+                    )
                 if (
                     est is not None
                     and done >= a.min_steps
@@ -1321,6 +1351,18 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
         help="limb: the --trace-frame is lit through this fiber and one other, whose "
         "traces lie this many raw rows away (theirs minus this one's: T1 -15, T2 +15)",
     )
+    g.add_argument(
+        "--min-trace",
+        type=float,
+        default=0.01,
+        help="limb: refuse if the trace mask keeps under this fraction of the frame (0.01)",
+    )
+    g.add_argument(
+        "--max-dark-steps",
+        type=int,
+        default=8,
+        help="limb: stop after this many steps with no light on the trace (8)",
+    )
     g.add_argument("--operator", default="fiber_sweep", help="limb: who sends the slews")
     g.add_argument(
         "--object", help="limb: the spectra's OBJECT (and file name; default fibhunt-<telescope>)"
@@ -1409,6 +1451,10 @@ async def amain(a: argparse.Namespace, fakes: tuple[Any, ...] | None = None) -> 
     return await hunt.run()
 
 
+class TraceRefused(Exception):
+    pass
+
+
 def pair_trace(img: np.ndarray, offset_px: float, block: int = fs.BIN) -> np.ndarray:
     """The traces of one fiber in a binned frame lit through two (no frame
     of it alone: T1 and T2, n20261212.HD177329.0003): its trace bins are
@@ -1431,11 +1477,18 @@ def pair_trace(img: np.ndarray, offset_px: float, block: int = fs.BIN) -> np.nda
 def fake_fetch(a: argparse.Namespace, spec: Any) -> Any:
     """The fake spectrograph's frames, the real ``--trace-frame`` and
     ``--mask-frame`` names standing for its own (they are not its jobs:
-    2026-12-15, a dry run with a real trace frame's name crashed)."""
+    2026-12-15, a dry run with a real trace frame's name crashed). With
+    ``--trace-offset`` the trace frame is lit through a second fiber too,
+    that far away, as the real one is."""
     names = {a.trace_frame: "trace", a.mask_frame: "mask"}
 
     async def fetch(file: str) -> np.ndarray:
-        return await spec.fake_frame(names.get(file, file) if file else file)
+        img = await spec.fake_frame(names.get(file, file) if file else file)
+        if file == a.trace_frame and getattr(a, "trace_offset", None) is not None:
+            d = round(a.trace_offset / fs.BIN)
+            img = img.copy()
+            img[10 + d : 118 + d : 12, 8:120] += 3000.0  # the other fiber's traces
+        return img
 
     return fetch
 

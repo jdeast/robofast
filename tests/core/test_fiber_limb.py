@@ -314,3 +314,59 @@ def test_a_trace_frame_lit_through_two_fibers_gives_one_fibers_traces():
     assert fs.excess(t2_only, mask=~t2, floor=5.0) > 1.0e6
     with pytest.raises(ValueError):
         fl.pair_trace(img, 1.0)
+
+
+def test_regression_20261215_a_t1_dry_run_with_a_two_fiber_trace_frame_finds_the_fiber(
+    tmp_path, capsys
+):
+    # T1's dry run with --trace-offset found no partner trace in the fake's
+    # one-fiber trace frame: an empty mask, every step dark, no convergence.
+    # The fakes now light the trace frame through both fibers, as the real one.
+    log = tmp_path / "limb_T1.jsonl"
+    code = fs.main(
+        ["limb", "--telescope", "T1", "--mount-name", "t1",
+         "--control-dir", str(tmp_path / "control"), "--operator", "minerva-hp",
+         "--guider", "http://127.0.0.1:8141", "--kiwispec", "http://127.0.0.1:8130",
+         "--weather", "127.0.0.1:11111", "--frame-command", "kiwiframe.sh {file}",
+         "--trace-frame", "n20261212.HD177329.0003.fits", "--trace-offset=-15",
+         "--light-adu", "5", "--exptime", "2", "--max-steps", "20", "--log", str(log),
+         "--dry-run", "--at", "2026-12-16T01:40:00"]
+    )  # fmt: skip
+    r = rows(log)
+    mask = next(x for x in r if x["event"] == "mask")
+    assert mask["trace_offset"] == -15.0 and mask["on_trace"] > 0.05
+    classes = [x for x in r if x["event"] == "limb_estimate"][-1]["classes"]
+    assert {"lit", "dark"} <= set(classes)
+    end = [x for x in r if x["event"] in ("found", "estimate")][-1]
+    assert code == 0 and math.hypot(end["dx"] - 72.0, end["dy"] + 54.0) <= 3.0
+    assert not (tmp_path / "control").exists()
+
+
+async def test_an_empty_trace_mask_refuses_to_start(tmp_path):
+    # The real path of that failure: a --trace-offset with no partner trace
+    # in the frame leaves no bins to measure; the hunt must not start.
+    _, fakes = rig((900.0, 600.0))
+    guider, spec, weather, mount, ephem, clock = fakes
+    log = tmp_path / "l.jsonl"
+    a = fs.parser().parse_args(limb_args(log, "--trace-offset=-15"))
+    hunt = fl.LimbHunt(a, guider, spec, weather, mount, ephem)
+    hunt.use_clock(clock)
+    hunt.fetch = spec.fake_frame  # its trace frame: one fiber only
+    assert await hunt.run() == 3
+    refused = next(x for x in rows(log) if x["event"] == "refused")
+    assert "trace mask" in refused["why"] and "--trace-offset" in refused["why"]
+    assert mount.calls == [] and spec.frames == []
+
+
+async def test_a_trace_that_never_lights_stops_after_the_dark_steps(tmp_path):
+    # The limb is seen every step but the trace never lights (the light is
+    # not reaching or not measured): stop, don't bisect for 20 steps.
+    _, fakes = rig((951.0, 621.0))
+    fakes[1].lit_counts = 0.0
+    log = tmp_path / "l.jsonl"
+    assert await fs.amain(limb_args(log), limb=fakes) == 2
+    r = rows(log)
+    stopped = next(x for x in r if x["event"] == "stopped")
+    assert "no light on the trace in 8 steps" in stopped["why"] and stopped["done"] == 8
+    assert len(fakes[3].calls) == 8
+    assert all(s["fau"][0]["kind"] == "limb" for s in r if s["event"] == "limb_step")

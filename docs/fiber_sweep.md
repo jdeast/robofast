@@ -166,6 +166,19 @@ Moon's bright limb as a moving edge
    at least `--min-steps` (6), with lit and dark both seen (logged as
    `found`); or after `--max-steps` (20; logged as `estimate`, exit code
    4). Exit codes: 0 found, 2 stopped, 3 refused, 4 not converged.
+   It stops early after 5 steps with no limb in the FAU field while the
+   mapping is unknown (searching radially meanwhile), and after
+   `--max-dark-steps` (8) with no light on the trace at all.
+
+**The trace mask.** `--trace-frame` is a frame lit through the hunted
+fiber alone (T4: a daylight frame). For a telescope that has none, a frame
+lit through it and one other fiber serves with `--trace-offset`: the other
+fiber's traces lie that many raw rows away (its row minus this one's; in
+n20261212.HD177329.0003, T2's at ~953 and T1's at ~968 by column 1000, so
+`-15` for T1, `+15` for T2); only trace bins with the partner there are
+kept. It refuses to start (exit 3) if the mask keeps under `--min-trace`
+(1 %) of the frame. The dry run's fake trace frame has the second fiber
+too when `--trace-offset` is given.
 
 The log has, per step, a `limb_step` row (the orientation `psi`, the
 offset from the Moon, the slew, the Moon's place and altitude, the

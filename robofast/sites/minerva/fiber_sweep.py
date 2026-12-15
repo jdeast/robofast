@@ -530,12 +530,15 @@ class Sweep:
         if not hunt:
             return None
         reach = max(max(abs(p["dx_px"]), abs(p["dy_px"])) for p in hunt)
-        need = int(math.ceil(2 * (reach + ROI_MARGIN)))
+        need = math.ceil(2 * (reach + ROI_MARGIN))
         st = await self.guider.status()
         size = st.get("roi_size")
         if size is None:
             self.write({"event": "roi_unknown", "need": need})
-            log.warning("guider reports no roi_size: a hunt past %.0f px may lose its star", need / 2 - ROI_MARGIN)
+            log.warning(
+                "guider reports no roi_size: a hunt past %.0f px may lose its star",
+                need / 2 - ROI_MARGIN,
+            )
             return None
         if int(size) >= need:
             return None

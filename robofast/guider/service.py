@@ -1651,6 +1651,10 @@ class GuiderRemote:
         """The guide setpoint to the fiber pixel plus ``(dx, dy)`` FAU px."""
         return await self._call("POST", "/fiber_offset", {"dx": dx, "dy": dy})
 
+    async def roi_size(self, size: int) -> dict[str, Any]:
+        """The guide window's side (px), centred on the setpoint."""
+        return await self._call("POST", "/roi", {"size": int(size)})
+
     async def start(self, **params: Any) -> dict[str, Any]:
         await self._call("POST", "/start", params)
         self.started = True

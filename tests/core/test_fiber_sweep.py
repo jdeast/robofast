@@ -312,3 +312,71 @@ async def test_a_hunt_resumes_after_skip_points(tmp_path):
     grid = fs.hunt_points(8.0, 50.0, 0.265)
     assert len(pts) == len(grid) - 44
     assert (pts[0]["dx_px"], pts[0]["dy_px"]) == (grid[44]["dx_px"], grid[44]["dy_px"])
+
+
+async def test_regression_20261215_a_hunt_widens_the_guide_window_to_its_radius(tmp_path):
+    """2026-12-15: T4 lost its star at every hunt offset past ~28 px: the
+    guider recentres its 64 px window on a setpoint outside it, away from
+    the star. The hunt widens the window to its radius (plus margin) round
+    the fiber pixel first, and puts the old size back at the end."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))  # never found: full grid
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "48"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    [w] = [x for x in r if x["event"] == "roi_widened"]
+    assert w["from"] == 64 and w["to"] >= 2 * 48 + 2 * 4
+    rois = [c for c in g.calls if c[0] == "roi_size"]
+    assert rois == [("roi_size", w["to"]), ("roi_size", 64)] and g.roi == 64
+    # Widened at offset zero (centred on the fiber pixel), before any hunt point.
+    i = g.calls.index(("roi_size", w["to"]))
+    assert g.calls[i - 1] == ("fiber_offset", (0.0, 0.0))
+    assert not [c for c in g.calls[:i] if c[0] == "fiber_offset" and c[1] != (0.0, 0.0)]
+    assert [x for x in r if x["event"] == "roi_restored"]
+
+
+async def test_a_hunt_inside_the_guide_window_leaves_it_alone(tmp_path):
+    g = fs.FakeGuider()
+    g.roi = 256
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "24"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    assert not [c for c in g.calls if c[0] == "roi_size"]
+
+
+class _LosesStar(fs.FakeGuider):
+    """A partner whose star is lost after ``n`` status reads."""
+
+    def __init__(self, n: int) -> None:
+        super().__init__()
+        self.n = n
+
+    async def status(self):
+        self.n -= 1
+        if self.n < 0:
+            self.state = "stopped"
+        return await super().status()
+
+
+async def test_regression_20261215_a_partner_that_is_not_guiding_ends_its_sweep(tmp_path):
+    """2026-12-15: T1 lost its star at +900 um and the partner kept stepping
+    focus (its rows after that were sky). A partner not guiding ends its
+    sweep at zero offset; the hunt goes on alone."""
+    g = fs.FakeGuider()
+    p = _LosesStar(3)
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--radius-px", "16"]
+    args += ["--with-telescope", "T1", "--with-offsets-um", "0,300,-300"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather()), partner=p) == 0
+    r = rows(log)
+    assert len([x for x in r if x["event"] == "partner_point"]) == 3
+    [stop] = [x for x in r if x["event"] == "partner_stopped"]
+    assert stop["index"] == 3 and stop["state"] == "stopped"
+    assert stop["fiber_focus_offset"] == 0
+    assert len([x for x in r if x["event"] == "point"]) == len(fs.hunt_points(8.0, 16.0, 0.265))
+    focus = [c[1] for c in p.calls if c[0] == "focus_offset"]
+    assert focus[3:] == [0, 0]  # stopped, then the end's zero
+    assert r[-1]["event"] == "end"

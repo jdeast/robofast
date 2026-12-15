@@ -185,6 +185,12 @@ class Weather:
         return out
 
 
+#: Guide-window margin (FAU px) round a hunt's farthest setpoint: the
+#: guider recentres its window on a setpoint within 4 px of its edge, and
+#: a star wandering 10 px (T4 in wind) must stay inside it.
+ROI_MARGIN = 16.0
+
+
 class Sweep:
     def __init__(self, args: argparse.Namespace, guider: Any, spec: Any, weather: Any) -> None:
         self.args, self.guider, self.spec, self.weather = args, guider, spec, weather
@@ -291,8 +297,25 @@ class Sweep:
             return None
         pp = self.partner_points[i % len(self.partner_points)]
         try:
-            r = await self.partner.focus_offset(pp["offset_steps"])
             st = await self.partner.status()
+            if st.get("state") != "guiding":
+                # Its star is gone (lost at a far focus, or never found):
+                # its sweep ends here, at zero focus offset, and the hunt
+                # goes on alone (2026-12-15: T1 lost its star at +900 um
+                # and the partner rows after that were sky).
+                self.partner_points = []
+                r = await self.partner.focus_offset(0)
+                self.write(
+                    {
+                        "event": "partner_stopped",
+                        "index": i,
+                        "state": st.get("state"),
+                        "reason": st.get("reason"),
+                        **_pick(r),
+                    }
+                )
+                return None
+            r = await self.partner.focus_offset(pp["offset_steps"])
         except Exception as exc:
             self.write({"event": "partner_error", "index": i, "error": repr(exc)})
             return None
@@ -404,6 +427,7 @@ class Sweep:
         pmask: np.ndarray | None = None
         if self.partner is not None and getattr(a, "with_trace_frame", None) and fetch is not None:
             pmask = ~trace_mask(await fetch(a.with_trace_frame))
+        roi_restore = await self.widen_roi(points)
         try:
             for i, p in enumerate(points):
                 wind = await self.wait_for_calm()
@@ -476,6 +500,13 @@ class Sweep:
             return 2
         finally:
             await self.zero(points)
+            if roi_restore is not None:
+                try:
+                    r = await asyncio.shield(self.guider.roi_size(roi_restore))
+                    self.write({"event": "roi_restored", **_pick(r)})
+                except BaseException as exc:
+                    self.write({"event": "roi_restore_failed", "error": repr(exc)})
+                    log.error("guide window not back at %d px: %r", roi_restore, exc)
             if self.partner is not None:
                 try:
                     r = await asyncio.shield(self.partner.focus_offset(0))
@@ -485,6 +516,33 @@ class Sweep:
                     log.error("partner focus not back at zero: %r: do it by hand", exc)
         self.write({"event": "end", "done": done})
         return 0
+
+    async def widen_roi(self, points: list[dict[str, Any]]) -> int | None:
+        """A hunt's guide window must hold every setpoint of the hunt: the
+        guider recentres its window on a setpoint outside it, and the star
+        (still at the last one) is then outside the window and lost
+        (2026-12-15: T4 lost its star at every offset past ~28 px with a
+        64 px window). The window (centred on the fiber pixel at offset 0)
+        is widened to the hunt's radius plus ``ROI_MARGIN`` all round; the
+        old size is returned, for the ``finally`` to put back (None: no
+        change)."""
+        hunt = [p for p in points if p["sweep"] == "hunt"]
+        if not hunt:
+            return None
+        reach = max(max(abs(p["dx_px"]), abs(p["dy_px"])) for p in hunt)
+        need = int(math.ceil(2 * (reach + ROI_MARGIN)))
+        st = await self.guider.status()
+        size = st.get("roi_size")
+        if size is None:
+            self.write({"event": "roi_unknown", "need": need})
+            log.warning("guider reports no roi_size: a hunt past %.0f px may lose its star", need / 2 - ROI_MARGIN)
+            return None
+        if int(size) >= need:
+            return None
+        await self.guider.fiber_offset(0.0, 0.0)  # the window centres on the fiber pixel
+        r = await self.guider.roi_size(need)
+        self.write({"event": "roi_widened", "from": int(size), "to": need, **_pick(r)})
+        return int(size)
 
     async def zero(self, points: list[dict[str, Any]]) -> None:
         """Back to zero offset (shielded: also on Ctrl-C)."""
@@ -556,7 +614,7 @@ def trace_mask(img: np.ndarray, frac: float = 0.05, grow: int = 1) -> np.ndarray
 
 
 def _pick(r: dict[str, Any]) -> dict[str, Any]:
-    keys = ("focuser_position", "fiber_focus_offset", "fiber_offset", "target")
+    keys = ("focuser_position", "fiber_focus_offset", "fiber_offset", "target", "roi_size")
     return {k: r.get(k) for k in keys if k in r}
 
 
@@ -591,11 +649,14 @@ class FakeGuider:
         self.position, self.offset = best, (0.0, 0.0)
         self.fiber = [949.3, 618.8]
         self.calls: list[tuple[str, Any]] = []
+        self.roi = 64
+        self.state = "guiding"
 
     async def status(self) -> dict[str, Any]:
         d = abs(self.position - self.best) / 1000.0 + math.hypot(*self.offset) / 4.0
         return {
-            "state": "guiding",
+            "state": self.state,
+            "roi_size": self.roi,
             "fiber_nominal": self.fiber,
             "fiber_offset": list(self.offset),
             "target": [self.fiber[0] + self.offset[0], self.fiber[1] + self.offset[1]],
@@ -626,6 +687,11 @@ class FakeGuider:
             "focuser_position": round(target),
             "base": "autofocus",
         }
+
+    async def roi_size(self, size: int) -> dict[str, Any]:
+        self.calls.append(("roi_size", size))
+        self.roi = int(size)
+        return {"roi_size": self.roi}
 
     async def fiber_offset(self, dx: float, dy: float) -> dict[str, Any]:
         self.calls.append(("fiber_offset", (dx, dy)))
@@ -819,7 +885,11 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-async def amain(argv: list[str] | None = None, fakes: tuple[Any, Any, Any] | None = None) -> int:
+async def amain(
+    argv: list[str] | None = None,
+    fakes: tuple[Any, Any, Any] | None = None,
+    partner: Any = None,
+) -> int:
     a = parser().parse_args(argv)
     if a.iodine == "none":
         a.iodine = None
@@ -852,7 +922,7 @@ async def amain(argv: list[str] | None = None, fakes: tuple[Any, Any, Any] | Non
     sweep = Sweep(a, guider, spec, weather)
     if a.with_telescope:
         if a.dry_run or fakes is not None:
-            sweep.partner = FakeGuider()
+            sweep.partner = partner or FakeGuider()
         elif not a.with_guider:
             raise SystemExit("--with-telescope needs --with-guider")
         else:

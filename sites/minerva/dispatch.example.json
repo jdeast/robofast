@@ -65,6 +65,8 @@
   "min_moon_sep": 10,
   "slew_overhead": 120,
   "frame_overhead": 10,
+  "score_mode": "multiply",
+  "airmass_power": 2.0,
   "w_setting": 1.0,
   "w_airmass": 1.0,
   "w_cadence": 1.0,

@@ -21,7 +21,11 @@ Members
   the background. ``Slewing`` is true while either shutter moves (IDomeV3).
 * ``CloseShutter`` cancels any open sequence, then sends ``close_command``
   (default ``CLOSE_SEQUENTIAL``, the legacy close, ``aqawan.py:281``). Close
-  and ``STOP`` pre-empt any routine PAC exchange in flight.
+  and ``STOP`` pre-empt any routine PAC exchange in flight. The call is
+  answered within ``request_timeout - 0.5`` s: a close whose PAC exchange
+  is still running then carries on in the background (ASCOM CloseShutter
+  is asynchronous) and reads ``shutterClosing``; if it fails later, an
+  enclosure not closed reads ``shutterError``.
 * ``ShutterStatus`` is the shutters' *position*; a fault is a separate axis
   (JDE, 2026-10-31: "closed and fault" is two states, and the dangerous one
   is "open and fault"). ``closed`` only if both report ``CLOSED``, fault or
@@ -966,6 +970,37 @@ class Aqawan:
         self._commanded = (CLOSING, time.monotonic())
         log.info("closing (%s)", self.config.close_command)
 
+    async def close_request(self, wait: float) -> None:
+        """``CloseShutter``: :meth:`close`, answered within ``wait``. ASCOM's
+        CloseShutter is asynchronous, so a close whose PAC exchange is still
+        running then is not a failure: it carries on in the background,
+        ShutterStatus reports ``shutterClosing`` (then what the PAC says),
+        and a later failure is ``shutterError``. Cancelling it at the
+        request's deadline (as before) could leave the roof open after a
+        close the caller was told had failed (2026-12-14 21:32: the PAC took
+        a final CLOSE_SEQUENTIAL 0.18 s after the client gave up)."""
+        task = asyncio.ensure_future(self.close())
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        done, _ = await asyncio.wait({task}, timeout=wait)
+        if done:
+            return task.result()
+        log.warning("CloseShutter: the PAC exchange is still running after %.1f s; "
+                    "it carries on (ASCOM CloseShutter is asynchronous)", wait)  # fmt: skip
+        self._commanded = (CLOSING, time.monotonic())
+        task.add_done_callback(self._late_close)
+
+    def _late_close(self, task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is None:
+            log.info("CloseShutter: the close went through after the request was answered")
+            return
+        self._failed = f"close: {exc}"
+        self._commanded = None
+        log.error("CloseShutter failed after the request was answered: %s", exc)
+
     async def abort(self) -> None:
         await self._cancel_sequence()
         try:
@@ -1421,7 +1456,8 @@ class AqawanServer(ThreadingHTTPServer):
         if member == "openshutter":
             return self._call(a.open, "OpenShutter")
         if member == "closeshutter":
-            return self._call(a.close, "CloseShutter")
+            wait = max(0.5, self.config.request_timeout - 0.5)
+            return self._call(lambda: a.close_request(wait), "CloseShutter")
         if member == "abortslew":
             return self._call(a.abort, "AbortSlew")
         if member == "slaved":

@@ -25,7 +25,7 @@ disagree. Section 1 is the evidence.
 
 ## 1. Inventory: where type-specific assumptions live today
 
-Line numbers are against master at 35292b4.
+Line numbers are against master at 3c56e4a.
 
 ### 1.1 Mount geometry (alt-az, equatorial fork, German equatorial)
 
@@ -102,7 +102,7 @@ Three conventions for the same angle:
 | `guider/skypa.py:9,101-104`; `guider/service.py:631-645,689-693` | `skypa = parang + rotator_offset - MechanicalPosition`, offset in the guider config (legacy `ROTATOROFFSET`) |
 | `rotcal.py:9-12,92-118` | `pa = offset + sense * mechanical`, measured and stored in a `PAStore` read by `imaging.py:324-364` and the FITS writer |
 
-Related: `guider/rotation.py:4-43,187-302` (sky-PA mismatch, drift evidence,
+Related: `guider/rotation.py:1-68,289-433` (sky-PA mismatch, drift evidence,
 post-home check), `sequencer.py:2520-2540` ("recalibrate rotator_offset"),
 `rotator_home_guard.py` (homing is fragile: once a night, parked, evidence
 only), `devices/pwi_server.py:36-37,58,289,408,414,1728-1749` (PWI4 reads

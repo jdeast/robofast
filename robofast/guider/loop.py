@@ -1471,6 +1471,7 @@ class Guider:
             if self.offset is None
             else {**self.offset.describe(), "now": self.offset_info},
             "roi": self._roi.as_json() if self._roi else None,
+            "roi_size": c.roi_size,
             "exposure": c.exposure,
             "centroider": getattr(self._centroider, "name", "?"),
             "controller": self.controller.state(),

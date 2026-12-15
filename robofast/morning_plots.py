@@ -59,7 +59,9 @@ PANELS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("humidity", "%", ("humidity", "outsideHumidity")),
     ("dew point", "C", ("dewpoint", "outsideDewPt")),
     ("temperature", "C", ("temperature", "outsideTemp")),
-    ("sky temperature", "C", ("mearth", "aurora", "minerva", "hat", "sky", "boltwood")),
+    # Plus each sensor the bridge's reasons or dynamic limits name as a
+    # sky sensor (``sky(<sensor>)=...``; site sensors are not named here).
+    ("sky temperature", "C", ("sky", "boltwood")),
     ("all-sky clear", "", ("clear",)),
     ("Sun altitude", "deg", ("altitude",)),
 )
@@ -151,6 +153,20 @@ def limits_from_reasons(lines: list[dict[str, Any]], enclosure: str) -> Limits:
         pair = list(lim[which])
         pair[side] = statistics.median(vals)
         lim[which] = (pair[0], pair[1])
+    return out
+
+
+def sky_sensors(
+    lines: list[dict[str, Any]], enclosure: str, dynamic: dict[tuple[str, str], Any]
+) -> set[str]:
+    """The fields that are sky (cloud) sensors: those the bridge's reasons
+    quote as ``sky(<field>)``, and those with a dynamic limit from a
+    ``sky*`` field (a sky limit)."""
+    out = {f for (_, f), dyn in dynamic.items() if str(dyn.field).startswith("sky")}
+    for line in lines:
+        b = _bridge(line, enclosure)
+        for r in (b or {}).get("reasons") or []:
+            out.update(re.findall(r"\bsky\((\w+)\)", str(r)))
     return out
 
 
@@ -357,7 +373,10 @@ def weather_figure(
     dynamic = dynamic or {}
     t0, t1 = window if window and window[0] is not None else night_window(lines, events)
     panels = []
+    sky = sky_sensors(lines, enclosure, dynamic)
     for name, unit, fields in PANELS:
+        if name == "sky temperature":
+            fields = (*fields, *sorted(sky - set(fields)))
         keys = [k for k in series if k[1] in fields]
         keys.sort(key=lambda k: (fields.index(k[1]), k[0]))
         if keys and any(math.isfinite(v) for k in keys for v in series[k][1]):

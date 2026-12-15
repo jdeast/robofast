@@ -5,6 +5,8 @@ midpoints, contamination and focus studies need the pixels, for m/s RVs)."""
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from datetime import UTC, datetime
 
 import numpy as np
@@ -222,3 +224,42 @@ async def test_the_guider_service_saves_stamps_from_its_config(tmp_path):
         await svc.stop()
     night = NightRule.from_site(SITE).name(datetime.now(UTC))
     assert len(_files(tmp_path / "t2" / night)) >= 5
+
+
+async def test_regression_20261214_a_stop_during_a_write_writes_no_stamp_twice(
+    tmp_path, monkeypatch
+):
+    """stop() cancels the flush loop while a worker thread is writing a batch
+    (CI 2026-12-14: 37 files, 30 counted). The batch must be counted and
+    taken off pending once the thread ends, not written again (under new
+    numbers) by stop()'s last flush."""
+    clock = RealClock()
+    g = _guider(clock, roi_size=96, stamp_size=64, exposure=0.02)
+    cfg = GuideStampsConfig.from_dict(
+        {"dir": str(tmp_path), "size": 64, "interval": 0.2, "site": SITE}
+    )
+    st = GuideStamps(g, cfg)
+    entered, release = threading.Event(), threading.Event()
+    real = st._write
+
+    def held_write(rows, done):
+        entered.set()
+        release.wait(10)
+        real(rows, done)
+
+    monkeypatch.setattr(st, "_write", held_write)
+    st.start()
+    try:
+        await _run(g, clock, 0.5)
+        assert await asyncio.to_thread(entered.wait, 10)
+        stopping = asyncio.ensure_future(st.stop())  # cancels the loop mid-write
+        await asyncio.sleep(0.2)
+        release.set()
+        await stopping
+    finally:
+        release.set()
+        await g.stop()
+    night = NightRule.from_site(SITE).name(datetime.now(UTC))
+    files = _files(tmp_path / night)
+    assert len(files) == st.written > 0 and st.failures == 0
+    assert not list((tmp_path / night).glob("*.part"))

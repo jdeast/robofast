@@ -802,6 +802,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--frame-tries", type=int, default=6, help="hunt: fetch attempts (6)")
     p.add_argument("--frame-wait", type=float, default=10.0, help="hunt: s between attempts")
     p.add_argument("--settle", type=float, default=10.0, help="s after each move (10)")
+    p.add_argument(
+        "--skip", type=int, default=0, help="hunt: resume after this many grid points (0)"
+    )
     p.add_argument("--max-wind", type=float, default=20.0, help="sustained wind limit, mph (20)")
     p.add_argument("--wind-wait", type=float, default=900.0, help="s to wait for calm (900)")
     p.add_argument("--wind-poll", type=float, default=30.0, help="s between wind reads (30)")
@@ -841,6 +844,9 @@ async def amain(argv: list[str] | None = None, fakes: tuple[Any, Any, Any] | Non
             raise SystemExit("no plate scale: give --plate-scale (MINERVA FAU 0.265)")
         if a.sweep == "hunt":
             points = hunt_points(a.step_px, a.radius_px, float(scale))
+            if a.skip:
+                # Resume a hunt: the first point visited is the new baseline.
+                points = points[a.skip :]
         else:
             points = xy_points(a.xy_arcsec, float(scale))
     sweep = Sweep(a, guider, spec, weather)

@@ -298,3 +298,17 @@ async def test_regression_20261214_a_trace_frame_counts_only_the_hunted_fiber(tm
     assert m["trace_frame"] == "trace" and 0.5 < m["masked"] < 1.0
     [found] = [x for x in r if x["event"] == "found"]
     assert abs(found["dx_px"] - 16.0) <= 8 and abs(found["dy_px"] - 16.0) <= 8
+
+
+async def test_a_hunt_resumes_after_skip_points(tmp_path):
+    """--skip N resumes a stopped hunt at grid point N (2026-12-15: restarted
+    after 44 dark points without redoing them)."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--skip", "44"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    pts = [x for x in rows(log) if x["event"] == "point"]
+    grid = fs.hunt_points(8.0, 50.0, 0.265)
+    assert len(pts) == len(grid) - 44
+    assert (pts[0]["dx_px"], pts[0]["dy_px"]) == (grid[44]["dx_px"], grid[44]["dy_px"])

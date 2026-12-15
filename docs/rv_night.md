@@ -130,6 +130,20 @@ FAU guide frames"): the flux record for the spectrum's midpoint. Then:
   one is aborted. MINERVA n20261213: 17 min of a 30 min exposure on
   HIP57361 were thrown away when both telescopes lost the star in wind;
   legacy never aborted a spectrum for a guider loss.
+* **Guiding lost.** A guider that gives up during the spectrum (`failed`:
+  its own re-acquisitions spent) is started again on the same target at
+  once (`guide_lost`, `guide_restarted`). The telescope stays in the feed
+  while it acquires, as during its guider's own re-acquisition; the
+  sidecar's `guide_restarts` counts the restarts per telescope. A
+  restarting telescope does not count as guiding: no frame starts while
+  every telescope of the feed is restarting, and an exposure whose every
+  telescope has dropped out or is restarting ends as when the whole feed
+  drops out (stopped and kept past `spectrum_keep_after`, else aborted). Only
+  `guide_restarts` (3) failed restarts in a row -- a restart whose guider
+  gives up again within `guide_restart_hold` (60 s) counts -- drop it.
+  MINERVA 2026-12-15: T4's guider failed on its fourth star loss of the
+  night; JDE: "we shouldn't just give up, we should restart the
+  acquisition".
 * **Riding through a blip.** A check that fails *transiently* -- a guider
   or mount read that times out, a device server's 0x502 ("my device timed
   out"), a refused or reset connection (`robofast.transient`) -- does not

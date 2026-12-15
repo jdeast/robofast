@@ -279,6 +279,26 @@ drops out: a network blip of a few seconds must not cost a 30 min
 spectrum (MINERVA 2026-12-11). Only the leader's report changes the plan's request; a member's
 report only ends its part.
 
+**Guiding lost.** A guider rides through a lost star by itself (``lost``,
+``acquiring``: its own re-acquisition, docs/guider.md). One that gives up
+in the middle of an observation (``failed``, or stopped on its own) is not
+the end of it: the telescope starts its guider again on the same target
+(``guide_lost``, then ``guide_restarted`` or ``guide_restart_failed``
+events), before its next exposure, or at once during a spectrum, where it
+stays in the feed while it acquires (as during its guider's own
+re-acquisition; the spectrum's record counts the restarts in
+``guide_restarts``). It does not count as guiding the spectrum, though: no
+frame starts while every telescope of the feed is restarting, and an
+exposure whose every telescope has dropped out or is restarting is
+stopped (kept past ``spectrum_keep_after``) or aborted, as when the whole
+feed drops out -- a spectrum never exposes on nobody's guiding. Only ``guide_restarts`` failed restarts in a row
+(a restart that guides for less than ``guide_restart_hold`` before the
+guider gives up again counts as failed) make it the telescope's error
+(it drops out of the spectrum, is made safe and backs off, as before);
+the observation's own limits -- its exposures,
+the spectrum's end, the sun, safety -- end it as ever (JDE 2026-12-15: "we
+shouldn't just give up, we should restart the acquisition").
+
 Each spectrum's metadata -- the telescopes, each one's guide statistics,
 the exposure meter's flux-weighted midpoint, the target's astrometry, the
 site, and the BJD_TDB and barycentric correction at the midpoint -- goes to
@@ -866,6 +886,14 @@ class TelescopeUnit:
     adc_switches: ADCSwitches = field(default_factory=ADCSwitches)
     #: How the guider identified the last target (docs/acquisition.md).
     acquisition: dict[str, Any] | None = field(default=None, init=False)
+    #: The guider's start parameters for the observation being guided, for
+    #: a restart when its guider gives up mid-observation (module doc,
+    #: "Guiding lost"); None outside a guided observation.
+    guide_params: dict[str, Any] | None = field(default=None, init=False)
+    #: Its last guide restart that guided (time.monotonic()) and the failed
+    #: restarts in a row before it (SequencerConfig.guide_restarts).
+    guide_restarted_at: float | None = field(default=None, init=False)
+    guide_restart_fails: int = field(default=0, init=False)
     #: Keeps the camera cooled (docs/cooling.md); None: robofast leaves
     #: its cooler alone.
     cooling: CameraCooling | None = None
@@ -950,6 +978,16 @@ class SequencerConfig:
     #: skipped, no device recovery); this many different targets failing in
     #: a row count as the telescope's error (onsky1210).
     max_acquisition_failures: int = 3
+    #: A guider that gives up in the middle of an observation (``failed``:
+    #: its own re-acquisitions spent) is started again on the same target,
+    #: up to this many failed restarts in a row before it is the
+    #: telescope's error (module doc, "Guiding lost"; JDE 2026-12-15: "we
+    #: shouldn't just give up, we should restart the acquisition"). A
+    #: restart whose guiding fails again within ``guide_restart_hold`` s
+    #: counts as a failed one, so a star that cannot be held still ends it.
+    #: 0: off.
+    guide_restarts: int = 3
+    guide_restart_hold: float = 60.0
     #: Before guiding a spectrum, focus with the guide camera (the guider's
     #: ``autofocus``; legacy rv_control.acquireFocusGuide focused the FAU
     #: before every spectrum). A guider without an autofocus config is
@@ -1266,6 +1304,10 @@ class _Spectrum:
     feed_lost_kept: bool = False
     #: Each member's telescope grant, for the header snapshot (read only).
     grants: dict[str, Any] = field(default_factory=dict)
+    #: Telescopes restarting their guider now (module doc, "Guiding
+    #: lost"), and each one's restarts in this spectrum.
+    restarting: set[str] = field(default_factory=set)
+    guide_restarts: dict[str, int] = field(default_factory=dict)
     done: asyncio.Event = field(default_factory=asyncio.Event)
     #: Set (and replaced) on every change: a telescope ready or dropped, a
     #: frame begun or ended.
@@ -1277,6 +1319,12 @@ class _Spectrum:
 
     def active(self) -> list[str]:
         return sorted(t for t in self.ready if t not in self.dropped)
+
+    def guided(self) -> list[str]:
+        """The active telescopes not restarting their guider: an exposure
+        with none of them is one with nobody guiding (module doc, "Guiding
+        lost")."""
+        return [t for t in self.active() if t not in self.restarting]
 
     def mark_ready(self, telescope: str) -> None:
         self.expected.add(telescope)
@@ -2906,6 +2954,8 @@ class Sequencer:
                 await asyncio.wait({task})
             if task.done() and not task.cancelled():
                 task.exception()  # retrieved: the caller already has its outcome
+            unit.guide_params = unit.guide_restarted_at = None
+            unit.guide_restart_fails = 0
             if obs.guide and unit.guider is not None:
                 await unit.guider.stop("observation ended")  # bounded, never raises
                 self._event("guiding_stopped", gen=state.gen, telescope=unit.name)
@@ -3764,13 +3814,14 @@ class Sequencer:
                     extra["exposure"] = float(acq["exposure"])
                 if obs.spectrum:
                     await self._fau_autofocus(state, unit, obs)
+                unit.guide_params = {
+                    "dec": dec,
+                    "target_radec": [ra * 15.0, dec],
+                    "unambiguous": bool(acq.get("unambiguous", False)),
+                    **extra,
+                }
                 try:
-                    st = await unit.guider.start(
-                        dec=dec,
-                        target_radec=[ra * 15.0, dec],
-                        unambiguous=bool(acq.get("unambiguous", False)),
-                        **extra,
-                    )
+                    st = await unit.guider.start(**unit.guide_params)
                 except AcquisitionFailed as exc:
                     self._acquisition_failed(state, unit, obs, exc)
                 unit.acquisition_failed_targets.clear()
@@ -3958,7 +4009,12 @@ class Sequencer:
             if check is not None:
                 await check()
             if obs.guide and obs.light and unit.guider is not None:
-                await unit.guider.check()  # a failed guider is this telescope's error
+                try:
+                    await unit.guider.check()
+                except GuiderError as exc:
+                    # Guiding lost: acquire again; the telescope's error
+                    # only if it cannot (module doc, "Guiding lost").
+                    await self._restart_guiding(state, unit, obs, exc)
             if obs.follow is not None and obs.light:
                 await self._follow(state, unit, tel, obs, i)
             cooled = None
@@ -4514,6 +4570,108 @@ class Sequencer:
                 )
             },
         )
+
+    async def _restart_guiding(
+        self,
+        state: _Generation,
+        unit: TelescopeUnit,
+        obs: Observation,
+        error: BaseException,
+        **detail: Any,
+    ) -> None:
+        """``unit``'s guider gave up in the middle of ``obs`` (``error``):
+        start it again on the same target (module doc, "Guiding lost"), up
+        to ``guide_restarts`` failed restarts in a row (one that guided for
+        less than ``guide_restart_hold`` counts); raise if it does not guide
+        again (the telescope's error, as before)."""
+        cfg = self.config
+        guider, params = unit.guider, unit.guide_params
+        if cfg.guide_restarts <= 0 or guider is None or params is None:
+            raise error
+        params = dict(params)
+        if obs.follow is not None:
+            ra, dec = _follow_place(obs, self.clock())  # a moving target: where it is now
+            params.update(dec=dec, target_radec=[ra * 15.0, dec])
+        self._event(
+            "guide_lost",
+            gen=state.gen,
+            telescope=unit.name,
+            target=obs.name,
+            error=str(error),
+            level="warning",
+            **detail,
+        )
+        fails = 0
+        since = unit.guide_restarted_at
+        if since is not None and time.monotonic() - since < cfg.guide_restart_hold:
+            fails = unit.guide_restart_fails + 1  # the last restart did not hold
+        last: BaseException = error
+        while fails < cfg.guide_restarts:
+            await guider.stop("restarting the acquisition")  # bounded, never raises
+            try:
+                await guider.start(**params)
+            except (GuiderError, AcquisitionFailed) as exc:
+                last, fails = exc, fails + 1
+                self._event(
+                    "guide_restart_failed",
+                    gen=state.gen,
+                    telescope=unit.name,
+                    target=obs.name,
+                    failures=fails,
+                    error=str(exc),
+                    level="warning",
+                    **detail,
+                )
+                continue
+            unit.guide_restarted_at, unit.guide_restart_fails = time.monotonic(), fails
+            self._event(
+                "guide_restarted",
+                gen=state.gen,
+                telescope=unit.name,
+                target=obs.name,
+                failures=fails,
+                **detail,
+            )
+            return
+        unit.guide_restarted_at = None
+        tail = "" if last is error else f" (last: {last})"
+        raise GuiderError(
+            f"{error}; guiding not restarted: {fails} failed restarts in a row{tail}"
+        ) from error
+
+    async def _restart_spectrum_guiding(
+        self, state: _Generation, unit: TelescopeUnit, session: _Spectrum, error: BaseException
+    ) -> None:
+        """:meth:`_restart_guiding` for a telescope feeding ``session``: it
+        stays in the feed while it acquires again, as during its guider's
+        own re-acquisition, and the spectrum's record counts the restart; a
+        spectrum that ends meanwhile ends the restart (module doc, "Guiding
+        lost")."""
+        session.restarting.add(unit.name)
+        session.guide_restarts[unit.name] = session.guide_restarts.get(unit.name, 0) + 1
+        session.pulse()
+        restart = asyncio.ensure_future(
+            self._restart_guiding(state, unit, session.obs, error, spectrum=session.id)
+        )
+        ended = asyncio.ensure_future(session.done.wait())
+        try:
+            await asyncio.wait({restart, ended}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ended.cancel()
+            if not restart.done():
+                restart.cancel()
+                await asyncio.wait({restart}, timeout=self.config.cancel_ack_timeout)
+            session.restarting.discard(unit.name)
+            session.pulse()
+        if restart.done() and not restart.cancelled():
+            restart.result()  # raises if it could not guide again
+
+    async def _wait_for_guiding(self, session: _Spectrum) -> None:
+        """Never expose with nobody guiding (module doc, "Spectra"): while
+        every telescope of the feed is restarting its guider, wait (each
+        restart either guides again or drops the telescope out)."""
+        while session.active() and not session.guided():
+            await _wait_any([session.tick], self.config.spectrum_check_interval)
 
     def _acquisition_failed(
         self, state: _Generation, unit: TelescopeUnit, obs: Observation, exc: Exception
@@ -5543,7 +5701,14 @@ class Sequencer:
                 if tick.is_set():
                     continue  # a change: look again before the periodic check
                 try:
-                    await guider.check()
+                    try:
+                        await guider.check()
+                    except GuiderError as exc:
+                        if cfg.spectrum_grace > 0 and is_transient(exc):
+                            raise  # a blip: ridden through below
+                        # Guiding lost: acquire again, still in the feed.
+                        await self._restart_spectrum_guiding(state, unit, session, exc)
+                        continue
                     tracking = await tel.get("Tracking")
                 except Exception as exc:
                     now = time.monotonic()
@@ -5680,6 +5845,7 @@ class Sequencer:
         # header (kiwispec_header: the service never talks to a telescope).
         # Read first: a telescope may drop out of the feed while it is read
         # (an operator park, a fault), and the feed is fixed after it.
+        await self._wait_for_guiding(session)
         header = await self._spectrum_header(session, session.active(), name)
         feeding = session.active()
         if not feeding:
@@ -5791,7 +5957,7 @@ class Sequencer:
         req = asyncio.ensure_future(state.spectrograph.expose(**frame))
         try:
             while not req.done():
-                if not session.active():
+                if not session.guided():
                     req.cancel()
                     await asyncio.gather(req, return_exceptions=True)
                     if req.cancelled():
@@ -5844,7 +6010,7 @@ class Sequencer:
                 break
             why = None
             elapsed = time.monotonic() - t0
-            if session is not None and not session.active() and stopped_at is None:
+            if session is not None and not session.guided() and stopped_at is None:
                 if await self._stop_spectrum(state, unit, job_id, session, elapsed):
                     stopped_at = time.monotonic()
                     continue
@@ -5856,11 +6022,11 @@ class Sequencer:
             if why is not None:
                 report = CleanupReport(state.gen, [unit.name])
                 await self._abort_spectrograph(why, report)
-                if session is not None and not session.active():
+                if session is not None and not session.guided():
                     raise SpectrumFailed(f"{session.id}: {why}")
                 raise SpectrographFault(f"job {job_id}: {why}")
         self._spec_job = self._spec_job_owner = None
-        if view.get("state") == "aborted" and session is not None and not session.active():
+        if view.get("state") == "aborted" and session is not None and not session.guided():
             raise SpectrumFailed(f"{session.id}: every telescope of the feed dropped out")
         if view.get("state") != "done":
             raise SpectrographFault(f"job {job_id} {view.get('state')}: {view.get('error')}")
@@ -6209,6 +6375,7 @@ class Sequencer:
             "telescopes_end": end,
             "dropped": dict(session.dropped),
             "feed_lost_kept": session.feed_lost_kept,
+            "guide_restarts": dict(session.guide_restarts),
             "guide": stats,
             "acquisition": {t: self.units[t].acquisition for t in feeding if t in self.units},
             "exptime": result.get("exptime"),

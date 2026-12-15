@@ -255,6 +255,52 @@ async def test_star_gone_for_good_fails():
     assert "star_lost" in [a.kind for a in g.alarms]
 
 
+async def _lose_and_reacquire(g: Guider, world: SimWorld, clock, guided: float) -> None:
+    """Guide ``guided`` s, then a cloud until the star is lost, then clear
+    sky (unless the loss failed the guider)."""
+    t0 = clock.now()
+    while clock.now() < t0 + guided:
+        await clock.sleep(0.05)
+    assert g.state == "guiding", g.reason
+    world.transparency = 0.0
+    await g.wait_state(("lost", "acquiring", "failed"), 10)
+    world.transparency = 1.0
+    await g.wait_state(("guiding", "failed"), 30)
+
+
+async def test_regression_20261215_a_guider_that_reacquires_and_guides_does_not_fail_on_its_fourth_loss():  # noqa: E501
+    """MINERVA T4, 2026-12-15: the star was lost four times in two hours,
+    reacquired and guided for up to 35 min after each, and the guider failed
+    on the fourth loss ("star lost 4 times"): ``max_reacquire`` counted
+    every loss since the start. Losses spaced by ``reacquire_reset`` s of
+    guiding now never fail; losses in quick succession still do."""
+    assert GuideConfig().reacquire_reset == 60.0
+    clock = VirtualClock()
+    cfg = {"exposure": 0.01, "lost_frames": 5, "max_reacquire": 3, "reacquire_reset": 2.0}
+    g, world = _rig(clock, config=cfg)
+    g.start()
+    await g.wait_state(("guiding", "failed"), 30)
+    for _ in range(6):  # twice max_reacquire, each after sustained guiding
+        await _lose_and_reacquire(g, world, clock, 2.5)
+        assert g.state == "guiding", g.reason
+    assert g.reacquisitions == 6
+    assert "star_lost" in [a.kind for a in g.alarms]
+    await g.stop()
+
+    # The same losses with the star found and lost again at once: failed.
+    clock = VirtualClock()
+    g, world = _rig(clock, config=cfg)
+    g.start()
+    await g.wait_state(("guiding", "failed"), 30)
+    for _ in range(4):
+        await _lose_and_reacquire(g, world, clock, 0.2)
+        if g.state == "failed":
+            break
+    assert g.state == "failed"
+    assert "star lost 4 times" in g.reason
+    await g.stop()
+
+
 async def test_locate_the_backlit_fiber_and_guide_on_the_hole():
     clock = VirtualClock()
     fiber = Fiber(326.4, 243.7, radius=3.0)

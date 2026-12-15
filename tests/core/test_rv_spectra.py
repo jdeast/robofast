@@ -628,6 +628,57 @@ async def test_a_member_failing_mid_exposure_does_not_kill_the_spectrum(make_rig
     assert (leader, "rv1", "complete", 1) in plan.history
 
 
+async def test_regression_20261215_a_guider_failing_mid_spectrum_is_restarted(make_rig, tmp_path):
+    """MINERVA T4, 2026-12-15: a guider that gave up mid-spectrum ("star
+    lost 4 times") dropped its telescope. It is started again on the same
+    target, the telescope stays in the feed meanwhile (as during its
+    guider's own re-acquisition), and the record counts the restart."""
+    plan = StaticPlan([spectrum_target(exptime=1.5)], ["t1", "t2"])
+    rig = rv_rig(make_rig, tmp_path, plan)
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    leader = events(rig, "spectrum_session")[0].detail["telescope"]
+    member = "t2" if leader == "t1" else "t1"
+    g = rig.guiders[int(member[1]) - 1]
+    real_start = g.start
+
+    async def start(**params):
+        g.fail = None  # the restart finds the star again
+        await real_start(**params)
+
+    g.start = start
+    g.fail = "star lost 4 times"
+    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    [rec] = rig.sequencer.spectrum_records
+    assert rec["telescopes"] == rec["telescopes_end"] == ["t1", "t2"]
+    assert not rec["dropped"] and rec["guide_restarts"] == {member: 1}
+    [e] = events(rig, "guide_restarted")
+    assert e.detail["telescope"] == member and e.detail["spectrum"] == "rv1"
+    assert not events(rig, "telescope_error") and not events(rig, "spectrum_dropped")
+    assert (leader, "rv1", "complete", 1) in plan.history
+
+
+async def test_a_spectrum_does_not_expose_while_every_telescope_restarts_its_guider(
+    make_rig, tmp_path
+):
+    """A restarting telescope stays in the feed but does not guide it: when
+    every telescope of the feed is restarting, the exposure ends as when
+    the whole feed drops out (aborted here: short of spectrum_keep_after)."""
+    plan = StaticPlan([spectrum_target(exptime=6.0)], ["t1", "t2"])
+    seq = dict(max_consecutive_errors=1, spectrum_keep_after=30.0)
+    rig = rv_rig(make_rig, tmp_path, plan, seq=seq)
+    await rig.start()
+    await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
+    for g in rig.guiders:
+        g.start_delay = 30.0  # the acquisitions take long (clouds)
+        g.fail = "star lost 4 times"
+    await wait_until(
+        lambda: rig.spec.jobs[1]["state"] == "aborted", 5, what="exposure aborted"
+    )
+    assert {e.detail["telescope"] for e in events(rig, "guide_lost")} == {"t1", "t2"}
+    assert not events(rig, "guide_restarted")
+
+
 async def test_the_leader_failing_mid_exposure_keeps_the_spectrum(make_rig, tmp_path):
     plan = StaticPlan([spectrum_target(exptime=1.5)], ["t1", "t2"])
     rig = rv_rig(make_rig, tmp_path, plan, seq=dict(max_consecutive_errors=1))

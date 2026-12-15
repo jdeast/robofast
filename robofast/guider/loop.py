@@ -25,7 +25,10 @@
 4. **Lost.** No valid star for ``lost_frames`` frames in a row, or its
    flux below ``lost_flux_fraction`` of the running reference, or the star
    leaving the window: state ``lost`` and an alarm, then back to
-   acquisition, up to ``max_reacquire`` times before ``failed``.
+   acquisition. ``max_reacquire`` bounds the failures in a row (losses
+   and acquisitions that find no star) before ``failed``; a star guided
+   for ``reacquire_reset`` seconds before it is lost starts the count
+   afresh, so a star that is reacquired and guided is never given up.
 
 ``mode`` ``"open"`` measures and reports without moving anything (for
 commissioning and for checking a calibration); ``"closed"`` guides.
@@ -229,7 +232,15 @@ class GuideConfig:
     #: (between that fraction and its inverse), so a brighter neighbour is
     #: not taken for the guide star. False: off.
     wide_search: bool = True
+    #: Failed acquisitions and losses in a row before ``failed``. A star
+    #: guided for at least ``reacquire_reset`` s before it is lost starts
+    #: the count afresh, so the limit is on consecutive failures, not on
+    #: losses over the night (MINERVA 2026-12-15: T4 lost its star four
+    #: times in two hours, reacquiring and guiding up to 35 min after each,
+    #: and failed on the fourth). A star found and lost again at once
+    #: (clouds, a wrong star) still counts.
     max_reacquire: int = 3
+    reacquire_reset: float = 60.0
     #: Ride-through (MINERVA 2026-12-11 04:54 MST: a ~30 s network blip
     #: failed all three guiders, and with them a 23 min spectrum): a
     #: transient device error (a timeout or transport error, robofast.
@@ -804,12 +815,15 @@ class Guider:
                         self._set_state("failed", f"acquisition failed: {self.reason}")
                         return
                     continue
+                started = self.clock.now()
                 why = await self._guide(star)
                 if why is None:
                     return
                 self.alarm("star_lost", why)
                 self._set_state("lost", why)
                 self.reacquisitions += 1
+                if self.clock.now() - started >= self.config.reacquire_reset:
+                    attempts = 0  # it guided: a fresh loss, not a run of failures
                 attempts += 1
                 if attempts > self.config.max_reacquire:
                     self._set_state("failed", f"star lost {attempts} times: {why}")

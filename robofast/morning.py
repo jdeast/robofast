@@ -46,7 +46,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -307,27 +307,15 @@ class _WeatherIndex:
         #: How far (s) from an event a line may be: two poll intervals.
         self.window = 2 * (statistics.median(gaps) if gaps else self.DEFAULT_INTERVAL)
 
-    def nearest(self, t: datetime) -> dict[str, Any] | None:
-        i = bisect.bisect_left(self.times, t)
-        best = None
-        for j in (i - 1, i):
-            if 0 <= j < len(self.times):
-                dt = abs((self.times[j] - t).total_seconds())
-                if dt <= self.window and (best is None or dt < best[0]):
-                    best = (dt, self.lines[j])
-        return best[1] if best else None
+    def near(self, t: datetime) -> list[dict[str, Any]]:
+        """The lines within :attr:`window` of ``t``, nearest first."""
+        lo = bisect.bisect_left(self.times, t - timedelta(seconds=self.window))
+        hi = bisect.bisect_right(self.times, t + timedelta(seconds=self.window))
+        return sorted(self.lines[lo:hi], key=lambda r: abs((r["_t"] - t).total_seconds()))
 
-    def cause(self, event: dict[str, Any], enclosure: str) -> list[str] | None:
-        """Why the safety monitor said unsafe at ``event``: the supervisor's
-        own ``why`` (the bridge's reasons it read then), else the bridge's
-        reasons in the weather line nearest the event (within
-        :attr:`window`); None if neither says."""
-        why = (event.get("detail") or {}).get("why")
-        if isinstance(why, list) and why:
-            return [str(x) for x in why]
-        line = self.nearest(event["t"])
-        if line is None:
-            return None
+    @staticmethod
+    def bridge(line: dict[str, Any], enclosure: str) -> dict[str, Any] | None:
+        """An enclosure's bridge status in a weather line (``same_as`` followed)."""
         encs = line.get("enc") or {}
         entry = encs.get(enclosure)
         for _ in range(4):  # an enclosure reading the same bridge as another
@@ -336,15 +324,28 @@ class _WeatherIndex:
                 entry = encs.get(bridge["same_as"])
             else:
                 break
-        if not isinstance(entry, dict) or not isinstance(entry.get("bridge"), dict):
+        bridge = (entry or {}).get("bridge") if isinstance(entry, dict) else None
+        return bridge if isinstance(bridge, dict) else None
+
+    def cause(self, event: dict[str, Any], enclosure: str) -> list[str] | None:
+        """Why the safety monitor said unsafe at ``event``: the supervisor's
+        own ``why`` (the bridge's reasons it read then), else the bridge's
+        reasons in the weather line nearest the event that has any (within
+        :attr:`window`: the verdict may change between two lines); None if
+        no line is near."""
+        why = (event.get("detail") or {}).get("why")
+        if isinstance(why, list) and why:
+            return [str(x) for x in why]
+        bridges = [b for b in (self.bridge(r, enclosure) for r in self.near(event["t"])) if b]
+        if not bridges:
             return None
-        bridge = entry["bridge"]
-        if not bridge.get("ok", True):
+        for b in bridges:
+            reasons = b.get("reasons") if b.get("ok", True) else None
+            if isinstance(reasons, list) and reasons:
+                return [str(x) for x in reasons]
+        if not bridges[0].get("ok", True):
             return ["the weather bridge did not answer"]
-        reasons = bridge.get("reasons")
-        if isinstance(reasons, list) and reasons:
-            return [str(x) for x in reasons]
-        return [f"the weather bridge gave no reason (state {bridge.get('state')})"]
+        return [f"the weather bridge gave no reason (state {bridges[0].get('state')})"]
 
 
 def build_report(inp: _Inputs, qa: QAConfig | None = None) -> dict[str, Any]:

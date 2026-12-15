@@ -260,3 +260,41 @@ async def test_the_hunt_can_run_while_the_other_telescopes_observe(tmp_path, mas
         assert k.fetched[0] == "mask"
     else:
         assert not found
+
+
+async def test_a_partner_runs_its_focus_sweep_in_the_same_exposures(tmp_path):
+    """JDE 2026-12-14: T1's fiber-focus sweep rides along with T4's hunt, in
+    the same exposures (its own trace): every job names both telescopes, the
+    partner cycles through its focus points, and ends back at zero."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(400.0, 400.0))  # never found: full grid
+    w = fs.FakeWeather()
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--exptime", "10"]
+    args += ["--with-telescope", "T1", "--with-offsets-um", "0,600,0"]
+    assert await fs.amain(args, fakes=(g, k, w)) == 0
+    r = rows(log)
+    assert all(f["telescopes"] == ["T4", "T1"] for f in k.frames) and k.frames
+    pp = [x for x in r if x["event"] == "partner_point"]
+    assert len(pp) == len([x for x in r if x["event"] == "point"])
+    assert [x["offset_um"] for x in pp[:6]] == [0.0, 600.0, 0.0, 0.0, 600.0, 0.0]
+    assert all(x["telescope"] == "T1" for x in pp)
+    [z] = [x for x in r if x["event"] == "partner_zeroed"]
+    assert z["fiber_focus_offset"] == 0 and r[-1]["event"] == "end"
+
+
+async def test_regression_20261214_a_trace_frame_counts_only_the_hunted_fiber(tmp_path):
+    """--trace-frame (T4's daylight frame, n20261214.daysky_T4_test2): only
+    the bins of T4's traces count, so T1/T2 may observe (and sweep focus)
+    during the hunt and the fiber is still found."""
+    g = fs.FakeGuider()
+    k = fs.FakeKiwiSpec(guider=g, fiber=(16.0, 16.0), expmeter=False, others=True)
+    log = tmp_path / "hunt.jsonl"
+    args = ["hunt", "--telescope", "T4", "--log", str(log), "--frame-command", "cat {file}"]
+    args += ["--trace-frame", "trace"]
+    assert await fs.amain(args, fakes=(g, k, fs.FakeWeather())) == 0
+    r = rows(log)
+    m = next(x for x in r if x["event"] == "mask")
+    assert m["trace_frame"] == "trace" and 0.5 < m["masked"] < 1.0
+    [found] = [x for x in r if x["event"] == "found"]
+    assert abs(found["dx_px"] - 16.0) <= 8 and abs(found["dy_px"] - 16.0) <= 8

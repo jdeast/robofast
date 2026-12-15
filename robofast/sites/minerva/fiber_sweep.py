@@ -194,6 +194,10 @@ class Sweep:
         #: The hunt's frame fetcher (file name -> binned image); tests and
         #: the dry run set it, else ``--frame-command`` is used.
         self.fetch: Any = None
+        #: ``--with-telescope``'s guider: a second telescope that runs a
+        #: focus sweep in the same exposures (its own trace), in lockstep.
+        self.partner: Any = None
+        self.partner_points: list[dict[str, Any]] = []
 
     def virtual_time(self) -> None:
         """The dry run's clock: every wait passes at once, and is counted."""
@@ -279,6 +283,42 @@ class Sweep:
             return await self.guider.focus_offset(p["offset_steps"])
         return await self.guider.fiber_offset(p["dx_px"], p["dy_px"])
 
+    async def partner_move(self, i: int) -> dict[str, Any] | None:
+        """Step the partner to its focus point for exposure ``i`` (cycling
+        through its sweep). A partner failure is logged, never stops the
+        sweep: the partner then just feeds at whatever focus it has."""
+        if self.partner is None or not self.partner_points:
+            return None
+        pp = self.partner_points[i % len(self.partner_points)]
+        try:
+            r = await self.partner.focus_offset(pp["offset_steps"])
+            st = await self.partner.status()
+        except Exception as exc:
+            self.write({"event": "partner_error", "index": i, "error": repr(exc)})
+            return None
+        return {**pp, "focuser_position": r.get("focuser_position"), "state": st.get("state")}
+
+    async def partner_light(
+        self, i: int, pp: dict[str, Any], file: str | None, fetch: Any, pmask: Any, floor: float
+    ) -> None:
+        """Log the partner's point and its light on its own trace."""
+        light = None
+        if fetch is not None and pmask is not None and file:
+            try:
+                light = excess(await fetch(file), mask=pmask, floor=floor)
+            except Exception as exc:
+                self.write({"event": "partner_error", "index": i, "error": repr(exc)})
+        self.write(
+            {
+                "event": "partner_point",
+                "index": i,
+                "telescope": self.args.with_telescope,
+                **pp,
+                "frame": file,
+                "light": light,
+            }
+        )
+
     async def expose(self, p: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
         """One spectrum fed by this telescope; the guider sampled while it
         exposes. Returns the job's result and the guide statistics."""
@@ -303,6 +343,9 @@ class Sweep:
             "telescopes": [tel],
             "header": {"telescopes": {tel: {k: v for k, v in snap.items() if v is not None}}},
         }
+        if self.partner is not None:
+            # The partner feeds the same exposure (its own trace).
+            frame["telescopes"].append(a.with_telescope)
         if a.iodine is not None:
             frame["iodine"] = a.iodine
         job = await self.spec.expose(**frame)
@@ -347,14 +390,31 @@ class Sweep:
             mask = trace_mask(await fetch(a.mask_frame))
             floor = a.light_adu
             self.write({"event": "mask", "frame": a.mask_frame, "masked": float(mask.mean())})
+        if any(p["sweep"] == "hunt" for p in points) and getattr(a, "trace_frame", None):
+            if fetch is None:
+                raise SystemExit("--trace-frame needs --frame-command")
+            # Count only the bins of the hunted fiber's trace: everything off
+            # it (other telescopes observing, their focus sweeps) is masked.
+            on = trace_mask(await fetch(a.trace_frame))
+            mask = ~on if mask is None else (mask | ~on)
+            floor = a.light_adu
+            self.write(
+                {"event": "mask", "trace_frame": a.trace_frame, "masked": float(mask.mean())}
+            )
+        pmask: np.ndarray | None = None
+        if self.partner is not None and getattr(a, "with_trace_frame", None) and fetch is not None:
+            pmask = ~trace_mask(await fetch(a.with_trace_frame))
         try:
             for i, p in enumerate(points):
                 wind = await self.wait_for_calm()
                 moved = await self.move(p)
+                pp = await self.partner_move(i)
                 await self.sleep(a.settle)
                 st = await self.guiding()
                 out = await self.expose(p, st)
                 res = out["result"]
+                if pp is not None:
+                    await self.partner_light(i, pp, res.get("file"), fetch, pmask, a.light_adu)
                 self.write(
                     {
                         "event": "point",
@@ -416,6 +476,13 @@ class Sweep:
             return 2
         finally:
             await self.zero(points)
+            if self.partner is not None:
+                try:
+                    r = await asyncio.shield(self.partner.focus_offset(0))
+                    self.write({"event": "partner_zeroed", **_pick(r)})
+                except BaseException as exc:
+                    self.write({"event": "partner_zero_failed", "error": repr(exc)})
+                    log.error("partner focus not back at zero: %r: do it by hand", exc)
         self.write({"event": "end", "done": done})
         return 0
 
@@ -620,14 +687,18 @@ class FakeKiwiSpec:
         """The binned frame ``file``: bias with noise, a cosmic ray, this
         telescope's traces as bright as the frame's meter counts say, and
         with ``others`` the other telescopes' traces (their brightness
-        varies; ``mask`` names a frame of theirs alone)."""
+        varies; ``mask`` names a frame of theirs alone, ``trace`` one of this
+        telescope's alone)."""
         self.fetched.append(file)
-        job = 0 if file == "mask" else int(file.rsplit(".", 2)[-2])
+        job = 0 if file in ("mask", "trace") else int(file.rsplit(".", 2)[-2])
         rng = np.random.default_rng(job)
         img = 512.0 + rng.normal(0.0, 1.0, (128, 128))
         img[rng.integers(128), rng.integers(128)] += 3000.0
         if job:
             img[10:118:12, 8:120] += self.counts[job - 1] / 1.0e3
+        if file == "trace":  # lit through this fiber alone (daylight)
+            img[10:118:12, 8:120] += 2000.0
+            return img
         if self.others:
             img[4:118:12, 8:120] += 2000.0 * (1.0 + 0.5 * math.sin(job))
             img[3:118:12, 8:120] += 40.0  # their wings
@@ -705,6 +776,27 @@ def parser() -> argparse.ArgumentParser:
         "so they may observe during the hunt",
     )
     p.add_argument(
+        "--trace-frame",
+        help="hunt: a frame lit through the hunted fiber (e.g. by daylight); only the bins of "
+        "its traces are counted, so every other telescope may observe during the hunt",
+    )
+    p.add_argument(
+        "--with-telescope",
+        help="a second guiding telescope feeding the same exposures (its own trace), "
+        "stepping through a focus sweep in lockstep (e.g. T1 during T4's hunt)",
+    )
+    p.add_argument("--with-guider", help="the second telescope's guider service URL")
+    p.add_argument(
+        "--with-offsets-um",
+        type=_floats,
+        default=list(FOCUS_UM),
+        help="its focus offsets in um, cycled (default as --offsets-um)",
+    )
+    p.add_argument(
+        "--with-trace-frame",
+        help="a frame lit through its fiber: its light is counted on those traces only",
+    )
+    p.add_argument(
         "--light-adu", type=float, default=30.0, help="hunt with a mask: ADU per bin to count (30)"
     )
     p.add_argument("--frame-tries", type=int, default=6, help="hunt: fetch attempts (6)")
@@ -752,6 +844,16 @@ async def amain(argv: list[str] | None = None, fakes: tuple[Any, Any, Any] | Non
         else:
             points = xy_points(a.xy_arcsec, float(scale))
     sweep = Sweep(a, guider, spec, weather)
+    if a.with_telescope:
+        if a.dry_run or fakes is not None:
+            sweep.partner = FakeGuider()
+        elif not a.with_guider:
+            raise SystemExit("--with-telescope needs --with-guider")
+        else:
+            from robofast.guider.service import GuiderRemote
+
+            sweep.partner = GuiderRemote(a.with_guider, scope=a.with_telescope, timeout=10.0)
+        sweep.partner_points = focus_points(a.with_offsets_um, a.um_per_step)
     if a.dry_run or fakes is not None:
         sweep.virtual_time()
         if a.frame_command and hasattr(spec, "fake_frame"):

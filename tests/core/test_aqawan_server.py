@@ -78,11 +78,12 @@ PAC_FAST = dict(connect_timeout=1.0, command_timeout=2.0, resend_after=0.15, idl
 
 
 def server_config(sim: AqawanSim, **kw) -> AqawanConfig:
+    pac_kw = kw.pop("pac_kw", {})
     base = {
         "name": "test",
         "open_order": [1, 2],
         "listen": "127.0.0.1:0",
-        "pac": {"host": "127.0.0.1", "port": sim.port, **PAC_FAST},
+        "pac": {"host": "127.0.0.1", "port": sim.port, **PAC_FAST, **pac_kw},
         "status_max_age": 0.1,
         "poll_interval": 0.05,
         "start_grace": 1.0,
@@ -1470,3 +1471,49 @@ async def test_supervisor_persisting_estop_alarms_once(make_rig):
         assert len([a for a in s.sup.alarms if a.startswith("E-STOP")]) == 1
     finally:
         await s.stop()
+
+
+async def test_regression_20261214_a_slow_close_is_not_a_failed_close(make_rig, caplog):
+    """2026-12-14 21:32: CloseShutter was reported failed (and its task
+    cancelled) while the PAC was still taking the close. ASCOM's
+    CloseShutter is asynchronous: a close still in flight at the request's
+    deadline carries on, ShutterStatus says closing, then closed."""
+    rig = make_rig(
+        {"heartbeat_timeout": 30.0, "slow_delay": 2.0},
+        request_timeout=1.5,
+        pac_kw={"command_timeout": 4.0, "max_attempts": 1, "resend_after": 5.0},
+    )
+    dome = rig.dome()
+    await dome.call("Action", "Heartbeat", "")
+    await dome.call("OpenShutter")
+    await until_status(dome, OPEN, 5)
+    await asyncio.sleep(0.2)
+    rig.sim.set_mode("slow")
+    t0 = time.monotonic()
+    await dome.call("CloseShutter")  # no exception
+    assert time.monotonic() - t0 < 1.5
+    assert "carries on" in caplog.text
+    rig.sim.set_mode("ok")
+    await until_status(dome, CLOSED, 8)
+    assert rig.sim.closed() and "CLOSE_SEQUENTIAL" in rig.sim.commands()
+
+
+async def test_a_close_that_fails_late_is_a_shutter_error(make_rig):
+    """A close in flight at the request's deadline that then fails: an open
+    roof reports shutterError (the supervisor's cue), not open."""
+    rig = make_rig(
+        {"heartbeat_timeout": 30.0},
+        request_timeout=1.0,
+        pac_kw={"command_timeout": 2.0, "max_attempts": 1, "resend_after": 5.0},
+    )
+    dome = rig.dome()
+    await dome.call("Action", "Heartbeat", "")
+    await dome.call("OpenShutter")
+    await until_status(dome, OPEN, 5)
+    await asyncio.sleep(0.2)
+    rig.sim.set_mode("hang")
+    await dome.call("CloseShutter")  # answered at 0.5 s; the PAC is still silent
+    await asyncio.sleep(2.5)  # the exchange times out
+    rig.sim.set_mode("ok")
+    assert rig.sim.open()
+    await until_status(dome, ERROR, 3)

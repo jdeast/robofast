@@ -73,7 +73,10 @@ This client
 * "Urgent" commands (closing, STOP) wait for a routine exchange in flight
   for up to ``urgent_wait`` seconds, then cut it off (the one case where
   the PAC may briefly see two sessions), so a close never waits long
-  behind a slow ``STATUS``.
+  behind a slow ``STATUS``. Their ``command_timeout`` starts when their own
+  exchange starts: the wait for the line is bounded separately
+  (``urgent_wait + connect_timeout + 1`` s), so a close is never reported
+  failed for time spent behind another exchange.
 * :func:`check_pac_address` refuses any PAC that is not a verified simulator
   unless hardware use is explicitly allowed (the server requires a config
   flag *and* a CLI flag; :mod:`robofast.hwgate`). A loopback address is
@@ -538,8 +541,23 @@ class PACClient:
                 self._preempt_later(command, other, task, started)
         t0 = time.monotonic()
         try:
-            async with asyncio.timeout(timeout):
-                await self._acquire(priority)
+            if urgent:
+                # An urgent command's deadline is its own exchange's: the
+                # wait for the line (a routine exchange is cut off after
+                # urgent_wait) has its own bound. 2026-12-14: a final
+                # CLOSE_SEQUENTIAL "failed" after 4.0 s that the PAC had
+                # taken 0.18 s late; 3 s of it were spent waiting.
+                async with asyncio.timeout(self.urgent_wait + self.connect_timeout + 1.0):
+                    await self._acquire(priority)
+            deadline = asyncio.timeout(timeout)
+        except TimeoutError:
+            raise PACTimeout(
+                f"PAC {command}: the line not free within {time.monotonic() - t0:.1f} s"
+            ) from None
+        try:
+            async with deadline:
+                if not urgent:
+                    await self._acquire(priority)
                 handed_off = False
                 try:
                     if not urgent:

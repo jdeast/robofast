@@ -490,3 +490,36 @@ async def test_close_stops_an_exchange_left_running(make_sim):
     assert c._pending
     await c.close()
     assert not c._pending
+
+
+async def test_regression_20261214_an_urgent_deadline_starts_with_its_own_exchange(make_sim):
+    """2026-12-14 21:32: a final CLOSE_SEQUENTIAL was reported failed "no
+    complete reply within 4.0 s" though the PAC took it 0.18 s late: 3 s of
+    the 4 s had gone on waiting (urgent_wait) for a slow STATUS. An urgent
+    command's command_timeout now starts when its own exchange starts."""
+    sim = make_sim(slow_delay=0.7, heartbeat_timeout=None)
+    c = client(sim, command_timeout=1.2, urgent_wait=0.8, max_attempts=1, resend_after=5.0)
+    sim.set_mode("slow")  # the STATUS in flight and the close itself are slow
+    status = asyncio.create_task(c.status())
+    await asyncio.sleep(0.1)
+    t0 = time.monotonic()
+    reply = await c.action("CLOSE_SEQUENTIAL")
+    assert "Success=TRUE" in reply
+    assert time.monotonic() - t0 > 1.2  # longer than command_timeout in all
+    with pytest.raises(PACPreempted):
+        await status
+
+
+async def test_an_urgent_command_still_bounds_its_wait_for_the_line(make_sim):
+    """The wait for the line has its own bound: a routine exchange that
+    cannot be cut off (here, the lock held by hand) times the close out."""
+    sim = make_sim(heartbeat_timeout=None)
+    c = client(sim, command_timeout=1.0, urgent_wait=0.2, connect_timeout=0.3)
+    await c._lock.acquire()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(PACTimeout, match="line not free"):
+            await c.action("CLOSE_SEQUENTIAL")
+        assert time.monotonic() - t0 < 0.2 + 0.3 + 1.0 + 0.5
+    finally:
+        c._lock.release()

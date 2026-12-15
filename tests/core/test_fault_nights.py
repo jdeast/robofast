@@ -752,6 +752,68 @@ async def test_a_device_server_restarts_mid_night(make_rig, t2_gave_up):
         assert t2cam.exposures_started > n2, f"T2: no exposure {after}"
 
 
+async def test_regression_20261215_an_unparked_telescope_does_not_deadlock_the_lease(make_rig):
+    """Night 2026-12-14/15: with the roof closed, an operator homed T1 by
+    hand (through its Alpaca server), which left it at home, not parked.
+    The supervisor grants no lease while a telescope is not parked (rightly),
+    the sequencer parked only in a generation's cleanup and logged
+    ``lease_waiting`` once a minute, and the console's ``park`` took T1 for
+    parked by the last cleanup: the roof stayed closed for 28 min of dark
+    time, until a person parked T1 through its driver.
+
+    Here, at the shipped timings, with ``park_before_close`` (MINERVA's):
+    T1 is homed by hand (left unparked) right after the startup cleanup,
+    before the night's first lease. The sequencer parks it while it waits
+    (``park_while_waiting``), the lease is granted once the reopen hold is
+    over, the roof opens and both telescopes observe. Without the park
+    while waiting no lease is ever granted."""
+    plan = make(
+        [
+            group(
+                "a", telescopes=["t1"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+            group(
+                "b", telescopes=["t2"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+        ]
+    )  # fmt: skip
+    rig = make_rig(
+        safety={**SHIPPED_SAFETY, "park_before_close": True},
+        seq=SHIPPED_SEQ,
+        command_timeout=5.0,
+        telescopes=2,
+        plan=plan,
+    )
+    rig.dome._travel = TRAVEL
+    for tel in rig.tels:
+        tel._slew_time, tel._park_time = 30.0, 40.0
+    tl, t1tel = rig.timeline, rig.tels[0]
+    serve = asyncio.create_task(plan.serve())
+    await rig.start()
+    t0 = time.monotonic()
+    try:
+        async with asyncio.timeout(600.0):
+            while not tl.events("startup_cleanup_done", "seq"):
+                await asyncio.sleep(1.0)
+        assert not tl.events("lease_granted")
+        t1tel.Unpark()  # homed by hand: at home, not parked
+        await asyncio.sleep(2 * 3600.0)
+    finally:
+        serve.cancel()
+    [parked] = tl.events("park_while_waiting", "seq")
+    assert parked.detail["telescope"] == "t1" and parked.detail["parked"] is True
+    granted = tl.events("lease_granted")
+    assert granted, "no lease granted: the unparked telescope deadlocked the night"
+    # Within a lease recheck and a park of the reopen hold.
+    late = granted[0].t - t0 - SHIPPED_SAFETY["reopen_hold"]
+    assert late < SequencerConfig().lease_wait_recheck + 2 * 40.0 + 30.0, f"{late:.0f} s late"
+    assert rig.dome.opens > 0
+    assert rig.cams[0].exposures_started > 5 and rig.cams[1].exposures_started > 5
+    assert not rig.sequencer.needs_operator
+
+
 #: What test_a_mount_drive_fault_mid_night's PDU was asked to do.
 _CYCLES: list[str] = []
 

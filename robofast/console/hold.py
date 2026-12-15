@@ -20,7 +20,9 @@ takes the files in and acts through the two hooks every plan already has:
 * ``park`` is ``stop`` plus "park this telescope now": the sequencer's
   park hook (:meth:`~robofast.sequencer.Sequencer.request_park`) parks
   that one telescope as soon as its observation has stopped, with the
-  telescope's own grant. Only the mount moves; the roof, the lease and the
+  telescope's own grant; a telescope not observing (the enclosure closed)
+  is checked (``AtPark``) and parked if it is not, in the background.
+  Only the mount moves; the roof, the lease and the
   other telescopes are not touched (the supervisor alone opens and closes).
   The telescope stays held (and parked) until ``resume``.
 * ``clear_spectrograph`` (no telescopes) is the operator's clear of a

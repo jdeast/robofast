@@ -44,6 +44,8 @@ serial = ["pyserial>=3.5"]
 alerts = ["gcn-kafka>=0.3"]
 # Keep in step with the `allsky` dependency group below.
 allsky = ["pillow>=10"]
+# Keep in step with the `plots` dependency group below.
+plots = ["matplotlib>=3.8"]
 
 [project.urls]
 Homepage = "https://github.com/jdeast/robofast"
@@ -113,10 +115,16 @@ alerts = ["gcn-kafka>=0.3"]
 # docs/allsky.md), on the host that runs the cloud maps. A lazy import:
 # importing robofast never needs it.
 allsky = ["pillow>=10"]
+# The morning report's PNG plots (robofast/morning_plots.py,
+# docs/morning_report.md), on the host that sends the report. A lazy
+# import: without it the report goes out without its plots.
+plots = ["matplotlib>=3.8"]
 test = [
     {include-group = "core"},
     # The all-sky cloud-map tests read and draw images.
     {include-group = "allsky"},
+    # The morning report's plots.
+    {include-group = "plots"},
     # The serial-URL path, against simulators on loopback.
     "pyserial>=3.5",
     "pytest>=8",

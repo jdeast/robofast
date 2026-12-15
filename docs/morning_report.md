@@ -9,7 +9,9 @@ python -m robofast.morning --night n20261109 --data-root /data \
     --log /var/log/robofast/supervisor.log --log /var/log/robofast/sequencer.log \
     --out /var/lib/robofast/reports [--history DIR] [--notifier notifier.json] \
     [--throughput sites/minerva/throughput.example.json] \
-    [--site-config /etc/robofast/aqawan1.json] [--log-timezone UTC]
+    [--site-config /etc/robofast/aqawan1.json] [--log-timezone UTC] \
+    [--weather /var/lib/robofast/telemetry] [--weather-config sites/minerva/weather.yaml] \
+    [--no-plots]
 ```
 
 It writes `report-<night>.md` and `report-<night>.json` to `--out` and, with
@@ -25,11 +27,61 @@ the site's night rule decides (`robofast/clock.py`, `NightRule`), reading the
 logs' timestamps in `--log-timezone` (default: the site's zone). Without it
 every event of the logs is kept (give a site config for a real site).
 
+**Times.** The logs' timestamps are local and naive; the report reads them
+in `--log-timezone` (default: the site's zone; without a site config, the
+host's) and gives every time in UTC: ISO 8601 with `+00:00` in the JSON,
+`2026-12-15 01:46:25Z` in the Markdown, with the site's local time in
+parentheses where it matters (closes, weather interruptions). The night
+rule's rollover is local noon, so a night's report also covers that
+afternoon (daytime tests, for instance).
+
+**Why unsafe.** The safety supervisor reads only the safety monitor's
+`IsSafe`, so its own reason is `SafetyMonitor.IsSafe=False`. On each new
+unsafe verdict it also asks the monitor's `Action("WeatherStatus")`
+(robofast's weather server: the weather bridge's reasons; a passive, 1 s
+best-effort read) and logs them as the `unsafe` event's `why`. The report
+shows that `why`, or else the bridge's `reasons` from the telemetry
+recorder's weather line nearest the event (`--weather`: the
+`weather-<night>.jsonl` file or its directory, docs/telemetry.md; within two
+of its intervals), after the close or interruption, e.g. `-- weather
+bridge: sun: altitude=34.9 > 6 (open limit)`. JSON: `cause`.
+
+Each close is tracked per enclosure (a sequencer's events count for its
+own enclosure, `aqawan1-sequencer` for `aqawan1`): its "why" is the last
+`unsafe`, `lease_revoked`, `idle_release`, `close_requested`,
+`close_without_park_wait`, `plan_exhausted` or `night_over` since that
+enclosure opened, or a `lease_released` if nothing else said why.
+
+## Plots
+
+With matplotlib (the `plots` extra: `pip install ".[plots]"`), the report
+writes PNGs next to itself, links them under "Plots" and attaches them to
+the email (the email sink attaches a notification's files; other sinks
+ignore them). Without it, or if a plot fails, the report still goes out and
+says the plots were skipped. `--no-plots` turns them off.
+
+- `weather-<night>-<enclosure>.png` (with `--weather`), one per
+  enclosure: rain, pressure, wind gust, wind, wind direction, humidity, dew
+  point, temperature, sky temperatures, the all-sky clear fraction, the
+  Sun's altitude and the verdicts (the bridge's and the supervisor's).
+  The bridge's close limits are shaded red and its open limits dashed:
+  from `--weather-config` (the bridge's own config, dynamic limits
+  included), else the limits its reasons quote during the night. The Sun
+  above -12 deg is shaded yellow and the enclosure closed grey; the
+  supervisor's decisions are vertical lines (opened green, closed black,
+  closed for the weather red, unsafe red dotted).
+- `timeline-<night>.png`: a row per telescope, its state from the
+  sequencer's events (slewing from `target_start`, acquiring, FAU autofocus,
+  guiding, exposing, idle) over its enclosure's closed spans.
+
+Both span an hour either side of the Sun below the horizon (from the weather
+lines), else the data's span, in UTC.
+
 | Section | From |
 |---|---|
 | Unattended with no hardware watchdog (first, in bold, when it happened; JSON `unwatched`) | the supervisor's `unwatched` events (a site's `safety.allow_unattended_without_watchdog`, docs/modes.md). Not a QA "look": the site chose it |
-| Enclosure: open time, each close and why | the timeline lines of the supervisor's log (`enclosure_open`/`enclosure_closed`, the `unsafe`/`lease_revoked`/`idle_release` before it) |
-| Weather interruptions | `unsafe` events |
+| Enclosure: open time (in all and per enclosure), each close and why | the timeline lines of the supervisor's log (`enclosure_open`/`enclosure_closed`, the reason events before it, above); for the safety monitor's bare verdict, the bridge's reasons |
+| Weather interruptions | `unsafe` events, with the bridge's reasons |
 | Per telescope: light frames, exposure, spectra time, plate solves, median pointing offset, zero points per filter and their change against earlier reports | the frame index (`*.frames.jsonl`), the spectrum sidecars, `--history` (default `--out`) |
 | Requests: outcomes, failures, ToOs, preemptions | the plan record |
 | Autofocus results and the seeing trend | the plan record's `autofocus` entries |

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC
 
 from robofast.clock import NightRule
 from robofast.morning import QAConfig, build_report, gather, main, render_markdown
@@ -59,11 +60,20 @@ def write_night(root, zp=19.7):
 
 def test_report_sections(tmp_path):
     plan, log = write_night(tmp_path)
-    rep = build_report(gather(NIGHT, tmp_path / "data", plan_records=[plan], logs=[log]))
+    rep = build_report(
+        gather(NIGHT, tmp_path / "data", plan_records=[plan], logs=[log], log_zone=UTC)
+    )
     assert rep["enclosure"] == {
         "open_seconds": 7260.0,
         "openings": 1,
-        "closes": [{"time": "2026-11-10T03:01:00", "why": "lease_revoked: unsafe: rain"}],
+        "closes": [
+            {
+                "time": "2026-11-10T03:01:00+00:00",
+                "enclosure": "aqawan1",
+                "why": "lease_revoked: unsafe: rain",
+            }
+        ],
+        "by_enclosure": {"aqawan1": {"open_seconds": 7260.0, "openings": 1}},
     }
     assert rep["weather"][0]["detail"] == {"reason": "rain"}
     t1 = rep["telescopes"]["t1"]
@@ -181,7 +191,7 @@ def test_regression_20261213_report_keeps_only_its_nights_log_events(tmp_path):
     )
     rep = json.loads((out / f"report-{NIGHT}.json").read_text())
     assert rep["enclosure"]["openings"] == 1
-    assert [c["time"] for c in rep["enclosure"]["closes"]] == ["2026-11-10T18:59:00"]
+    assert [c["time"] for c in rep["enclosure"]["closes"]] == ["2026-11-10T18:59:00+00:00"]
 
 
 def test_regression_20261213_sends_are_logged_and_recorded(tmp_path, caplog):

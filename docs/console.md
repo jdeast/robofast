@@ -228,8 +228,10 @@ progress is stopped with the sequencer's own `preempt` (`now-after-readout`
 for pause, `now` for stop and park), reported `interrupted` and re-queued.
 For `park` the wrapper also calls the sequencer's `request_park` hook: the
 telescope's task parks that mount once it is idle (`operator_parked`
-event); a telescope that is not observing in a generation is already
-parked. The held telescopes are also told to the dispatch scheduler
+event); a telescope that is not observing in a generation is not taken
+for parked: its `AtPark` is read and, if it is not parked, it is parked
+then, in the background with a grant of its own (`operator_parked`, with
+`moved`; never one under manual control). The held telescopes are also told to the dispatch scheduler
 (`set_held`), so a held telescope is never reserved to feed a spectrum
 and a leader does not wait for it (`docs/rv_night.md`). The same directory
 takes `clear_spectrograph` (the operator's clear of a spectrograph the

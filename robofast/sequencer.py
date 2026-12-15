@@ -143,6 +143,20 @@ the plan's end, cleanly (a closed-roof rehearsal on real hardware waited for
 a lease for 34 h, so the night never ended and its morning calibrations
 never ran).
 
+The supervisor grants no lease while any of its telescopes is not
+``AtPark``, and the sequencer parks only in a generation's cleanup. So at
+each recheck it also reads ``AtPark`` of its telescopes and parks any it
+finds not parked (``park_while_waiting``), with a grant of its own, once
+per telescope per wait (a park that fails is logged, not retried in a
+loop): active ones out of any backoff, held ones (a console pause or stop)
+too, never one under an operator's manual control. A held telescope is
+parked because it blocks the lease for the whole enclosure as much as any,
+and parked is its safe state with the roof closed: the cleanup of a
+generation parks held telescopes too, and ``resume`` unparks it as usual.
+Night 2026-12-14/15: a telescope homed by hand (left at home, not parked)
+kept the roof closed for 28 min of dark time, the sequencer logging
+``lease_waiting``, until a person parked it.
+
 Dark frames that a plan hands out during an open generation are taken
 there (the enclosure is open for another telescope's light work anyway).
 
@@ -408,7 +422,13 @@ Operator park
 :class:`~robofast.console.hold.OperatorHold`, which also holds the
 telescope and stops its observation) parks one telescope as soon as it is
 idle, with its own grant: guider stopped, slew aborted, ``Park``. Never the
-roof, the lease or another telescope.
+roof, the lease or another telescope. A telescope not observing in a
+generation (the enclosure closed, a closed generation it is not in, a
+backoff) is not taken for parked: its ``AtPark`` is read in the background,
+with a grant of its own, and if it is not parked it is parked (``Park``,
+then ``AtPark``, each bounded by ``park_timeout``; ``operator_parked``,
+``moved`` saying whether it had to). Never one under an operator's manual
+control.
 
 Night names and time stamps
 ---------------------------
@@ -1444,6 +1464,9 @@ class Sequencer:
         self._gen: _Generation | None = None
         #: Observation tasks that ignored cancellation (fenced; kept referenced).
         self._orphans: set[asyncio.Task] = set()
+        #: Operator parks of telescopes not observing in a generation
+        #: (:meth:`request_park`), by telescope.
+        self._side_parks: dict[str, asyncio.Task] = {}
         self._wire_pointing()
         hook = getattr(self.plan, "set_preempt_callback", None)
         if hook is not None:
@@ -1507,20 +1530,36 @@ class Sequencer:
         roof, never the lease. Its telescope task parks it as soon as its
         observation has stopped, with its own grant (so the generation's
         fence covers it). A telescope that is not observing in a generation
-        is parked already (by its error's cleanup or the enclosure's).
-        Returns whether the request was taken."""
+        is parked in the background, with a grant of its own
+        (:meth:`_park_outside`): ``AtPark`` is read and, if it is not
+        parked, it is (night 2026-12-14/15: a telescope homed by hand was
+        taken for parked by the last cleanup, and the lease deadlocked).
+        Never one under an operator's manual control. Returns whether the
+        request was taken."""
         unit = self.units.get(telescope)
         if unit is None:
             raise ValueError(f"request_park({telescope!r})")
         gen = self._gen
         if gen is None or gen.revoked or telescope not in gen.working:
+            if self._under_manual(unit):
+                self._event(
+                    "park_requested", telescope=telescope, reason=reason, pending=False,
+                    why="under manual control: not parked",
+                )  # fmt: skip
+                return False
+            running = self._side_parks.get(telescope)
             self._event(
                 "park_requested",
                 telescope=telescope,
                 reason=reason,
                 pending=False,
-                why="not observing: parked by the last cleanup",
+                why="not observing: parking it now unless it is parked",
             )
+            if running is None or running.done():
+                self._side_parks[telescope] = asyncio.create_task(
+                    self._operator_park_outside(unit, reason or "operator"),
+                    name=f"{self.name}-{telescope}-park",
+                )
             return True
         unit.park_requested = reason or "operator"
         self._event("park_requested", telescope=telescope, reason=reason, pending=True)
@@ -1791,6 +1830,7 @@ class Sequencer:
         finally:
             task, self._spec_recovery = self._spec_recovery, None
             await stop_task(task, self.config.cancel_ack_timeout)
+            await stop_tasks(list(self._side_parks.values()), self.config.cancel_ack_timeout)
             await self._stop_escalations()
 
     async def _run(self) -> None:
@@ -1956,6 +1996,7 @@ class Sequencer:
         """``request_open``, withdrawn (None) once no telescope has light work
         (module doc, "The closed phase")."""
         started = time.monotonic()
+        tried: set[str] = set()  # parked while waiting (once each per wait)
         request = asyncio.ensure_future(self.supervisor.request_open(self.name))
         try:
             while True:
@@ -1970,6 +2011,7 @@ class Sequencer:
                     self._event("lease_request_withdrawn", seconds=waited, why="no light work")
                     break
                 self._event("lease_waiting", seconds=waited, telescopes=wanted)
+                await self._park_while_waiting(tried)
         except BaseException:
             await self._withdraw(request)
             raise
@@ -2707,6 +2749,92 @@ class Sequencer:
         log.info("%s: every telescope idle %s: releasing the enclosure", self.name, idle_for)
         state.idle_release.set()
         return True
+
+    def _under_manual(self, unit: TelescopeUnit) -> bool:
+        """``unit`` is under an operator's manual control (the plan's
+        ``manual_session``; :mod:`robofast.console.hold`): never parked
+        behind the operator's back."""
+        hook = getattr(self.plan, "manual_session", None)
+        return hook is not None and hook(unit.name) is not None
+
+    async def _park_outside(
+        self, unit: TelescopeUnit, holder: str
+    ) -> tuple[bool, bool, str | None]:
+        """Park ``unit`` with no generation's grant: a grant of its own
+        (``holder``), revoked when done, so nothing it sent outlives it.
+        ``AtPark`` first; if not parked, ``Park`` and a wait for ``AtPark``,
+        each bounded by ``park_timeout``. The mount alone moves (with the
+        enclosure closed too): never the roof, the lease or another
+        telescope. Returns (parked, moved, error)."""
+        cfg = self.config
+        tel = unit.telescope.grant(f"{self.name}/{holder}")
+        moved = False
+        try:
+            if await tel.get("AtPark"):
+                return True, False, None
+            moved = True
+            await tel.call("Park", timeout=cfg.park_timeout)
+            await self._wait_for(lambda: tel.get("AtPark"), bool, cfg.park_timeout)
+            return True, True, None
+        except (DeviceError, GrantRevoked, TimeoutError) as exc:
+            return False, moved, repr(exc)[:300]
+        finally:
+            tel.revoke(f"{holder} done")
+
+    async def _operator_park_outside(self, unit: TelescopeUnit, why: str) -> None:
+        """:meth:`request_park` for a telescope not observing in a generation."""
+        parked, moved, error = await self._park_outside(unit, f"operator-park:{unit.name}")
+        if error is not None:
+            log.error("%s: %s: operator park: %s", self.name, unit.name, error)
+        self._event(
+            "operator_parked",
+            gen=None,
+            telescope=unit.name,
+            parked=parked,
+            moved=moved,
+            errors=[] if error is None else [f"{unit.name}: telescope park: {error}"],
+            reason=why,
+            level="warning" if error is not None else "info",
+        )
+
+    async def _park_while_waiting(self, tried: set[str]) -> None:
+        """While a lease request waits: park every telescope of ours found
+        not parked (the supervisor grants no lease until all are; night
+        2026-12-14/15). Active ones out of any backoff (an escalation may be
+        at work on a backed-off one), held ones too (module doc, "The closed
+        phase"), never one under manual control. Once per telescope per wait
+        (``tried``): a park that fails is not retried in a loop."""
+        now = time.monotonic()
+        for u in self.units.values():
+            if u.name in tried or not u.active or u.retry_at > now or self._under_manual(u):
+                continue
+            running = self._side_parks.get(u.name)
+            if running is not None and not running.done():
+                continue  # an operator's park is under way
+            tel = u.telescope.grant(f"{self.name}/park-check")
+            try:
+                at_park = bool(await tel.get("AtPark"))
+            except DeviceError as exc:
+                log.info("%s: %s: AtPark while waiting for a lease: %s", self.name, u.name, exc)
+                continue  # unreadable: the supervisor says so; asked again next time
+            finally:
+                tel.revoke("park check done")
+            if at_park:
+                continue
+            tried.add(u.name)
+            log.warning(
+                "%s: %s is not parked: parking it so a lease can be granted", self.name, u.name
+            )
+            parked, _, error = await self._park_outside(u, f"park-while-waiting:{u.name}")
+            if error is not None:
+                log.error("%s: %s: park while waiting for a lease: %s", self.name, u.name, error)
+            self._event(
+                "park_while_waiting",
+                telescope=u.name,
+                parked=parked,
+                error=error,
+                level="warning" if error is None else "error",
+            )
 
     async def _operator_park(self, state: _Generation, unit: TelescopeUnit, tel: Grant) -> None:
         """Park this one telescope now (:meth:`request_park`): its guider is

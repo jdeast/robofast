@@ -279,7 +279,7 @@ async def test_without_a_camera_ladder_the_camera_is_disabled_at_once(make_rig, 
     unit = rig.sequencer.units["t1"]
     assert not events(rig, "recovery_start") and rig.pdu.cycles == []
     [off] = events(rig, "camera_disabled")
-    assert "no camera recovery ladder" in off.detail["reason"]
+    assert "no camera recovery ladder configured" in off.detail["reason"]
     assert unit.camera_disabled and not unit.gave_up
     assert rig.cams[0].exposures_started == 0
     assert {e.detail["spectrum"] for e in events(rig, "spectrum_done")} == {"rv1", "rv2"}
@@ -433,3 +433,26 @@ async def test_dispatch_schedules_no_imaging_on_a_disabled_camera():
     # Available again (the next night): t1 takes imaging again.
     d.set_camera_available("t1", True)
     assert {c.request.id: c for c in d.evaluate("t1")}["t1img-r"].ok
+
+
+async def test_a_camera_ladder_skipped_in_the_config_is_reported_so(make_rig, tmp_path):
+    """MINERVA T4's config comments its camera ladder out on purpose
+    (``_camera_skipped_dead_cooler``: the cooler is dead): the camera is
+    disabled at once, as with no ladder, and the reason says it was
+    skipped in the config, not that it is missing (n20261215)."""
+    plan = MixedPlan(T1_NIGHT)
+    rig = rig_with(make_rig, tmp_path, plan, ladder=False, settle_timeout=120)
+    rig.sequencer.units["t1"].recovery = RecoveryLadder.from_config(
+        "t1",
+        {
+            "telescope": {"steps": ["reconnect"]},
+            "_camera_skipped_dead_cooler": {"steps": ["reconnect"]},
+            "_note": ["not a device"],
+        },
+    )
+    await run_to_end(rig, timeout=20000)
+    assert not events(rig, "recovery_start")
+    [off] = events(rig, "camera_disabled")
+    assert "camera recovery ladder skipped in the config (_camera_skipped_dead_cooler)" in (
+        off.detail["reason"]
+    )

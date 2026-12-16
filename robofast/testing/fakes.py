@@ -23,7 +23,7 @@ also robofast's PWI server as the recovery ladder sees it: its
 simulator's mount model (:class:`~robofast.devices.pwi_sim.CDK700Model`:
 drive faults, commutation that needs time after a power on or a connect),
 on ``time.monotonic`` (so on a test's virtual clock), and a slew is refused
-while an axis is disabled.
+while an axis is disabled (a park while PWI is not connected to the mount).
 
 ``FakeWeather`` backs both ``FakeSafetyMonitor`` and
 ``FakeObservingConditions``; a test sets it safe/unsafe, or "freezes" it so
@@ -371,6 +371,9 @@ class FakeTelescope(FakeDevice):
         self._parked = False
 
     def Park(self) -> None:
+        if self.pwi is not None and not self.pwi.status()["pwi"]["connected"]:
+            # robofast's PWI server, as on MINERVA T4 n20261215.
+            raise FakeDeviceError("Park: PWI is not connected to the mount (Action MountConnect)")
         self._tracking = False
         self._slew_until = 0.0
         self._parked = True

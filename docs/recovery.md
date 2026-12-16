@@ -269,6 +269,29 @@ model again (`pointing_models`, docs/pwi.md).
 }
 ```
 
+### Outside a generation: a mount that cannot be parked
+
+The ladder normally runs in a generation, after a device error. But the
+supervisor grants no lease while a telescope is not parked, and a closed
+enclosure has no generation: a mount that cannot be parked (PWI not
+connected to it, a drive fault) would never meet its ladder. So when the
+sequencer's park while waiting for a lease fails, it climbs that
+telescope's ladder there and then, with grants of its own and the
+enclosure closed -- the same rungs and guards (a power cycle still needs
+what it always needs) -- and parks it again after a rung that worked. Still
+not parked, it tries again at the next recheck (the ladder climbs); an
+exhausted ladder is escalated as in a generation. n20261215: T4's PWI2 lost
+the mount, its one park while waiting failed, and the enclosure waited
+~10 h for a lease, with no rung ever run.
+
+Likewise, when an operator releases a telescope from manual control
+(docs/console.md) and its PWI server reports the mount not usable, that is
+the telescope's error at once and its ladder runs.
+
+A device whose ladder a config comments out on purpose (an entry named
+`_<device>...`, e.g. T4's `_camera_skipped_dead_cooler`) is reported as
+skipped in the config, not as missing.
+
 ## The guider
 
 The guider (`robofast/guider/service.py` and its guide camera: MINERVA's

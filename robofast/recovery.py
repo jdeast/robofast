@@ -505,6 +505,10 @@ class RecoveryLadder:
         #: Per device: did the current powercycle attempt's PDU cycle happen.
         self._cycled: dict[str, bool] = {}
         self.history: list[RecoveryResult] = []
+        #: Devices whose ladder the config skips on purpose (a ``_``-prefixed
+        #: entry named after the device, e.g. ``_camera_skipped_dead_cooler``)
+        #: -> that entry's key: reported as skipped, not as missing.
+        self.skipped: dict[str, str] = {}
         #: Called with the device kind as each power cycle is counted (before
         #: the PDU is asked): the sequencer keeps the night's count in its
         #: night state file (robofast/night_state.py), so the next run of
@@ -517,7 +521,17 @@ class RecoveryLadder:
 
     @classmethod
     def from_config(cls, telescope: str, d: dict[str, Any], **kw: Any) -> RecoveryLadder:
-        d = {k: v for k, v in dict(d).items() if not k.startswith("_")}
+        raw = dict(d)
+        d = {k: v for k, v in raw.items() if not k.startswith("_")}
+        # A device's ladder commented out ("_camera_skipped_dead_cooler":
+        # MINERVA T4's dead cooler): skipped on purpose, not missing.
+        skipped = {
+            kind: k
+            for k in raw
+            if k.startswith("_")
+            for kind in DEVICES
+            if k[1:].startswith(kind) and kind not in d
+        }
         top = _escalate_entry(d.pop("escalate", None))
         policies = {}
         for k, v in d.items():
@@ -526,7 +540,9 @@ class RecoveryLadder:
             if top or own:
                 v["escalate"] = {**top, **own}
             policies[k] = DevicePolicy.from_dict(v)
-        return cls(telescope, policies, **kw)
+        ladder = cls(telescope, policies, **kw)
+        ladder.skipped = skipped
+        return ladder
 
     def escalation(self, kind: str) -> EscalationPolicy:
         """``kind``'s escalation policy (module doc)."""
@@ -567,6 +583,18 @@ class RecoveryLadder:
         pol = self.policies[kind]
         async with asyncio.timeout(pol.verify_timeout + 10):
             await self._verify(kind, pol, reconnect, probe, call)
+
+    async def mount_fault(self, probe, call) -> str | None:
+        """Why a PWI telescope is not usable now (its server's ``Status``:
+        PWI not connected to the mount, an axis disabled, PWI's clock
+        wrong), or None (usable, or not a PWI server). One read, no
+        reconnect: for a check outside the ladder (the sequencer's, after
+        an operator's manual control ends)."""
+        try:
+            await self._usable(probe, call, need_homed=False)
+        except NotUsable as exc:
+            return str(exc)
+        return None
 
     def device_for(self, error: str, names: dict[str, str]) -> str | None:
         """Which device an error came from: ``names`` maps device kind to

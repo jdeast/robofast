@@ -41,7 +41,8 @@ real PAC answers is not known; the server handles both).
 does for its broken smoke-alarm supply), :meth:`set_door`, :meth:`set_op_mode` (``MANUAL`` refuses
 motion), :meth:`set_mode`: ``ok``, ``hang`` (read, never answer), ``silent``
 (close every connection at once), ``garble`` (truncate ``STATUS``), ``slow``
-(answer after ``slow_delay``).
+(answer after ``slow_delay``); :meth:`drop_reply` (the next sends of one
+command get no reply, taken or not: a lone PAC timeout, n20261215).
 
 Status values the legacy code never shows (door states, the meaning of
 ``Heartbeat``, a stopped shutter's state) are guesses: doors ``OPEN``/
@@ -166,6 +167,8 @@ class AqawanSim:
         #: Commands executed, as (monotonic time, command).
         self.log: list[tuple[float, str]] = []
         self.dropped = 0
+        #: drop_reply: command -> [sends left to drop, execute them].
+        self._drop_replies: dict[str, list] = {}
         self.watchdog_trips = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -295,6 +298,26 @@ class AqawanSim:
         with self._mode_changed:
             self.mode = mode
             self._mode_changed.notify_all()
+
+    def drop_reply(self, command: str, n: int = 1, *, execute: bool = True) -> None:
+        """The next ``n`` sends of ``command`` (a client's re-sends count)
+        get no reply at all: the client times out. ``execute``: the PAC
+        takes each anyway (a reply lost or late), else it ignores them."""
+        with self._lock:
+            self._drop_replies[command] = [int(n), bool(execute)]
+
+    def _dropping(self, command: str) -> bool:
+        """``command`` was just received: drop its reply (and take it, if
+        so set: :meth:`drop_reply`)? Under no lock on entry."""
+        with self._lock:
+            d = self._drop_replies.get(command)
+            if not d or d[0] <= 0:
+                return False
+            d[0] -= 1
+            self.dropped += 1
+            if d[1]:
+                self.execute(command)
+            return True
 
     def heartbeat(self) -> None:
         """A HEARTBEAT, as if sent over the wire."""
@@ -502,6 +525,8 @@ class AqawanSim:
                         return
                     if mode == "slow":
                         await asyncio.sleep(self.slow_delay)
+                    if self._dropping(line):
+                        continue
                     reply = self.execute(line)
                     if mode == "garble" and line == "STATUS":
                         reply = reply[: len(reply) * 2 // 5]

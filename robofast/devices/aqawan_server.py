@@ -12,7 +12,15 @@ Members
   ``OPEN_SHUTTER_n``, require ``Success=TRUE``, and wait (polling ``STATUS``)
   while it reports ``OPENING``, up to ``shutter_open_timeout``; it must end
   ``OPEN`` before the next one is commanded. Any failure stops the sequence
-  (the second shutter is never opened after the first failed). Legacy MINERVA
+  (the second shutter is never opened after the first failed), except a
+  lone PAC timeout on a background ``OPEN_SHUTTER_n`` (no reply in time:
+  the PAC may well have taken it): ``STATUS`` is read again (for up to
+  ``start_grace``), a shutter that started moving is waited for as usual,
+  and one that did not is sent ``OPEN_SHUTTER_n`` again, at most
+  ``open_command_retries`` times (n20261215: one 4 s timeout on Aqawan 1's
+  second shutter read ``shutterError``, and the supervisor kept the roof
+  shut for its 30 min backoff). A shutter that faults, stops or stays put
+  is still a failure at once. Legacy MINERVA
   used order ``[2, 1]`` for aqawan1 ("reverse", ``domeControl.py:67``) and
   ``[1, 2]`` for aqawan2. The interlock checks and the *first* open command
   run inside the call, so a PAC refusal (``Heartbeat timer expired``, ``Estop
@@ -278,6 +286,13 @@ class AqawanConfig:
     start_grace: float = 5.0
     #: STATUS polling period while an open sequence runs.
     poll_interval: float = 1.0
+    #: An ``OPEN_SHUTTER_n`` of the open sequence that got no reply in time
+    #: (a lone PAC timeout) is not yet a failed open (module doc): STATUS is
+    #: read again for up to ``start_grace``, and a shutter that is not
+    #: moving is sent the command again, at most this many more times.
+    #: n20261215 02:22 UTC: one 4 s timeout on Aqawan 1's OPEN_SHUTTER_1
+    #: ended the sequence, and the supervisor held the roof shut 30 min.
+    open_command_retries: int = 2
     #: ShutterStatus reuses a STATUS this recent.
     status_max_age: float = 1.0
     #: Bound on each Alpaca request (the supervisor's dome_timeout is 5 s).
@@ -345,6 +360,10 @@ class AqawanConfig:
                 raise ValueError(f"noncritical_errors: {name!r} names an E-stop: never ignorable")
         if not 0 < cfg.errors_refresh < cfg.errors_max_age:
             raise ValueError("errors_refresh must be positive and less than errors_max_age")
+        if isinstance(cfg.open_command_retries, bool) or not (
+            isinstance(cfg.open_command_retries, int) and cfg.open_command_retries >= 0
+        ):
+            raise ValueError("open_command_retries must be an integer >= 0")
         if cfg.clear_faults_interval is not None and not cfg.clear_faults_interval > 0:
             raise ValueError("clear_faults_interval must be > 0 (or null: off)")
         return cfg
@@ -909,8 +928,8 @@ class Aqawan:
                         # cancel was lost: never open after it.
                         log.warning("open sequence superseded; not opening shutter %d", n)
                         return
-                    if st.shutter(n) != "OPENING":
-                        await self._command_open(n)
+                    if st.shutter(n) != "OPENING" and not await self._command_open_retrying(n):
+                        return
                 await self._wait_open(n)
             log.info("both shutters open")
         except asyncio.CancelledError:
@@ -919,6 +938,51 @@ class Aqawan:
         except Exception as exc:
             self._failed = str(exc)
             log.error("open sequence failed: %s", exc)
+
+    async def _command_open_retrying(self, n: int) -> bool:
+        """``OPEN_SHUTTER_n`` from the open sequence: a lone PAC timeout is
+        not a failed open (module doc). After one, STATUS is read again for
+        up to ``start_grace``: a shutter that is moving (or open) took the
+        command; one that is not is sent it again, at most
+        ``open_command_retries`` times. Any other error (a refusal, a
+        fault) and the last timeout stop the sequence as before; all of it
+        is bounded by ``shutter_open_timeout``. False: the sequence was
+        superseded (a close) meanwhile, and nothing more is sent."""
+        cfg = self.config
+        async with asyncio.timeout(cfg.shutter_open_timeout):
+            return await self._command_open_retries(n)
+
+    async def _command_open_retries(self, n: int) -> bool:
+        cfg = self.config
+        for attempt in range(cfg.open_command_retries + 1):
+            try:
+                await self._command_open(n)
+                return True
+            except PACTimeout as exc:
+                if attempt == cfg.open_command_retries:
+                    raise
+                log.warning(
+                    "OPEN_SHUTTER_%d: %s; re-reading STATUS before sending it again", n, exc
+                )
+            t0 = time.monotonic()
+            while True:
+                st = await self._poll_status()
+                if st.fault or (st.error and await self._errors_ok(st) is None):
+                    raise PACError(f"PAC Fault/Error while opening shutter {n}")
+                state = st.shutter(n)
+                if state in ("OPENING", "OPEN"):
+                    log.info("shutter %d is %s: the timed-out command was taken", n, state)
+                    return True
+                if state != "CLOSED":
+                    raise PACError(f"shutter {n} is {state} after its open command timed out")
+                if time.monotonic() - t0 >= cfg.start_grace:
+                    break
+                await asyncio.sleep(cfg.poll_interval)
+            if self._sequence is not asyncio.current_task():
+                log.warning("open sequence superseded; not opening shutter %d again", n)
+                return False
+            log.warning("shutter %d still CLOSED: sending OPEN_SHUTTER_%d again", n, n)
+        return True  # not reached: the last attempt returns or raises
 
     async def _poll_status(self) -> PACStatus:
         """A fresh STATUS, retried (bounded by the caller's deadline)."""

@@ -132,34 +132,43 @@ Moon's bright limb as a moving edge
    FAU is a 2 % pickoff) and is quartered while the lit side saturates,
    doubled while it is faint.
 3. **Light.** The light on the telescope's trace (as the hunt measures
-   it: `--frame-command`, `--trace-frame`, `--light-adu`) is a fraction
-   of the way from the darkest step seen (dark) to the brightest (lit):
-   over `--lit-frac` (0.6) the fiber was lit, under `--dark-frac` (0.25)
-   dark, between it **straddled** the edge. All steps are reclassified at
-   every step. With less than `--min-contrast` (1e5 ADU) between them, all
-   are lit if over `--lit-min` (1.5e5), else dark.
+   it: `--frame-command`, `--trace-frame`, `--light-adu`). For the log
+   only, each step is labelled by the fraction of the way from the darkest
+   step seen to the brightest: over `--lit-frac` (0.6) lit, under
+   `--dark-frac` (0.25) dark, between a **straddle**; with less than
+   `--min-contrast` (1e5 ADU) between them, all lit if over `--lit-min`
+   (1.5e5), else dark. The search does not use these labels (see 5).
 4. **Where the limb was.** The FAU frame nearest the spectrum's middle,
-   normalized from the sky to the lit level and moved by the Moon's drift
-   the ephemeris predicts to the spectrum's middle, averaged over the
-   fiber (`--fiber-radius`, 3 px), predicts for every FAU pixel the light
-   a fiber there would have had. The limb is found in it: the sky is what
-   is under 30 % of the way to the lit level and connected to wide patches
+   sky subtracted, per second (saturated pixels unknown), moved by the
+   Moon's drift the ephemeris predicts to the spectrum's middle, averaged
+   over the fiber (`--fiber-radius`, 3 px), gives for every FAU pixel the
+   Moon's surface brightness a fiber there would have seen: highlands
+   and maria included, not just lit or dark. The limb is found in it: the
+   sky is what is under 30 % of the way to the lit level and connected to wide patches
    of real sky, the Moon all the rest, so the maria (darker than the half
    level on T4's frames) make no edges and only the outermost lit-to-dark
    transition counts; edge points within 4 bins of the frame's border are
    dropped. A circle of the Moon's radius tonight over the plate scale is
    fitted to them by RANSAC and refined on its inliers (70 % at least); if
    it does not fit it is an `edge` (the terminator), placed by a line.
-5. **Where the fiber can be.** Each pixel's misfit is the sum over the
-   steps of the squared difference between the light measured and the
-   light predicted, in units of `--light-sigma` (0.15), each capped at 3
-   sigma: a lit step counts only light missing, a dark one only light too
-   much (the Moon's surface is not uniformly bright), a straddle both. With
-   lit and dark steps alone this is the intersection of half-planes; a
-   straddle puts the fiber on the edge, the best information of all; one
-   misjudged step does not empty the region. The region is the pixels
-   within 4 of the best misfit; the estimate their centroid (weighted by
-   the likelihood) with its scatter.
+5. **Where the fiber can be.** For a fiber in a given pixel, each step's
+   light should be `A x` the surface brightness there `+ B`: one
+   throughput `A` and one trace dark level `B` for the whole hunt, both
+   unknown, fitted per pixel. `B` is held near the darkest light, since the
+   dark steps pin it, and `A` near the light's range over the lit level.
+   The misfit is the sum of the squared residuals, each in units of
+   `--light-sigma` (0.15) of the light's range added in quadrature with
+   `--light-scatter` (0.2) of the light itself, and each capped at 3 sigma.
+   - A step brighter than any before rescales nothing (2026-12-16, T1: a
+     lit step 1.5x the earlier ones rescaled every earlier step under the
+     old classification, and the misfit went 3 -> 26).
+   - A straddle (intermediate light) puts the fiber where the surface is
+     that bright, at the edge.
+   - One misjudged step does not empty the region.
+
+   The region is the pixels within 4 of the best misfit. The estimate is
+   their centroid (weighted by the likelihood) with its scatter, logged
+   with the best pixel's `A` and `B` (`fit`).
 6. **Halve it.** The next limb is placed through the region so it cuts it
    in half, oriented along the region's longest direction among the limb
    orientations `--angles` (deg from the bright limb's midpoint, default
@@ -174,9 +183,19 @@ Moon's bright limb as a moving edge
    next plan is not the same one. A cut that removes under `--min-shrink`
    (20 %) of the region (`shrink`, logged with `region_px`) is not made
    again at the same orientation.
-7. **Stop** when the estimate's 2-sigma is under `--stop-px` (3 px), after
-   at least `--min-steps` (6), with lit and dark both seen (logged as
-   `found`); or after `--max-steps` (20; logged as `estimate`, exit code
+7. **Stop.** It logs `found` (and a `found_rule` row saying which rule
+   fired) after at least `--min-steps` (6), with lit and dark both seen,
+   when any of these holds:
+   - the estimate's 2-sigma is under `--stop-px` (3 px);
+   - a straddle step leaves the region under `--found-straddle-px`
+     (40 px);
+   - the region has been under `--found-px` (100 px) for 2 steps with the
+     misfit flat (within 1), so more steps would add little.
+
+   A region of 300 px leaves the estimate ~5 px off, so these defaults are
+   smaller than that.
+
+   Otherwise it stops after `--max-steps` (20; logged as `estimate`, exit code
    4). Exit codes: 0 found, 2 stopped, 3 refused, 4 not converged.
    It stops early after `--max-misses` (4) steps in a row whose FAU frame
    shows no Moon edge (all sky or all Moon), and after `--max-dark-steps`

@@ -8,16 +8,17 @@ half-plane:
    robofast's pointing model) so the Moon's limb crosses the FAU field.
 2. One short KiwiSpec spectrum (``--exptime``, 1-3 s) is taken, and FAU
    frames (the guider's ``POST /snapshot``) before, during and after it.
-3. The light on the telescope's trace says whether the fiber was on the
-   lit side of the limb (``lit``), the dark side (``dark``), or on the
-   edge (``straddle``: intermediate light, the best information of all).
-4. The FAU frame says exactly which pixels were lit: the constraint is a
-   mask on the FAU pixels (lit side, dark side, or a band along the
-   edge), measured, not modelled, so the limb's curvature, the
-   terminator, the Moon's drift and pointing errors do not bias it.
-5. Every pixel counts the constraints it violates; the feasible region is
-   the pixels with the fewest (an intersection of half-planes when all
-   agree; one misjudged step does not empty it). The next limb is placed
+3. The light on the telescope's trace is measured.
+4. The FAU frame says how bright the Moon's surface was at every FAU
+   pixel (lit side, dark side, the edge, highlands and maria), measured,
+   not modelled, so the limb's curvature, the terminator, the Moon's
+   drift and pointing errors do not bias it.
+5. For a fiber in each pixel, the lights should be one throughput times
+   the surface brightness there, plus the trace's dark level: every pixel
+   gets the misfit of that fit (robust: one misjudged step does not empty
+   the region), and the feasible region is the pixels with the least.
+   With lit and dark steps alone it is an intersection of half-planes;
+   intermediate light puts the fiber on the edge. The next limb is placed
    to cut the region in half, along its longest direction, from a set of
    limb orientations near the bright limb's midpoint (``--angles``).
 6. It stops when the region is under ``--stop-px`` across, or after
@@ -34,12 +35,12 @@ transition only, fitted by RANSAC) gives the Moon's centre in pixels for a
 known sky offset. A limb that gives no sample still moves the mapping by
 how far along the cut's normal it fell from where it was aimed.
 
-Light classes: ``light`` is the trace excess as in the hunt (the trace
-frame's bins only); the lowest light seen is dark, the highest lit; a
-step is lit over ``--lit-frac`` of the way, dark under ``--dark-frac``,
-else straddle (all are reclassified at every step). If the spread is
-under ``--min-contrast`` every step is lit if over ``--lit-min``, else
-dark.
+Light classes (logged, and for the stops; the fit does not use them):
+``light`` is the trace excess as in the hunt (the trace frame's bins
+only); the lowest light seen is dark, the highest lit; a step is lit over
+``--lit-frac`` of the way, dark under ``--dark-frac``, else straddle. If
+the spread is under ``--min-contrast`` every step is lit if over
+``--lit-min``, else dark.
 
 Safety: it moves only the telescope, only with the sequencer's manual
 ``slew`` (the sequencer checks the manual session, its lease and the open
@@ -673,14 +674,20 @@ class Mapping:
 
 @dataclass
 class Constraint:
-    """One step: the fiber's light predicted for every FAU bin (the lit
-    fraction of a fiber there, from the FAU frame at the spectrum's
-    middle; NaN where unknown), and the light measured (``frac``, 0 dark
-    .. 1 lit, set from all the steps' lights by :func:`classify`)."""
+    """One step: the Moon's surface brightness a fiber in each FAU bin
+    would have seen (ADU/s on the FAU, from the frame at the spectrum's
+    middle; NaN where unknown), the light measured, and the frame's lit
+    level (ADU/s). ``cls`` and ``frac`` (:func:`classify`) are logged only."""
 
     index: int
     light: float
     pred: np.ndarray
+    level: float = 1.0
+    #: The sky (ADU/s), from the frame if it showed the limb (else the
+    #: darkest such sky seen: a frame all on the Moon has none, and its
+    #: darkest maria pass for sky).
+    sky: float = 0.0
+    sky_known: bool = True
     cls: str = "?"
     frac: float = float("nan")
 
@@ -720,22 +727,40 @@ def light_fractions(
 
 
 class Feasible:
-    """Every FAU bin's misfit: the sum over the steps of the squared
-    difference between the light measured and the light a fiber in that
-    bin would have had (in units of ``sigma``, each step's capped at 3
-    sigma, so one misjudged step cannot rule the fiber out). A lit step
-    wants the fiber fully lit, a dark one fully dark (the Moon's surface is
-    not uniformly bright: lit is lit), a straddle the fraction measured. With lit and
-    dark steps alone this is the intersection of half-planes; a straddle
-    (intermediate light) puts the fiber on the edge. The region is the bins
-    within ``delta`` of the best."""
+    """Every FAU bin's misfit, were the fiber there.
 
-    def __init__(self, fr: FauFrame, sigma: float = 0.15, delta: float = 4.0) -> None:
+    A fiber in a bin would have seen, each step, the Moon's surface
+    brightness there (``pred``: the FAU frame at the spectrum's middle,
+    sky subtracted, per second, averaged over the fiber; NaN where it
+    saturated): the light measured is ``A * pred + B``, the fiber's
+    throughput ``A`` and the trace's dark level ``B`` the same for every
+    step, unknown, fitted for each bin (weak priors: ``B`` near the darkest
+    light, ``A`` near the light's range over the lit level; a fiber on the
+    lit Moon gives at least ``lit_min``). The misfit is the sum of the
+    squared residuals in units of ``sigma`` of the light's range and
+    ``scatter`` of the light itself (the throughput varies), each capped at
+    3 sigma (a step misjudged cannot rule the fiber out). The Moon's
+    surface brightness is measured, not assumed: a step brighter than any
+    before (highlands; 2026-12-16, T1: 1.5x the earlier "lit") rescales
+    nothing. The region is the bins within ``delta`` of the best."""
+
+    def __init__(
+        self,
+        fr: FauFrame,
+        sigma: float = 0.15,
+        delta: float = 4.0,
+        min_contrast: float = 1.0e5,
+        scatter: float = 0.2,
+        lit_min: float = 1.5e5,
+    ) -> None:
         self.shape = fr.img.shape
         self.x0, self.y0, self.b = fr.x0, fr.y0, fr.b
         self.X, self.Y = fr.xy()
-        self.sigma, self.delta = sigma, delta
+        self.sigma, self.delta, self.min_contrast = sigma, delta, min_contrast
+        self.scatter = scatter
+        self.lit_min = lit_min
         self.constraints: list[Constraint] = []
+        self._cache: tuple[tuple, np.ndarray, dict[str, float]] | None = None
 
     def matches(self, fr: FauFrame) -> bool:
         return (fr.img.shape, fr.x0, fr.y0, fr.b) == (self.shape, self.x0, self.y0, self.b)
@@ -749,33 +774,97 @@ class Feasible:
         move_px: np.ndarray,
         fiber_radius: float,
         blur: float = 0.0,
+        saturation: float = 60000.0,
     ) -> Constraint:
         """From the frame used, moved by ``move_px`` (detector px) to the
         spectrum's middle; averaged over the fiber (``fiber_radius`` px)
         and any extra ``blur`` px (the drift, when it cannot be predicted)."""
-        if limb.kind == "none" or limb.level <= limb.sky:
-            norm = np.full(self.shape, 1.0 if limb.lit.all() else 0.0)
+        exp = max(float(fr.exposure), 1e-6)
+        if limb.kind == "none":
+            surf = np.full(self.shape, (limb.level if limb.lit.all() else limb.sky) / exp)
         else:
-            norm = np.clip((box_mean(fr.img, 1) - limb.sky) / (limb.level - limb.sky), 0.0, 1.0)
-        norm = shift_frac(norm, float(move_px[1]) / self.b, float(move_px[0]) / self.b)
+            surf = box_mean(fr.img, 1) / exp
+            surf[dilate(fr.img >= 0.95 * saturation, 1)] = np.nan
+        surf = shift_frac(surf, float(move_px[1]) / self.b, float(move_px[0]) / self.b)
         # A square of the fiber's area (and the blur).
         r = max(0, round((math.sqrt(math.pi) * (fiber_radius + blur) / self.b - 1.0) / 2.0))
-        pred = box_mean(norm, r)
-        return Constraint(index, light, pred.astype(np.float32))
+        pred = box_mean(surf, r)  # the sky is subtracted in the fit
+        return Constraint(
+            index,
+            light,
+            pred.astype(np.float32),
+            level=limb.level / exp,
+            sky=limb.sky / exp,
+            sky_known=limb.kind == "limb",
+        )
+
+    def _fit(self) -> tuple[np.ndarray, dict[str, float]]:
+        cons = self.constraints
+        key = tuple((c.index, c.light) for c in cons)
+        if self._cache is not None and self._cache[0] == key:
+            return self._cache[1], self._cache[2]
+        if not cons:
+            s = np.zeros(self.shape)
+            self._cache = (key, s, {})
+            return s, {}
+        L = np.array([c.light for c in cons], dtype=np.float32)[:, None, None]
+        known = [c.sky for c in cons if c.sky_known]
+        floor = min(known) if known else None
+        skies = [c.sky if c.sky_known or floor is None else min(c.sky, floor) for c in cons]
+        levels = [max(c.level - k, 1e-6) for c, k in zip(cons, skies, strict=True)]
+        P = np.stack([c.pred - np.float32(k) for c, k in zip(cons, skies, strict=True)])
+        ok = np.isfinite(P)
+        P = np.where(ok, np.maximum(P, 0.0), 0.0).astype(np.float32)
+        lo, hi = float(L.min()), float(L.max())
+        span = max(hi - lo, self.min_contrast)
+        sl = self.sigma * span
+        ref = float(np.median(levels))
+        a0, sa = span / ref, span / ref  # the light's range over the lit level
+        a_min = self.lit_min / ref
+        b0, sb = lo, 0.02 * span  # the darkest light: the dark steps pin it
+        trim = ok
+        var = np.full(P.shape, sl * sl, dtype=np.float32)
+        for it in range(5):
+            # Weighted least squares for A, B in each bin, with the priors.
+            w = np.where(trim, sl * sl / var, 0.0).astype(np.float32)
+            ws, wss = (w * P).sum(0), (w * P * P).sum(0)
+            wn, wl, wsl = w.sum(0), (w * L).sum(0), (w * P * L).sum(0)
+            m11 = wss / sl**2 + 1.0 / sa**2
+            m12 = ws / sl**2
+            m22 = wn / sl**2 + 1.0 / sb**2
+            r1 = wsl / sl**2 + a0 / sa**2
+            r2 = wl / sl**2 + b0 / sb**2
+            det = m11 * m22 - m12 * m12
+            A = (r1 * m22 - r2 * m12) / det
+            B = (m11 * r2 - m12 * r1) / det
+            # The fiber transmits: a fiber on the lit Moon gives at least
+            # --lit-min (so dark steps rule out where the Moon was, before
+            # any step is lit).
+            low = A < a_min
+            A = np.where(low, a_min, A)
+            B = np.where(low, (r2 - m12 * a_min) / m22, B)
+            # The light's scatter: sigma of the range, plus --light-scatter
+            # of the light itself (the throughput varies: 2026-12-16, T1:
+            # 2x between two steps at one place on the Moon, 6 min apart).
+            var = (sl * sl + (self.scatter * A * P) ** 2).astype(np.float32)
+            res = (L - A * P - B) / np.sqrt(var)
+            if it >= 1:
+                trim = ok & (np.abs(res) < 3.0)
+        s = np.where(ok, np.minimum(res * res, 9.0), 0.0).sum(0)
+        s = s + ((A - a0) / sa) ** 2 + ((B - b0) / sb) ** 2
+        s = s.astype(float)
+        k = int(np.argmin(s))
+        info = {"A": float(A.flat[k]), "B": float(B.flat[k]), "sigma_light": sl}
+        self._cache = (key, s, info)
+        return s, info
 
     def score(self) -> np.ndarray:
-        s = np.zeros(self.shape)
-        for c in self.constraints:
-            if not math.isfinite(c.frac):
-                continue
-            diff = c.pred - c.frac
-            if c.cls == "lit":  # as bright as the brightest: a darker surface, not less fiber
-                diff = np.minimum(diff, 0.0)
-            elif c.cls == "dark":
-                diff = np.maximum(diff, 0.0)
-            d = (diff / self.sigma) ** 2
-            s += np.nan_to_num(np.minimum(d, 9.0), nan=0.0)
-        return s
+        return self._fit()[0]
+
+    def throughput(self) -> dict[str, float]:
+        """The best bin's fit: throughput ``A`` (light per ADU/s of the
+        Moon's surface on the FAU), dark level ``B``, ``sigma_light``."""
+        return self._fit()[1]
 
     def region(self) -> tuple[np.ndarray, float]:
         s = self.score()
@@ -1198,6 +1287,7 @@ class LimbHunt(fs.Sweep):
             self.write({"event": "refused", "why": str(exc)})
             return 3
         lights: list[float] = []
+        history: list[tuple[int, float]] = []  # the region (px) and misfit, per step
         last_psi: float | None = None
         no_limb = 0
         done = 0
@@ -1321,7 +1411,13 @@ class LimbHunt(fs.Sweep):
                 if snaps and not miss:
                     fr, limb = snaps[0]
                     if self.feas is None:
-                        self.feas = Feasible(fr, a.light_sigma)
+                        self.feas = Feasible(
+                            fr,
+                            a.light_sigma,
+                            min_contrast=a.min_contrast,
+                            scatter=a.light_scatter,
+                            lit_min=a.lit_min,
+                        )
                     if self.feas.matches(fr):
                         o_snap = offset_of(ra, dec, self.ephem.at(fr.utc_mid))
                         o_mid = offset_of(ra, dec, self.ephem.at(t_mid))
@@ -1331,7 +1427,9 @@ class LimbHunt(fs.Sweep):
                         else:
                             move = np.zeros(2)
                             extra = float(np.hypot(*(o_mid - o_snap))) / scale
-                        cons = self.feas.constraint(i, light, fr, limb, move, a.fiber_radius, extra)
+                        cons = self.feas.constraint(
+                            i, light, fr, limb, move, a.fiber_radius, extra, a.fau_saturation
+                        )
                         self.feas.constraints.append(cons)
                 no_limb = 0 if any(lm.kind == "limb" for _, lm in snaps) else no_limb + 1
                 if no_limb and snaps and not mapped:
@@ -1410,6 +1508,7 @@ class LimbHunt(fs.Sweep):
                         "classes": classes,
                         "levels": levels,
                         "estimate": est,
+                        "fit": None if self.feas is None else self.feas.throughput(),
                     }
                 )
                 done += 1
@@ -1434,14 +1533,30 @@ class LimbHunt(fs.Sweep):
                         f" {levels.get('contrast', 0.0):.3g} under {a.min_contrast:.3g}): the fiber"
                         " is outside the FAU field, or check --trace-frame, --light-adu, --exptime"
                     )
+                if est is not None:
+                    history.append((est["n_px"], est["misfit"]))
                 if (
                     est is not None
                     and done >= a.min_steps
-                    and 2.0 * max(est["sx"], est["sy"]) <= a.stop_px
                     and levels.get("contrast", 0.0) >= a.min_contrast
                 ):
-                    found = True
-                    break
+                    why = None
+                    if 2.0 * max(est["sx"], est["sy"]) <= a.stop_px:
+                        why = f"2 sigma under {a.stop_px} px"
+                    elif classes[-1] == "straddle" and est["n_px"] <= a.found_straddle_px:
+                        why = f"a straddle left {est['n_px']} px"
+                    elif (
+                        len(history) >= 2
+                        and all(n <= a.found_px for n, _ in history[-2:])
+                        and abs(history[-1][1] - history[-2][1]) <= 1.0
+                    ):
+                        # Little left to gain (2026-12-16: T1 and T2 were
+                        # found, then lost to the old fixed lit level).
+                        why = f"the region under {a.found_px:.0f} px with the misfit flat"
+                    if why:
+                        self.write({"event": "found_rule", "index": i, "why": why})
+                        found = True
+                        break
         except fs.SweepStopped as exc:
             self.write({"event": "stopped", "why": str(exc), "done": done})
             return 2
@@ -1730,6 +1845,18 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
         help="limb: stop after this many steps in a row with no Moon edge in the field (4)",
     )
     g.add_argument(
+        "--found-px",
+        type=float,
+        default=100.0,
+        help="limb: found when the region is under this (px) for 2 steps, the misfit flat (100)",
+    )
+    g.add_argument(
+        "--found-straddle-px",
+        type=float,
+        default=40.0,
+        help="limb: found when a straddle leaves the region under this (px) (40)",
+    )
+    g.add_argument(
         "--min-shrink",
         type=float,
         default=0.2,
@@ -1790,7 +1917,16 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     g.add_argument("--parity", type=int, help="limb: FAU parity (+1/-1; default the guider's)")
     g.add_argument("--fiber-radius", type=float, default=3.0, help="limb: FAU px (3)")
     g.add_argument(
-        "--light-sigma", type=float, default=0.15, help="limb: light fraction's scatter (0.15)"
+        "--light-sigma",
+        type=float,
+        default=0.15,
+        help="limb: the light's scatter, as a fraction of its range (0.15)",
+    )
+    g.add_argument(
+        "--light-scatter",
+        type=float,
+        default=0.2,
+        help="limb: the light's scatter, as a fraction of itself (the throughput varies: 0.2)",
     )
     g.add_argument("--lit-frac", type=float, default=0.6)
     g.add_argument("--dark-frac", type=float, default=0.25)

@@ -27,7 +27,7 @@ from .test_guider_loop import _service_config
 T0 = datetime(2026, 12, 16, 1, 0, tzinfo=UTC)
 #: T4's FAU frames of the Moon's limb, 2026-12-16 (0.05 s, binned 4,
 #: in units of 100 ADU): steps 0, 2, 6, 8 and 11 of its limb hunt.
-T4_FRAMES = Path(__file__).parent / "data" / "fau_moon_limb_20261216.npz"
+T4_FRAMES = Path(__file__).parent / "data" / "fau_moon_limb_t4_20261216.npz"
 #: The Moon's radius on T4's FAU then (915.6" at 0.265"/px).
 T4_RADIUS_PX = 915.6 / 0.265
 CONFIGURED = (879.0, 675.0)
@@ -73,7 +73,9 @@ async def test_regression_20261215_a_moon_limb_hunt_finds_a_fiber_far_from_its_c
     assert end["steps"] <= 20
     assert math.hypot(end["x"] - hidden[0], end["y"] - hidden[1]) <= 3.0
     assert math.hypot(end["dx"] - 72.0, end["dy"] + 54.0) <= 3.0
-    assert 2.0 * max(end["sx"], end["sy"]) <= 3.0
+    # Found by the 2-sigma rule, or by a small region that stopped shrinking.
+    rule = next(x for x in r if x["event"] == "found_rule")
+    assert 2.0 * max(end["sx"], end["sy"]) <= (3.0 if "sigma" in rule["why"] else 4.0)
     steps = [x for x in r if x["event"] == "limb_step"]
     assert len(steps) == end["steps"] == len(mount.calls) == len(spec.frames)
     # Short spectra of this telescope alone, named fibhunt-T4 (OBJECT and file name).
@@ -105,19 +107,31 @@ async def test_a_straddle_puts_the_fiber_on_the_edge():
     assert limb.normal[0] == pytest.approx(1.0, abs=0.02)  # lit -> dark: +x
     assert limb.point[0] == pytest.approx(500.0, abs=1.5)
 
-    def region(cls: str, frac: float) -> tuple[float, float]:
+    # The fiber's throughput and the trace's dark level come from a step
+    # with the limb at x = 750 (lit) and one with it at x = 250 (dark).
+    def edge_at(x_edge: float) -> fl.FauFrame:
+        im = np.tile(300.0 + 2.0e4 * np.clip(0.5 + (x_edge - x) / 4.0, 0, 1), (h, 1))
+        return fl.FauFrame(im, 0, 0, b, 0.05, T0)
+
+    lit, dark = edge_at(750.0), edge_at(250.0)
+
+    def region(*lights: float) -> tuple[float, float]:
         f = fl.Feasible(fr)
-        c = f.constraint(0, 0.0, fr, limb, np.zeros(2), fiber_radius=3.0)
-        c.cls, c.frac = cls, frac
-        f.constraints.append(c)
+        steps = [(dark, 6.0e4), (lit, 1.0e6), *((fr, v) for v in lights)]
+        for i, (frame, v) in enumerate(steps):
+            lm = fl.analyse(frame, radius_px=3400.0)
+            f.constraints.append(f.constraint(i, v, frame, lm, np.zeros(2), fiber_radius=3.0))
         reg, _ = f.region()
         xs = f.X[reg]
         return float(xs.min()), float(xs.max())
 
-    lo, hi = region("straddle", 0.5)
+    # One straddle rules out the dark side; with the light's own scatter
+    # (--light-scatter: the throughput varies) the lit side needs two.
+    assert region(5.3e5)[1] < 510.0
+    lo, hi = region(5.3e5, 5.0e5)
     assert 490.0 < lo and hi < 510.0  # the edge, and nowhere else
-    assert region("lit", 1.0)[1] < 505.0
-    assert region("dark", 0.0)[0] > 495.0
+    assert region(1.0e6)[1] < 505.0
+    assert region(6.0e4)[0] > 495.0
     # The light: darkest dark, brightest lit, between is a straddle.
     classes, levels = fl.classify([6.1e4, 3.0e5, 1.8e5, 2.6e5, 6.3e4])
     assert classes == ["dark", "lit", "straddle", "lit", "dark"]
@@ -633,3 +647,62 @@ async def test_regression_20261216_a_a_moon_with_maria_is_hunted_to_the_fiber(tm
     assert math.hypot(end["x"] - hidden[0], end["y"] - hidden[1]) <= 3.0
     steps = [x for x in r if x["event"] == "limb_step"]
     assert all(s["fau"][0]["kind"] == "limb" and s["fau"][0]["rms"] < 4.0 for s in steps)
+
+
+def replay(name: str) -> tuple[list[dict], fl.Feasible]:
+    """A real limb hunt's steps (2026-12-16): its FAU frames round the
+    fiber (binned 4, 100 ADU units), the lights measured, the drift to each
+    spectrum's middle, and each whole frame's sky and lit levels and fit."""
+    with np.load(Path(__file__).parent / "data" / name) as z:
+        x0, y0, b = (int(v) for v in z["origin"])
+        scale = float(z["scale_adu"])
+        steps = json.loads(str(z["steps"]))
+        frames = {s["index"]: z[f"step{s['index']:02d}"] * scale for s in steps}
+    feas = None
+    est = []
+    for s in steps:
+        img = frames[s["index"]]
+        fr = fl.FauFrame(img, x0, y0, b, s["exposure"], T0)
+        limb = fl.Limb(s["kind"], np.zeros(img.shape, bool), s["sky"], s["level"], 0.0)
+        if feas is None:
+            feas = fl.Feasible(fr)
+        move = np.array(s["move_px"])
+        feas.constraints.append(feas.constraint(s["index"], s["light"], fr, limb, move, 3.0))
+        est.append(feas.estimate())
+    return est, feas
+
+
+def test_regression_20261216_c_a_brighter_lit_step_does_not_wreck_the_t1_estimate():
+    # T1's limb hunt, steps 0-11. Steps 9 and 10 were 1.3-1.5x brighter
+    # than any lit step before (another place on the Moon, and the
+    # throughput varies): classified against the brightest, every earlier
+    # step was rescaled, the misfit went 3 -> 26 and the estimate left the
+    # fiber. The light is now fitted as throughput x the Moon's surface
+    # brightness under the fiber.
+    est, feas = replay("fau_moon_limb_t1_20261216.npz")
+    assert len(est) == 12
+    # T1's fiber, provisionally: (945, 620) +- 7.
+    for e in est[9:]:
+        assert math.hypot(e["x"] - 945.0, e["y"] - 620.0) < 10.0
+        assert e["misfit"] < 8.0
+    assert est[-1]["n_px"] <= 400 and 2.0 * max(est[-1]["sx"], est[-1]["sy"]) < 12.0
+    fit = feas.throughput()
+    assert fit["A"] > 0 and abs(fit["B"]) < 2.0e4  # the dark steps' level (3-11e3)
+
+
+def test_regression_20261216_c_a_dimmer_lit_step_is_not_a_straddle_on_t2():
+    # T2's limb hunt, steps 0-13. Step 12's light (2.1e6) was a "straddle"
+    # only against step 7's maximum (3.7e6): it is what steps 3 and 13 gave
+    # fully lit. That straddle put the fiber at (929, 769) and step 13
+    # (lit, 2.4e6; the limb at y ~765 with the lit side above) then
+    # contradicted it: misfit 2.9 -> 9.8. Fitted with the surface
+    # brightness, every step agrees (misfit under 3): the fiber is at
+    # x ~ 933-938 and y is not yet known (620-765: the cuts were across x);
+    # not found, the region long in y, for the next cut to halve.
+    est, _ = replay("fau_moon_limb_t2_20261216.npz")
+    assert len(est) == 14
+    for e in est[6:]:
+        assert e["misfit"] < 3.0
+    last = est[-1]
+    assert abs(last["x"] - 935.0) < 8.0 and 600.0 < last["y"] < 770.0
+    assert last["sy"] > 3.0 * last["sx"]  # long in y: not found

@@ -38,7 +38,7 @@ from robofast.timeline import Timeline
 
 from .test_guider_loop import _service_config
 from .test_imaging import headers
-from .test_pointmodel import LON
+from .test_pointmodel import LON, sky_scene
 from .test_pointmodel_sequencer import SITES, now, run, sky_rig
 
 T0 = datetime(2026, 10, 31, 6, 0, tzinfo=UTC)
@@ -305,3 +305,27 @@ def test_fits_and_guider_conventions_agree(pa, flip):
     assert np.allclose(
         sky_matrix(0.5, cal.guider_pa(0.0), cal.parity), fits_sky_matrix(0.5, pa, flip), atol=1e-5
     )
+
+
+def test_regression_20261216_a_weak_solve_at_a_wrong_hint_is_not_kept():
+    # CI 2026-12-16 (test_wrong_calibration_falls_back_to_an_unhinted_solve):
+    # the field overhead then (RA 3, Dec 40) solved at PA 161 near the wrong
+    # calibration's hint (160) with 4 of 47 stars, a chance alignment; the
+    # true PA is 75. A weak hinted solve is checked against an unhinted one.
+    from types import SimpleNamespace
+
+    from robofast.framesolve import FrameSolver
+
+    sky = sky_scene({})
+    when = datetime(2026, 12, 16, 14, 0, tzinfo=UTC)
+    sky.render(0.0, 40.0, when, 10.0, pa=75.0)  # the noise as it was found
+    frame = sky.render(3.0, 40.0, when, 10.0, pa=75.0)
+    cfg = SolverConfig(plate_scale=sky.camera.plate_scale)
+    hinted = replace(cfg, pa=160.0, pa_tolerance=5.0, flip=False)
+    weak = solve_near(frame.image, sky.catalog, 3.0, 40.0, hinted)
+    assert abs(weak.pa - 160.0) < 5.0 and weak.n_matched < 0.5 * weak.n_detected
+    h = fits.Header()
+    h["IMAGETYP"], h["CRVAL1"], h["CRVAL2"] = "LIGHT", 3.0, 40.0
+    h["PACALIB"], h["PAFLIP"] = 160.0, False
+    out = FrameSolver(sky.catalog, {"t1": cfg})(frame.image, h, SimpleNamespace(telescope="t1"))
+    assert out["solved"] and abs(out["pa"] - 75.0) < SOLVE_TOL

@@ -453,6 +453,7 @@ async def test_a_camera_ladder_skipped_in_the_config_is_reported_so(make_rig, tm
     await run_to_end(rig, timeout=20000)
     assert not events(rig, "recovery_start")
     [off] = events(rig, "camera_disabled")
-    assert "camera recovery ladder skipped in the config (_camera_skipped_dead_cooler)" in (
-        off.detail["reason"]
+    assert (
+        "camera recovery ladder skipped in the config (_camera_skipped_dead_cooler)"
+        in (off.detail["reason"])
     )

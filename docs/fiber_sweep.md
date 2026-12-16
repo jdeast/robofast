@@ -62,7 +62,9 @@ the KiwiSpec service's `POST /expose` (through its queue, as client
 `fiber_sweep/<telescope>`, waiting up to `--queue-wait` s behind other
 clients). It never slews and never takes or releases the manual session.
 Whether the spectra are test frames is the KiwiSpec service's
-`test_frames` setting.
+`test_frames` setting. The iodine position is the service's own unless
+`--iodine in|out` asks for one (MINERVA's stage is fixed `in`: asking for
+`out` fails the frame; 2026-12-16 the old default `out` stopped a hunt).
 
 ## Hunting for a lost fiber
 

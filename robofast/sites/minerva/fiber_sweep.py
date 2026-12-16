@@ -939,7 +939,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--weather", help="the weather server (host:port, Alpaca)")
     p.add_argument("--log", required=True, help="JSONL log (appended)")
     p.add_argument("--exptime", type=float, help="s per spectrum (60; limb 2)")
-    p.add_argument("--iodine", default="out", help="in, out or none (service default)")
+    p.add_argument(
+        "--iodine",
+        default="none",
+        help="in, out or none (default: the service's; MINERVA's stage is fixed 'in')",
+    )
     p.add_argument(
         "--offsets-um",
         type=_floats,

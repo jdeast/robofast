@@ -459,3 +459,66 @@ async def test_a_partner_that_cannot_be_restarted_does_not_stop_the_hunt(tmp_pat
     assert len(missed) == n - 1 and all(x["tries"] == 2 for x in missed)
     assert len([x for x in r if x["event"] == "partner_restart_failed"]) == 2 * (n - 1)
     assert r[-1]["event"] == "end"
+
+
+@pytest.mark.parametrize("sweep", ["focus", "limb"])
+async def test_regression_20261216_a_fixed_iodine_stage_does_not_fail_the_first_frame(
+    tmp_path, sweep
+):
+    # 2026-12-16 02:21 UTC: T4's limb hunt asked for the iodine 'out' (the
+    # old default); MINERVA's KiwiSpec has the stage fixed 'in' and refused
+    # the first frame: the hunt stopped with nothing done. The default is
+    # now the service's own (no iodine asked for).
+    from robofast.devices.kiwispec_service import KiwiSpecRemote, KiwiSpecServer
+    from robofast.devices.kiwispec_sim import KiwiSpecSim, SimConfig
+    from tests.core.test_kiwispec import FAST, service_config
+
+    sim = await KiwiSpecSim(SimConfig(**FAST)).start()
+    service = await KiwiSpecServer(service_config(sim, flux_source="none", stage_fixed="in")).start(
+        status_loop=False
+    )
+    try:
+        spec = KiwiSpecRemote(service.url, client="fiber_sweep/T4")
+        log = tmp_path / "s.jsonl"
+        if sweep == "focus":
+            code = await fs.amain(
+                ["focus", "--telescope", "T4", "--log", str(log), "--exptime", "0.2",
+                 "--offsets-um", "0", "--settle", "0"],
+                fakes=(fs.FakeGuider(), spec, fs.FakeWeather(5.0)),
+            )  # fmt: skip
+            assert code == 0, rows(log)[-3:]
+            assert [x["event"] for x in rows(log)].count("point") == 1
+        else:
+            from robofast.sites.minerva import fiber_limb as fl
+
+            from .test_fiber_limb import rig
+
+            _, (guider, _fake, weather, mount, ephem, clock) = rig((951.0, 621.0))
+            a = fs.parser().parse_args(
+                ["limb", "--telescope", "T4", "--log", str(log), "--exptime", "0.2",
+                 "--max-steps", "1", "--frame-command", "x", "--limb-settle", "0"]
+            )  # fmt: skip
+            a.iodine = None if a.iodine == "none" else a.iodine
+            hunt = fl.LimbHunt(a, guider, spec, weather, mount, ephem)
+            hunt.use_clock(clock)
+
+            async def fetch(file: str):
+                return np.zeros((16, 16))
+
+            hunt.fetch = fetch
+            await hunt.run()
+            r = rows(log)
+            assert not [x for x in r if x["event"] == "stopped"], r[-3:]
+            assert [x["event"] for x in r].count("limb_step") == 1
+        # The old default, asked for explicitly, still fails as it did.
+        out = tmp_path / "out.jsonl"
+        code = await fs.amain(
+            ["focus", "--telescope", "T4", "--log", str(out), "--exptime", "0.2",
+             "--offsets-um", "0", "--settle", "0", "--iodine", "out"],
+            fakes=(fs.FakeGuider(), spec, fs.FakeWeather(5.0)),
+        )  # fmt: skip
+        stopped = next(x for x in rows(out) if x["event"] == "stopped")
+        assert code == 2 and "stage_fixed" in stopped["why"] and stopped["done"] == 0
+    finally:
+        await service.stop()
+        await sim.stop()

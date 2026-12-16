@@ -44,7 +44,8 @@ next observation, and it decides from scratch, RTS2/POCS-style:
 
        setting   = w_setting * max(0, 1 - t_left / setting_horizon)
        ratio     = min(1, airmass_at_transit / airmass_now)
-       cadence   = w_cadence * min(1, max(0, (t_since_last - min_interval) / min_interval))
+       cadence   = w_cadence * min(1, max(0, (t_since_last - min_interval) / ramp))
+       ramp      = min(min_interval, cadence_ramp)
 
    ``priority`` is the request group's ``ipp_value``. ``t_left`` is the time until the
    target can no longer be observed: it sinks below ``min_alt``, reaches
@@ -52,7 +53,15 @@ next observation, and it decides from scratch, RTS2/POCS-style:
    target about to be lost scores higher. ``ratio`` is 1 at the target's
    best altitude of the night. The cadence term favours a standing request
    that is overdue (a request never observed gets the full term; a request
-   with no cadence has none).
+   with no cadence has none). The term reaches full weight ``ramp`` after
+   the request comes due: at most ``cadence_ramp`` (``DispatchConfig``,
+   default 12 h), so a standard with a 14-day ``min_interval`` is at full
+   weight half a day after it is due, not 14 days later (where it lost to
+   short-cadence stars already at full weight and was revisited every 16
+   to 21 days for an 11.6-day setting). Intervals up to ``cadence_ramp``
+   (the 2-3 h of program stars) ramp over ``min_interval`` as before.
+   Plan records written before ``cadence_ramp`` existed replay with
+   ``ramp = min_interval``.
 
    ``score_mode`` (``DispatchConfig``) says how they combine with the
    priority. ``"multiply"`` (the default, like legacy MINERVA's
@@ -400,6 +409,12 @@ class DispatchConfig:
     w_airmass: float = 1.0
     w_cadence: float = 1.0
     setting_horizon: float = 7200.0
+    #: The cadence term reaches full weight this long (s) after a request
+    #: comes due, or after ``min_interval`` if that is shorter. ``None``: after
+    #: ``min_interval`` (robofast before 2026-12-16), so a 14-day standard
+    #: due today ramped up over two more weeks and lost to short-cadence
+    #: stars at full weight (replay: 11.6 d set, 16-21 d realised).
+    cadence_ramp: float | None = 43200.0
     #: ``"multiply"``: placement = (airmass at transit / airmass now) to
     #: this power; the higher, the harder a poorly placed target is pushed
     #: down against a well placed one of lower priority.
@@ -431,6 +446,10 @@ class DispatchConfig:
             raise ValueError(
                 f"dispatch: score_mode {self.score_mode!r} is not one of {', '.join(SCORE_MODES)}"
             )
+        if self.cadence_ramp is not None and not (
+            math.isfinite(self.cadence_ramp) and self.cadence_ramp > 0
+        ):
+            raise ValueError(f"dispatch: cadence_ramp {self.cadence_ramp!r} must be > 0 or null")
         if not (math.isfinite(self.airmass_power) and self.airmass_power >= 0):
             raise ValueError(f"dispatch: airmass_power {self.airmass_power!r} must be >= 0")
 
@@ -1788,7 +1807,8 @@ class DispatchScheduler:
             else:
                 since = (now - last).total_seconds()
                 mi = req.cadence.min_interval
-                overdue = 1.0 if mi <= 0 else min(1.0, max(0.0, (since - mi) / mi))
+                ramp = mi if cfg.cadence_ramp is None else min(mi, cfg.cadence_ramp)
+                overdue = 1.0 if ramp <= 0 else min(1.0, max(0.0, (since - mi) / ramp))
             terms["cadence"] = cfg.w_cadence * overdue
         score, terms = combine_score(cfg.score_mode, terms)
         if not math.isfinite(score):
@@ -2250,8 +2270,9 @@ class DispatchScheduler:
                 t: TelescopeLimits.from_dict(d, f"telescopes.{t}")
                 for t, d in snap["telescopes"].items()
             },
-            # A record written before score_mode existed was additive.
-            config=DispatchConfig(**{"score_mode": "add", **snap["config"]}),
+            # A record written before score_mode existed was additive, and
+            # one written before cadence_ramp ramped over min_interval.
+            config=DispatchConfig(**{"score_mode": "add", "cadence_ramp": None, **snap["config"]}),
             clock=clock,
             instruments=snap.get("instruments"),
             **kw,

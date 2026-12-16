@@ -173,6 +173,34 @@ async def test_a_record_from_before_score_mode_replays_additively(tmp_path):
     assert DispatchScheduler.from_snapshot(old).config.score_mode == "add"
 
 
+async def test_a_record_from_before_cadence_ramp_replays_as_it_ran(tmp_path):
+    """Records written before 2026-12-16 have no cadence_ramp: their cadence
+    term ramped over the whole min_interval, and they replay so (both
+    settings replay their own record, and choose differently here)."""
+    mi = 14 * 86400.0
+    for ramp in (None, 43200.0):
+        clock = Clock()
+        record = PlanRecord(tmp_path / str(ramp), rule=NightRule(longitude=LON))
+        groups = [
+            group("std", ha=0.0, cadence={"min_interval": mi}),
+            group("p", ha=-0.5, cadence={"min_interval": 7200.0}),
+        ]
+        cfg = DispatchConfig(cadence_ramp=ramp)
+        d = make(groups, clock=clock, record=record, config=cfg)
+        d.visits["std-r"] = [NIGHT - timedelta(seconds=mi + 43200.0)]  # due half a day ago
+        d.visits["p-r"] = [NIGHT - timedelta(days=1)]
+        await d.next_observation("t1")
+        entries = read_record(tmp_path / str(ramp) / "plan-2026-11-14.jsonl")
+        assert entries[1]["request"] == ("p-r" if ramp is None else "std-r")
+        assert (await replay(entries)).ok
+        if ramp is None:
+            old = [dict(e) for e in entries]
+            old[0] = dict(old[0], config=dict(old[0]["config"]))
+            del old[0]["config"]["cadence_ramp"]
+            assert DispatchScheduler.from_snapshot(old[0]).config.cadence_ramp is None
+            assert (await replay(old)).ok
+
+
 async def test_replay_from_a_mid_night_restart(tmp_path):
     """A second process appends to the same file with its own snapshot; the
     replay starts over from it."""

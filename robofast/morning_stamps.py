@@ -44,7 +44,7 @@ __all__ = ["Region", "choose_frames", "night_dirs", "read_stamp", "stamps_figure
 BLOCK = 2880
 CARD = 80
 #: Calibration kinds (a sidecar's ``kind``, or a raw file name's second field).
-CALIBRATIONS = frozenset({"bias", "dark", "flat", "thar", "arc", "iodine", "slitflat", "fiberflat"})
+CALIBRATIONS = frozenset({"bias", "dark", "flat", "thar", "arc"})
 #: Bytes and dtype of a legal FITS BITPIX.
 _BITPIX = {8: ">u1", 16: ">i2", 32: ">i4", 64: ">i8", -32: ">f4", -64: ">f8"}
 
@@ -326,7 +326,7 @@ def stamps_figure(
         else:
             ax.set_yticks([])
     fig.suptitle(
-        f"KiwiSpec frames, {night}: rows {region.y0}:{region.y1}, columns"
+        f"spectrograph frames, {night}: rows {region.y0}:{region.y1}, columns"
         f" {region.x0}:{region.x1}; 5-95% stretch; {info['drawn']} of {n} drawn"
         + ("; red = test frame" if info["test_frames"] else ""),
         fontsize=8,

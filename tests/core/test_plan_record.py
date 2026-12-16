@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 
 from robofast.clock import NightRule
-from robofast.dispatch import dispatch_from_config
+from robofast.dispatch import DispatchConfig, DispatchScheduler, dispatch_from_config
 from robofast.plan import Idle, Observation
 from robofast.plan_record import PlanRecord, main, night_of, read_record, replay
 from tests.core.test_dispatch import MINERVA, NIGHT, Clock, group, make, too
@@ -67,7 +67,10 @@ async def test_decisions_are_written_with_their_reasons(tmp_path):
     snap, dec, out = entries
     assert {g["id"] for g in snap["groups"]} == {"a", "b", "low", "t2only", "c", "e"}
     assert dec["telescope"] == "t1" and dec["request"] == "a-r" and dec["config"] == "a-c"
-    assert dec["score"] == pytest.approx(sum(dec["terms"].values()))
+    t = dec["terms"]
+    assert dec["score_mode"] == "multiply"
+    assert t["f"] == pytest.approx(t["placement"] * (1 + t["setting"]))
+    assert dec["score"] == pytest.approx(t["priority"] * t["f"])
     assert dec["runners_up"][0]["request"] == "b-r"
     rejected = {r["request"]: r["reasons"] for r in dec["rejected"]}
     assert rejected["t2only-r"] == ["not for t1"]
@@ -151,6 +154,23 @@ async def test_replay_reproduces_the_nights_decisions(tmp_path):
     doctored[i]["request"] = "b-r"
     bad = await replay(doctored)
     assert not bad.ok and bad.mismatches[0][2].startswith("decision b-r")
+
+
+async def test_a_record_from_before_score_mode_replays_additively(tmp_path):
+    """Records written before 2026-12-15 have no score_mode: they were
+    additive, and replay as such (both modes replay their own record)."""
+    for mode in ("add", "multiply"):
+        clock = Clock()
+        record = PlanRecord(tmp_path / mode, rule=NightRule(longitude=LON))
+        groups = [group("a", ha=-4.6, priority=3), group("b", ha=0.0, priority=1)]
+        d = make(groups, clock=clock, record=record, config=DispatchConfig(score_mode=mode))
+        await d.next_observation("t1")
+        entries = read_record(tmp_path / mode / "plan-2026-11-14.jsonl")
+        assert entries[1]["request"] == ("a-r" if mode == "add" else "b-r")
+        assert (await replay(entries)).ok
+    old = dict(entries[0], config=dict(entries[0]["config"]))
+    del old["config"]["score_mode"]
+    assert DispatchScheduler.from_snapshot(old).config.score_mode == "add"
 
 
 async def test_replay_from_a_mid_night_restart(tmp_path):

@@ -70,8 +70,11 @@ or the command line is used from the next frame on.
   gets `PACALIB` (deg) and `PAFLIP`.
 - **The plate solver** (`images.solve`): with `PACALIB`/`PAFLIP` in the
   header it solves with that PA (within 5 deg) and parity -- faster, and a
-  mirror image can never be mistaken for a rotation; if that fails (a
-  wrong calibration) it solves again without the hint.
+  mirror image can never be mistaken for a rotation. If that fails (a
+  wrong calibration) it solves again without the hint. It also solves
+  again without the hint when the hinted solve matched fewer than half of
+  the stars detected, since that can be a chance alignment near a wrong
+  hint, and keeps whichever solution matches more.
 - **The guider** (`pa_calibration: {"store": ..., "telescope": ...}` in the
   guider service config): with no measured mount calibration for its port,
   the mount's matrix (pixels per arcsec of offset east and north) is seeded

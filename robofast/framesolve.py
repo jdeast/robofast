@@ -132,6 +132,26 @@ class FrameSolver:
                     )
                 except SolveError:
                     sol = None
+                if sol is not None and sol.n_matched < 0.5 * sol.n_detected:
+                    # A weak hinted solve can be a chance alignment near a
+                    # wrong hint (CI 2026-12-16: 4 of 47 stars at PA 161
+                    # with the hint 160; unhinted, 47 of 47 at PA 75): try
+                    # without the hint and keep whichever matches more.
+                    try:
+                        free = solve_near(
+                            data,
+                            self.catalog,
+                            ra,
+                            dec,
+                            cfg,
+                            binning=binning,
+                            epoch=epoch,
+                            crpix=crpix,
+                        )
+                    except SolveError:
+                        free = None
+                    if free is not None and free.n_matched > sol.n_matched:
+                        sol = free
             if sol is None:
                 sol = solve_near(
                     data, self.catalog, ra, dec, cfg, binning=binning, epoch=epoch, crpix=crpix

@@ -7,9 +7,11 @@ sequencer's manual channel, and the guider's ``/snapshot``."""
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import math
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 import numpy as np
@@ -23,6 +25,11 @@ from robofast.sites.minerva import fiber_sweep as fs
 from .test_guider_loop import _service_config
 
 T0 = datetime(2026, 12, 16, 1, 0, tzinfo=UTC)
+#: T4's FAU frames of the Moon's limb, 2026-12-16 (0.05 s, binned 4,
+#: in units of 100 ADU): steps 0, 2, 6, 8 and 11 of its limb hunt.
+T4_FRAMES = Path(__file__).parent / "data" / "fau_moon_limb_20261216.npz"
+#: The Moon's radius on T4's FAU then (915.6" at 0.265"/px).
+T4_RADIUS_PX = 915.6 / 0.265
 CONFIGURED = (879.0, 675.0)
 
 
@@ -485,3 +492,144 @@ def test_sigterm_cancels_the_sweep(tmp_path, monkeypatch):
 
     monkeypatch.setattr(fs, "amain", forever)
     assert fs.main(["limb", "--telescope", "T4", "--log", str(tmp_path / "x")]) == 130
+
+
+def t4_frame(name: str) -> fl.FauFrame:
+    with np.load(T4_FRAMES) as z:
+        img = z[name].astype(float) * float(z["scale_adu"])
+    return fl.FauFrame(img, 0, 0, 4, 0.05, T0)
+
+
+@pytest.mark.parametrize("name", ["step00", "step02", "step06", "step08", "step11"])
+def test_regression_20261216_a_real_limbs_with_maria_fit_the_moons_radius(name):
+    # T4's limb frames: the maria are darker than the half level, and their
+    # "edges" across the disc made the circle fits fail (rms 120-320 px) on
+    # every frame but one. Only the outermost lit-to-dark transition (the
+    # sky connected to the sky) is the edge now, fitted robustly.
+    limb = fl.analyse(t4_frame(name), T4_RADIUS_PX)
+    assert limb.kind == "limb"
+    assert limb.rms < 4.0  # px; one bin
+    assert limb.n_edge > 0.9 * 300
+    # The free radius agrees with the plate scale (the edge is the limb).
+    assert abs(limb.free_radius / T4_RADIUS_PX - 1.0) < 0.1
+    # The Moon's ground is lit: no holes where the maria are.
+    assert limb.lit[:20, :].all() if name >= "step06" else True
+
+
+def test_regression_20261216_a_the_limbs_of_steps_6_to_11_move_with_the_moon():
+    # Steps 6, 8 and 11 had the same pointing (the repeated plan): the
+    # centres move with the Moon's drift, a few px a step, never jump.
+    c = [fl.analyse(t4_frame(n), T4_RADIUS_PX).centre for n in ("step06", "step08", "step11")]
+    for a, b in itertools.pairwise(c):
+        assert 5.0 < math.hypot(*(b - a)) < 60.0
+
+
+def test_regression_20261216_b_where_the_limb_fell_corrects_the_next_plan():
+    # T4's steps 6-11 aimed the limb at y 544 (detector px, normal +y)
+    # through (1038, 544); it fell 35-45 px lower every time, the fits
+    # failed, nothing moved the mapping and the plan was repeated. The
+    # limb's position along the cut's normal now moves c0, so the next
+    # plan points where the limb will be.
+    aim, normal = np.array([1037.76, 543.83]), np.array([0.03, 1.0]) / math.hypot(0.03, 1.0)
+    moon = fl.LinearMoon(T0, rate=(0.45, 0.28)).at(T0)
+    for name, lo, hi in (("step06", -50, -30), ("step08", -45, -25), ("step11", -45, -25)):
+        fr = t4_frame(name)
+        limb = fl.analyse(fr, T4_RADIUS_PX)
+        d = fl.limb_offset(fr, limb, aim, normal)
+        assert d is not None and lo < d < hi
+        # The mapping T4 had then (one sample).
+        m = fl.Mapping(0.265, 1, np.array([967.5, 607.5]))
+        m.theta, m.c0 = 200.86, np.array([1323.7, 942.8])
+        feas = fl.Feasible(fr)
+        p1 = fl.plan_cut(moon, m, feas, fl.ANGLES, None, 1e9)
+        m.nudge(d * normal)
+        p2 = fl.plan_cut(moon, m, feas, fl.ANGLES, None, 1e9)
+        assert m.as_json()["nudges"] == 1
+        np.testing.assert_allclose(p2.point, p1.point, atol=1e-6)  # the same cut
+        # ... from another pointing: the limb lands d px further along.
+        np.testing.assert_allclose(m.J() @ (p2.offset - p1.offset), d * normal, atol=1e-6)
+    # No transition on the line: no correction.
+    blank = fl.FauFrame(np.full((50, 50), 300.0), 0, 0, 4, 0.05, T0)
+    assert fl.limb_offset(blank, fl.analyse(blank, 3400.0), aim, normal) is None
+
+
+def test_a_cut_that_removed_little_is_not_repeated_at_the_same_pa():
+    moon = fl.LinearMoon(T0, rate=(0.45, 0.28)).at(T0)
+    fr = t4_frame("step08")
+    m = fl.Mapping(0.265, 1, np.array([967.5, 607.5]))
+    m.theta, m.c0 = 200.86, np.array([1323.7, 942.8])
+    feas = fl.Feasible(fr)
+    p1 = fl.plan_cut(moon, m, feas, fl.ANGLES, None, 1e9)
+    p2 = fl.plan_cut(moon, m, feas, fl.ANGLES, None, 1e9, avoid=p1.psi)
+    assert p2.psi != p1.psi and "removed little" in p2.why
+    # One angle only: it is used anyway.
+    p3 = fl.plan_cut(moon, m, feas, (0.0,), None, 1e9, avoid=moon.bright_pa)
+    assert p3.psi == pytest.approx(moon.bright_pa)
+
+
+async def test_regression_20261216_b_failed_fits_still_cut_the_region_every_step(
+    tmp_path, monkeypatch
+):
+    # T4, 2026-12-16, steps 5-11: a mapping from one limb, c0 55 px off; the
+    # fits failed (maria), and the same plan was made 7 times while the
+    # region lost slivers. Replayed in the fakes (T4's field rotation, a
+    # Moon with maria, every fit failing): the plan changes every step and
+    # each cut removes at least 30 % of the region.
+    real = fl.analyse
+
+    def failing(*args, **kw):
+        limb = real(*args, **kw)
+        if limb.kind == "limb":
+            limb.kind, limb.centre = "edge", None
+        return limb
+
+    monkeypatch.setattr(fl, "analyse", failing)
+    clock = fl.VirtualClock(T0)
+    ephem = fl.LinearMoon(T0, rate=(0.45, 0.28), alt=50.0)
+    sky = fl.FakeMoonSky(
+        clock, ephem, fiber=(1041.0, 640.0), seed=2, theta=200.86, parity=1, maria=0.6
+    )
+    guider, spec, mount = fl.FakeLimbGuider(sky), fl.FakeMoonKiwiSpec(sky), fl.FakeMount(sky)
+    log = tmp_path / "l.jsonl"
+    a = fs.parser().parse_args(limb_args(log, "--max-steps", "9", "--parity", "1"))
+    hunt = fl.LimbHunt(a, guider, spec, fs.FakeWeather(5.0), mount, ephem)
+    hunt.use_clock(clock)
+    hunt.fetch = fl.fake_fetch(a, spec)
+    m = fl.Mapping(0.265, 1, sky.c_field)
+    m.theta, m.c0 = 200.86, sky.c_field + sky.perr + np.array([0.0, 55.0])
+    hunt.mapping = m
+    await hunt.run()
+    steps = [x for x in rows(log) if x["event"] == "limb_step"]
+    assert len(steps) == 9
+    assert all(s["fau"][0]["kind"] == "edge" for s in steps)
+    assert sum(s["nudge_px"] is not None for s in steps) >= 5
+    for prev, s in itertools.pairwise(steps[1:]):
+        moved = math.hypot(*(np.subtract(s["aim_point"], prev["aim_point"])))
+        assert s["psi"] != prev["psi"] or moved > 3.0
+    for s in steps[1:]:
+        assert s["shrink"] >= 0.3, (s["index"], s["shrink"])
+
+
+async def test_regression_20261216_a_a_moon_with_maria_is_hunted_to_the_fiber(tmp_path):
+    # The whole hunt on a Moon whose maria are darker than the half level
+    # (T4's frames): every limb fits, and the fiber is found.
+    clock = fl.VirtualClock(T0)
+    ephem = fl.LinearMoon(T0, rate=(0.45, 0.28), alt=50.0)
+    hidden = (951.0, 621.0)
+    sky = fl.FakeMoonSky(clock, ephem, fiber=hidden, seed=2, parity=-1, maria=0.6)
+    fakes = (
+        fl.FakeLimbGuider(sky),
+        fl.FakeMoonKiwiSpec(sky),
+        fs.FakeWeather(5.0),
+        fl.FakeMount(sky),
+        ephem,
+        clock,
+    )
+    log = tmp_path / "l.jsonl"
+    code = await fs.amain(limb_args(log, "--max-steps", "30"), limb=fakes)
+    r = rows(log)
+    end = [x for x in r if x["event"] in ("found", "estimate")][-1]
+    assert code == 0 and end["event"] == "found"
+    assert math.hypot(end["x"] - hidden[0], end["y"] - hidden[1]) <= 3.0
+    steps = [x for x in r if x["event"] == "limb_step"]
+    assert all(s["fau"][0]["kind"] == "limb" and s["fau"][0]["rms"] < 4.0 for s in steps)

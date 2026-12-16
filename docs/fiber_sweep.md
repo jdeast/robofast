@@ -138,14 +138,18 @@ Moon's bright limb as a moving edge
    dark, between it **straddled** the edge. All steps are reclassified at
    every step. With less than `--min-contrast` (1e5 ADU) between them, all
    are lit if over `--lit-min` (1.5e5), else dark.
-4. **Where the limb was.** The FAU frame nearest the spectrum's middle is
-   cut at halfway between the sky and the lit level (smoothed, despeckled:
-   saturation only flattens the lit side), and moved by the Moon's drift
-   the ephemeris predicts to the spectrum's middle. Averaged over the
-   fiber (`--fiber-radius`, 3 px) it predicts, for every FAU pixel, the
-   light a fiber there would have had. The edge is also fitted with a
-   circle of the Moon's radius tonight over the plate scale (robustly; a
-   line if that fits better: the terminator), and logged.
+4. **Where the limb was.** The FAU frame nearest the spectrum's middle,
+   normalized from the sky to the lit level and moved by the Moon's drift
+   the ephemeris predicts to the spectrum's middle, averaged over the
+   fiber (`--fiber-radius`, 3 px), predicts for every FAU pixel the light
+   a fiber there would have had. The limb is found in it: the sky is what
+   is under 30 % of the way to the lit level and connected to wide patches
+   of real sky, the Moon all the rest, so the maria (darker than the half
+   level on T4's frames) make no edges and only the outermost lit-to-dark
+   transition counts; edge points within 4 bins of the frame's border are
+   dropped. A circle of the Moon's radius tonight over the plate scale is
+   fitted to them by RANSAC and refined on its inliers (70 % at least); if
+   it does not fit it is an `edge` (the terminator), placed by a line.
 5. **Where the fiber can be.** Each pixel's misfit is the sum over the
    steps of the squared difference between the light measured and the
    light predicted, in units of `--light-sigma` (0.15), each capped at 3
@@ -163,7 +167,13 @@ Moon's bright limb as a moving edge
    terminator stays out of the field). How the sky maps onto the FAU
    (rotation, parity, pointing error) is learnt from the fitted limb
    circles; the first step puts the bright limb's midpoint on the field's
-   centre, whatever the rotation.
+   centre, whatever the rotation. A limb that gives the mapping no sample
+   (no fit, or one out of line) still says where it fell: how far along
+   the cut's normal from where it was aimed moves the mapping's field
+   centre by that much until the next fit (logged as `nudge_px`), so the
+   next plan is not the same one. A cut that removes under `--min-shrink`
+   (20 %) of the region (`shrink`, logged with `region_px`) is not made
+   again at the same orientation.
 7. **Stop** when the estimate's 2-sigma is under `--stop-px` (3 px), after
    at least `--min-steps` (6), with lit and dark both seen (logged as
    `found`); or after `--max-steps` (20; logged as `estimate`, exit code

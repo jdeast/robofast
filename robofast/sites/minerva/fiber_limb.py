@@ -29,8 +29,10 @@ expected middle of the spectrum plus the planned offset, and the FAU frame
 nearest the spectrum's middle is shifted by the drift the ephemeris
 predicts between the two. How the sky maps onto the FAU (rotation,
 parity, pointing error) is learnt as it goes: each fitted limb circle (the
-Moon's radius tonight over the plate scale) gives the Moon's centre in
-pixels for a known sky offset.
+Moon's radius tonight over the plate scale; the outermost lit-to-dark
+transition only, fitted by RANSAC) gives the Moon's centre in pixels for a
+known sky offset. A limb that gives no sample still moves the mapping by
+how far along the cut's normal it fell from where it was aimed.
 
 Light classes: ``light`` is the trace excess as in the hunt (the trace
 frame's bins only); the lowest light seen is dark, the highest lit; a
@@ -318,6 +320,36 @@ class Limb:
         }
 
 
+def reconstruct(seed: np.ndarray, mask: np.ndarray, r: int = 4) -> np.ndarray:
+    """The parts of ``mask`` connected to ``seed`` (grown ``r`` px a step,
+    so gaps narrower than ``r`` are crossed)."""
+    cur = seed & mask
+    n = int(cur.sum())
+    while True:
+        nxt = dilate(cur, r) & mask
+        m = int(nxt.sum())
+        if m == n:
+            return nxt
+        cur, n = nxt, m
+
+
+def sky_mask(sm: np.ndarray, sky: float, level: float) -> np.ndarray:
+    """The sky: what is under 30 % of the way from the sky to the lit level
+    and connected to wide patches of real sky (under 10 %). The Moon's own
+    dark ground (maria, craters' shadows) is not connected to the sky
+    beyond the limb, so only the outermost lit-to-dark transition is an
+    edge (2026-12-16, T4: maria under the half level gave "edges" across the
+    disc and fits with an rms of 120-320 px)."""
+    span = level - sky
+    dark = sm < sky + 0.3 * span
+    deep = sm < sky + 0.1 * span
+    for r in (7, 2, 0):
+        seed = box_mean(deep.astype(float), r) > 0.999 if r else deep
+        if seed.any():
+            return reconstruct(seed, dark)
+    return np.zeros_like(dark)
+
+
 def analyse(
     fr: FauFrame,
     radius_px: float,
@@ -325,16 +357,20 @@ def analyse(
     lit_adu: float = 2000.0,
     min_contrast: float = 200.0,
     max_rms: float = 8.0,
+    border: int = 4,
 ) -> Limb:
     """The lit mask of a FAU frame and the limb fitted to its edge.
 
-    The mask is the frame (3x3 smoothed) over halfway between the sky and
-    the lit level (iterated), cleaned of specks: saturation only makes the
-    lit side flat, so a saturated Moon still gives its edge (moved out by
-    the light scattered round it; the exposure is shortened for the next
-    frame). The edge pixels are fitted with a circle of the Moon's radius
-    (lit inside), robustly; if a line fits better it is an ``edge`` (the
-    terminator, or the limb in a corner)."""
+    The sky and lit levels come from the frame (3x3 smoothed) split halfway
+    between them (iterated). The sky is what is dark and connected to the
+    sky beyond the limb (:func:`sky_mask`), the Moon all the rest, so the
+    edge is the outermost lit-to-dark transition; edge points within
+    ``border`` bins of the frame's border are dropped. Saturation only makes
+    the lit side flat, so a saturated Moon still gives its edge (moved out
+    by the light scattered round it; the exposure is shortened for the next
+    frame). The edge points are fitted with a circle of the Moon's radius
+    (lit inside) by RANSAC and refined on the inliers; if it does not fit
+    it is an ``edge`` (the terminator), placed by a line fit."""
     img = fr.img
     sm = box_mean(img, 1)
     lo, hi = (float(v) for v in np.percentile(sm, [2.0, 98.0]))
@@ -358,14 +394,16 @@ def analyse(
         level, sky = float(np.median(sm[lit])), float(np.median(sm[~lit]))
         t = 0.5 * (level + sky)
         lit = sm > t
-    lit = box_mean(lit.astype(float), 2) > 0.5
+    skyr = sky_mask(sm, sky, level)
+    lit = ~skyr
     sat = float(np.mean(img[lit] >= 0.95 * saturation)) if lit.any() else 0.0
     out = Limb("none", lit, sky=sky, level=level, saturated=sat)
     if lit.all() or not lit.any():
         return out
-    edge = lit & (box_mean(lit.astype(float), 1) < 0.999)
-    edge[:2, :] = edge[-2:, :] = False
-    edge[:, :2] = edge[:, -2:] = False
+    edge = lit & dilate(skyr, 1)
+    m = max(1, border)
+    edge[:m, :] = edge[-m:, :] = False
+    edge[:, :m] = edge[:, -m:] = False
     iy, ix = np.nonzero(edge)
     if len(ix) < 10:
         return out
@@ -377,6 +415,33 @@ def analyse(
     fc = np.array([fr.x0 + w * fr.b / 2.0 - 0.5, fr.y0 + h * fr.b / 2.0 - 0.5])
     _fit(out, pts, lit_c, fc, radius_px, fr.b, max_rms)
     return out
+
+
+def _ransac_circle(
+    pts: np.ndarray, R: float, lit_c: np.ndarray, tol: float, tries: int = 300
+) -> tuple[np.ndarray | None, int]:
+    """The centre of the radius-``R`` circle through the most points (within
+    ``tol``), the lit side inside: from circles through pairs of points."""
+    rng = np.random.default_rng(0)
+    best, count = None, -1
+    n = len(pts)
+    for _ in range(tries):
+        i, j = rng.choice(n, 2, replace=False)
+        p, q = pts[i], pts[j]
+        d = q - p
+        L = float(np.hypot(*d))
+        if L < 4.0 * tol or L > 2.0 * R:
+            continue
+        mid = 0.5 * (p + q)
+        h = math.sqrt(R * R - 0.25 * L * L)
+        u = np.array([-d[1], d[0]]) / L
+        for c in (mid + h * u, mid - h * u):
+            if float(np.hypot(*(lit_c - c))) > R:
+                continue
+            k = int((np.abs(np.hypot(*(pts - c).T) - R) < tol).sum())
+            if k > count:
+                best, count = c, k
+    return best, count
 
 
 def _fit(
@@ -409,28 +474,37 @@ def _fit(
     if float(np.dot(m - lit_c, n)) < 0:
         n = -n  # lit -> dark
     line_rms = math.sqrt(max(float(evals[0]), 0.0))
-    # A circle of radius R, its centre on the lit side.
-    c = m - R * n
-    keep = np.ones(len(pts), bool)
+    # A circle of radius R, its centre on the lit side: RANSAC, then
+    # Gauss-Newton on the inliers (trimmed at 3 rms).
+    tol = 2.0 * b + 1.0
+    c, _ = _ransac_circle(pts, R, lit_c, tol)
+    if c is None:
+        c = m - R * n
+    res = np.hypot(*(pts - c).T) - R
+    keep = np.abs(res) < tol
     rms = float("inf")
     for it in range(40):
+        if keep.sum() < 10:
+            break
         d = pts - c
         r = np.hypot(d[:, 0], d[:, 1])
         res = r - R
-        if it >= 3:
-            keep = np.abs(res) < max(3.0 * rms, 2.0 * b)
+        if it:
+            keep = np.abs(res) < max(3.0 * rms, tol)
             if keep.sum() < 10:
                 break
         jac = -d[keep] / r[keep, None]
         dc, *_ = np.linalg.lstsq(jac, -res[keep], rcond=None)
         c = c + dc
         rms = float(np.sqrt(np.mean(res[keep] ** 2)))
-        if float(np.hypot(*dc)) < 1e-3 and it >= 4:
+        if float(np.hypot(*dc)) < 1e-3 and it >= 2:
             break
     out.n_edge = int(keep.sum())
-    # A limb only if the circle really fits (2026-12-16, T4: "limbs" with an
-    # rms of 150-330 px gave the mapping centres 2.5x too far apart).
-    if rms <= max(1.5 * b, 1.2 * line_rms) and rms <= max(max_rms, 1.5 * b):
+    inliers = float(keep.mean())
+    # A limb only if the circle really fits most of the edge (2026-12-16,
+    # T4: "limbs" with an rms of 150-330 px gave the mapping centres 2.5x
+    # too far apart).
+    if inliers >= 0.7 and rms <= max(1.5 * b, 1.2 * line_rms) and rms <= max(max_rms, 1.5 * b):
         v = fc - c
         u = v / max(float(np.hypot(*v)), 1e-9)
         out.kind, out.centre, out.rms = "limb", c, rms
@@ -465,6 +539,8 @@ class Mapping:
         self.field_centre = np.asarray(centre, float)
         self.prior = prior_px
         self.samples: list[tuple[np.ndarray, np.ndarray]] = []
+        #: Corrections of c0 since the last fit (from where limbs fell).
+        self.nudges = 0
 
     @property
     def known(self) -> bool:
@@ -514,6 +590,13 @@ class Mapping:
         info["rejected"] = False
         info["k"] = round(self.k, 3)
         return info
+
+    def nudge(self, v: np.ndarray) -> None:
+        """Move ``c0`` by ``v`` (px): a limb fell ``v`` from where the
+        mapping put it but gave no sample (its fit failed or was rejected).
+        Until the next fit, so the same plan is not made again."""
+        self.c0 = self.c0 + np.asarray(v, float)
+        self.nudges += 1
 
     def drop_last(self) -> None:
         """Forget the latest sample (a pointing that missed the Moon)."""
@@ -572,6 +655,7 @@ class Mapping:
         p = -self.hint if other[0] < 0.5 * ch[0] - 1.0 else self.hint
         self.parity = p
         _, self.theta, self.c0 = best[p]
+        self.nudges = 0
 
     def as_json(self) -> dict[str, Any]:
         return {
@@ -580,6 +664,7 @@ class Mapping:
             "k": round(self.k, 3),
             "c0": [round(float(v), 1) for v in self.c0],
             "samples": len(self.samples),
+            "nudges": self.nudges,
         }
 
 
@@ -743,8 +828,11 @@ def plan_cut(
     angles: tuple[float, ...],
     last_psi: float | None,
     max_offset: float,
+    avoid: float | None = None,
 ) -> Plan:
-    """Where to point (offset from the Moon) so the limb halves the region."""
+    """Where to point (offset from the Moon) so the limb halves the region;
+    not at PA ``avoid`` (a cut there just failed to shrink it) when another
+    of ``angles`` is left."""
     R = moon.radius
     if not mapping.known or feas is None:
         psi = moon.bright_pa
@@ -756,12 +844,20 @@ def plan_cut(
     c = pts.mean(axis=0)
     J = mapping.J()
     best = None
-    for a in angles:
-        psi = (moon.bright_pa + a) % 360.0
+
+    def same(p: float, q: float | None) -> bool:
+        return q is not None and abs(((p - q + 180) % 360) - 180) < 1e-6
+
+    psis = [(moon.bright_pa + a) % 360.0 for a in angles]
+    why = "halve the region"
+    if avoid is not None and any(not same(p, avoid) for p in psis):
+        psis = [p for p in psis if not same(p, avoid)]
+        why += f" (not at PA {avoid:.1f}: the last cut there removed little)"
+    for psi in psis:
         v = J @ unit_pa(psi)
         n = v / np.hypot(*v)
         spread = float(np.std((pts - c) @ n))
-        if last_psi is not None and abs(((psi - last_psi + 180) % 360) - 180) < 1e-6:
+        if same(psi, last_psi):
             spread *= 0.85  # alternate
         if best is None or spread > best[0]:
             best = (spread, psi, n, float(np.hypot(*v)) * R)
@@ -776,7 +872,31 @@ def plan_cut(
     norm = float(np.hypot(*o))
     if norm > max_offset:
         o = o * (max_offset / norm)
-    return Plan(psi, o, L, n, why="halve the region")
+    return Plan(psi, o, L, n, why=why)
+
+
+def limb_offset(fr: FauFrame, limb: Limb, point: np.ndarray, normal: np.ndarray) -> float | None:
+    """Where the limb fell along the line through ``point`` along
+    ``normal`` (lit -> dark): the distance (detector px, + toward the dark
+    side) from ``point`` to the lit-to-sky transition nearest it; None if
+    the line crosses none in the frame."""
+    h, w = limb.lit.shape
+    n = np.asarray(normal, float) / max(float(np.hypot(*normal)), 1e-9)
+    reach = float(np.hypot(h, w)) * fr.b * 2.0
+    t = np.arange(-reach, reach, 0.5 * fr.b)
+    x = point[0] + t * n[0]
+    y = point[1] + t * n[1]
+    col = np.floor((x - fr.x0 + 0.5) / fr.b).astype(int)
+    row = np.floor((y - fr.y0 + 0.5) / fr.b).astype(int)
+    on = (col >= 0) & (col < w) & (row >= 0) & (row < h)
+    if on.sum() < 2:
+        return None
+    t, lit = t[on], limb.lit[row[on], col[on]]
+    k = np.nonzero(lit[:-1] & ~lit[1:])[0]
+    if not len(k):
+        return None
+    tk = 0.5 * (t[k] + t[k + 1])
+    return float(tk[int(np.argmin(np.abs(tk)))])
 
 
 # -- the telescope ----------------------------------------------------------------------
@@ -864,6 +984,8 @@ class LimbHunt(fs.Sweep):
         #: and how many fallback orientations have been used.
         self.misses = 0
         self.fallback = 0
+        #: The PA of a cut that removed under --min-shrink of the region.
+        self.avoid_psi: float | None = None
 
     def save_frame(self, i: int, snaps: list[tuple[FauFrame, Limb]]) -> str | None:
         """The FAU frame a step used, for replaying it offline
@@ -1093,7 +1215,13 @@ class LimbHunt(fs.Sweep):
                 mapped = self.mapping is not None and self.mapping.known
                 if mapped:
                     plan = plan_cut(
-                        moon, self.mapping, self.feas, tuple(a.angles), last_psi, a.max_offset
+                        moon,
+                        self.mapping,
+                        self.feas,
+                        tuple(a.angles),
+                        last_psi,
+                        a.max_offset,
+                        avoid=self.avoid_psi,
                     )
                 else:
                     plan = self.first_plan(moon)
@@ -1158,8 +1286,38 @@ class LimbHunt(fs.Sweep):
                     )
                 elif snaps:
                     self.misses = 0
+                # Where the limb fell, when it gave the mapping no sample (no
+                # fit, or one out of line): move c0 by what it missed along
+                # the cut's normal, so the next plan is not the same one
+                # (2026-12-16, T4: one plan repeated 7 times, the limb 50 px
+                # from where it was aimed every time).
+                nudge = None
+                if (
+                    mapped
+                    and plan.normal is not None
+                    and snaps
+                    and not miss
+                    and self.mapping is not None
+                    and self.mapping.known
+                    and (sample is None or sample.get("rejected"))
+                ):
+                    fr, limb = snaps[0]
+                    m_snap = self.ephem.at(fr.utc_mid)
+                    o_eff = offset_of(ra, dec, m_snap)
+                    J = self.mapping.J()
+                    r_px = float(np.hypot(*(J @ unit_pa(plan.psi)))) * m_snap.radius
+                    pred = self.mapping.c0 - J @ o_eff + r_px * plan.normal
+                    d = limb_offset(fr, limb, pred, plan.normal)
+                    if d is not None and abs(d) > fr.b:
+                        self.mapping.nudge(d * plan.normal)
+                        nudge = round(d, 1)
                 # The constraint, from that frame moved to the spectrum's middle.
                 cons = None
+                region_before = (
+                    int(self.feas.region()[0].sum())
+                    if self.feas is not None and self.feas.constraints
+                    else None
+                )
                 if snaps and not miss:
                     fr, limb = snaps[0]
                     if self.feas is None:
@@ -1194,6 +1352,13 @@ class LimbHunt(fs.Sweep):
                 if est is not None and configured:
                     est["dx"] = round(est["x"] - float(configured[0]), 2)
                     est["dy"] = round(est["y"] - float(configured[1]), 2)
+                # A cut that removed little of the region: another PA next.
+                shrink = None
+                if region_before and cons is not None and self.feas is not None:
+                    shrink = 1.0 - float(self.feas.region()[0].sum()) / region_before
+                self.avoid_psi = (
+                    plan.psi if mapped and shrink is not None and shrink < a.min_shrink else None
+                )
                 self.write(
                     {
                         "event": "limb_step",
@@ -1231,6 +1396,9 @@ class LimbHunt(fs.Sweep):
                         "constrained": cons is not None,
                         "mapping": None if self.mapping is None else self.mapping.as_json(),
                         "mapping_sample": sample,
+                        "nudge_px": nudge,
+                        "region_px": None if est is None else est["n_px"],
+                        "shrink": None if shrink is None else round(shrink, 3),
                         "pointing_miss": miss,
                         "fau_file": fau_file,
                     }
@@ -1356,8 +1524,12 @@ class FakeMoonSky:
         noise: float = 8.0,
         saturation: float = 65535.0,
         seed: int = 1,
+        maria: float = 0.0,
     ) -> None:
         self.clock, self.ephem, self.sensor, self.scale = clock, ephem, sensor, scale
+        #: How much darker the Moon's dark ground (maria) is than the
+        #: highlands, as a fraction of the lit level (0: a uniform Moon).
+        self.maria = maria
         th = math.radians(theta)
         rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
         self.J = rot @ np.diag([float(parity), 1.0]) / scale
@@ -1399,24 +1571,37 @@ class FakeMoonSky:
         term = (along - xt) / self.scale
         return np.clip(0.5 + np.minimum(limb, term) / self.seeing, 0.0, 1.0)
 
+    def albedo(self, X: np.ndarray, Y: np.ndarray, when: datetime) -> np.ndarray | float:
+        """The ground's brightness, fixed on the Moon: patches of maria
+        ``maria`` darker, under the half level for ``maria`` > 0.5 (T4's
+        frames, 2026-12-16)."""
+        if not self.maria:
+            return 1.0
+        d = np.stack([X, Y], axis=-1) - self.centre(when)
+        sx = d @ self.Jinv[0]  # arcsec east of the centre
+        sy = d @ self.Jinv[1]
+        wave = np.sin(sx / 37.0 + 0.4) * np.sin(sy / 29.0) + 0.5 * np.sin((sx + sy) / 53.0)
+        return 1.0 - self.maria * np.clip(2.0 * wave - 0.6, 0.0, 1.0)
+
     def image(self, exposure: float, b: int, when: datetime) -> np.ndarray:
         w, h = self.sensor[0] // b, self.sensor[1] // b
         x = (np.arange(w) + 0.5) * b - 0.5
         y = (np.arange(h) + 0.5) * b - 0.5
         X, Y = np.meshgrid(x, y)
-        img = self.sky + self.rate * exposure * self.lit(X, Y, when)
+        img = self.sky + self.rate * exposure * self.lit(X, Y, when) * self.albedo(X, Y, when)
         img = img + self.rng.normal(0.0, self.noise, img.shape)
         return np.clip(img, 0.0, self.sat)
 
     def fiber_light(self, start: datetime, exptime: float) -> float:
-        """The fraction of the fiber lit, over the exposure."""
+        """The fraction of the fiber lit (times the ground's brightness),
+        over the exposure."""
         r = self.fiber_radius
         ang = np.linspace(0, 2 * math.pi, 8, endpoint=False)
         px = np.concatenate([[0.0], 0.5 * r * np.cos(ang), r * np.cos(ang)]) + self.fiber[0]
         py = np.concatenate([[0.0], 0.5 * r * np.sin(ang), r * np.sin(ang)]) + self.fiber[1]
         f = [
-            float(self.lit(px, py, start + timedelta(seconds=exptime * (k + 0.5) / 5)).mean())
-            for k in range(5)
+            float(np.mean(self.lit(px, py, t) * self.albedo(px, py, t)))
+            for t in (start + timedelta(seconds=exptime * (k + 0.5) / 5) for k in range(5))
         ]
         return float(np.mean(f))
 
@@ -1543,6 +1728,13 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
         type=int,
         default=4,
         help="limb: stop after this many steps in a row with no Moon edge in the field (4)",
+    )
+    g.add_argument(
+        "--min-shrink",
+        type=float,
+        default=0.2,
+        help="limb: a cut that removes less than this fraction of the region is"
+        " not repeated at the same PA (0.2)",
     )
     g.add_argument(
         "--limb-rms",

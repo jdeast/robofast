@@ -16,6 +16,7 @@ from robofast.dispatch import (
     DispatchConfig,
     DispatchScheduler,
     TelescopeLimits,
+    describe_score,
     dispatch_from_config,
 )
 from robofast.plan import Idle, Observation, plan_from_config
@@ -132,8 +133,11 @@ async def run_visit(d: DispatchScheduler, telescope: str = "t1", outcome="comple
 # -- scoring -----------------------------------------------------------------
 
 
+ADD = DispatchConfig(score_mode="add")
+
+
 async def test_score_is_priority_plus_bonuses():
-    d = make([group("a", ha=-1, priority=2), group("b", ha=-1, priority=3)])
+    d = make([group("a", ha=-1, priority=2), group("b", ha=-1, priority=3)], config=ADD)
     cands = by_id(d)
     for c in cands.values():
         assert c.ok
@@ -147,7 +151,7 @@ async def test_score_is_priority_plus_bonuses():
 
 def test_setting_bonus_favours_a_target_about_to_be_lost():
     # Same priority: one near transit, one about to sink below 21 deg.
-    d = make([group("rising", ha=-1.5), group("setting", ha=4.7)])
+    d = make([group("rising", ha=-1.5), group("setting", ha=4.7)], config=ADD)
     assert 21 < alt_now(group("setting", ha=4.7)) < 35
     c = by_id(d)
     assert c["setting-r"].terms["setting"] > 0.5 > c["rising-r"].terms["setting"]
@@ -158,13 +162,14 @@ def test_setting_bonus_favours_a_target_about_to_be_lost():
 
 
 def test_airmass_bonus_is_one_at_transit():
-    c = by_id(make([group("transit", ha=0.0, dec=10.0), group("east", ha=-3.0, dec=10.0)]))
+    groups = [group("transit", ha=0.0, dec=10.0), group("east", ha=-3.0, dec=10.0)]
+    c = by_id(make(groups, config=ADD))
     assert c["transit-r"].terms["airmass"] == pytest.approx(1.0, abs=0.01)
     assert c["east-r"].terms["airmass"] < 0.9
 
 
 def test_weights_are_tunable():
-    d = make([group("a")], config=DispatchConfig(w_airmass=0.0, w_setting=0.0))
+    d = make([group("a")], config=DispatchConfig(score_mode="add", w_airmass=0.0, w_setting=0.0))
     c = by_id(d)["a-r"]
     assert c.score == pytest.approx(1.0)
 
@@ -175,6 +180,161 @@ def test_cadence_bonus_grows_until_overdue():
     assert by_id(d)["a-r"].terms["cadence"] == 1.0  # never observed
     d.visits["a-r"] = [NIGHT - timedelta(seconds=5400)]
     assert by_id(d)["a-r"].terms["cadence"] == pytest.approx(0.5)
+
+
+# -- score_mode "multiply" (the default; JDE 2026-12-15) ---------------------
+
+
+def _airmass(g: dict) -> float:
+    return sky.airmass(alt_now(g))
+
+
+def test_regression_20261215_a_low_priority_well_placed_target_beats_a_high_priority_poorly_placed_one():  # noqa: E501 (the name is the regression)
+    # 12-10..13: priority was added to time terms each <= 1, so the 36
+    # priority-3 rows beat every TOI (<= 1.17) wherever they were: 0 TOIs
+    # in 4 nights. Multiplied, a priority-1 TOI near transit at airmass
+    # ~1.1 beats a priority-3 star low in the east at airmass ~2.
+    toi, star = group("toi", ha=-0.3, dec=20.0, priority=1.0), group("star", ha=-4.4, priority=3.0)
+    assert _airmass(toi) < 1.15 and 1.9 < _airmass(star) < 2.1
+    c = by_id(make([toi, star]))
+    assert c["toi-r"].score > c["star-r"].score
+    assert c["toi-r"].terms["placement"] > 0.9 > 0.35 > c["star-r"].terms["placement"]
+    # The old additive score chose the star.
+    c = by_id(make([toi, star], config=ADD))
+    assert c["star-r"].score > c["toi-r"].score
+
+
+async def test_multiply_score_is_priority_times_f():
+    clock = Clock()
+    d = make(
+        [group("a", ha=-1, priority=2, cadence={"min_interval": 3600}), group("cal", ha=-1)],
+        clock=clock,
+        config=DispatchConfig(airmass_power=3.0, w_setting=0.5),
+    )
+    d.visits["a-r"] = [NIGHT - timedelta(seconds=5400)]
+    a = by_id(d)["a-r"]
+    t = a.terms
+    assert set(t) == {"priority", "placement", "setting", "cadence", "f"}
+    assert t["cadence"] == pytest.approx(0.5) and 0 <= t["setting"] <= 0.5
+    assert t["f"] == pytest.approx(t["placement"] * (1 + t["setting"] + t["cadence"]))
+    assert a.score == pytest.approx(2 * t["f"])
+    # placement is the add mode's airmass ratio to airmass_power.
+    ratio = by_id(make([group("a", ha=-1)], config=ADD))["a-r"].terms["airmass"]
+    assert t["placement"] == pytest.approx(ratio**3)
+    # The decision log line shows the product.
+    text = describe_score(a.score, t)
+    assert text.startswith(f"score {a.score:.3f} = priority 2.000 x f {t['f']:.3f}; f = placement")
+    assert "(1 + setting" in text and "+ cadence 0.500)" in text
+
+
+def test_multiply_not_observable_or_not_due_scores_zero():
+    clock = Clock()
+    groups = [
+        group("down", ha=7.0, priority=5),  # below the horizon
+        group("due", ha=-1, cadence={"min_interval": 3600}),
+        group("notdue", ha=-1, priority=5, cadence={"min_interval": 3600}),
+    ]
+    d = make(groups, clock=clock)
+    d.visits["notdue-r"] = [NIGHT - timedelta(seconds=600)]
+    c = by_id(d)
+    assert not c["down-r"].ok and c["down-r"].score == 0.0
+    assert not c["notdue-r"].ok and c["notdue-r"].score == 0.0
+    assert c["due-r"].ok and c["due-r"].score > 0
+    # Add mode keeps them at -inf, as before.
+    d = make(groups, clock=clock, config=ADD)
+    d.visits["notdue-r"] = [NIGHT - timedelta(seconds=600)]
+    assert by_id(d)["notdue-r"].score == -math.inf
+
+
+def test_multiply_priority_decides_between_equally_placed_targets():
+    c = by_id(make([group(g, ha=-1, priority=p) for g, p in (("a", 1), ("b", 3), ("c", 1.2))]))
+    assert c["b-r"].score > c["c-r"].score > c["a-r"].score
+    assert c["b-r"].score == pytest.approx(3 * c["a-r"].score)
+    assert c["b-r"].terms["f"] == pytest.approx(c["a-r"].terms["f"])
+
+
+def test_multiply_setting_urgency_raises_f():
+    # Airmass ~2, one rising, one setting (a little lower, so placed a
+    # little worse): the setting one, about to be lost, has the higher f.
+    rising, setting = group("rising", ha=-4.4), group("setting", ha=4.55)
+    assert 1.9 < _airmass(rising) < _airmass(setting) < 2.1
+    c = by_id(make([rising, setting]))
+    assert c["setting-r"].terms["placement"] < c["rising-r"].terms["placement"]
+    assert c["setting-r"].terms["setting"] > 0 == c["rising-r"].terms["setting"]
+    assert c["setting-r"].terms["f"] > c["rising-r"].terms["f"]
+
+
+def test_add_mode_reproduces_the_old_scores_exactly():
+    # The old formula, written out: priority + w_airmass * min(1, X_best /
+    # X_now) + w_setting * max(0, 1 - t_left / horizon) + w_cadence * overdue.
+    cfg = DispatchConfig(score_mode="add", w_airmass=0.7, w_setting=1.3, w_cadence=0.9)
+    clock = Clock()
+    groups = [
+        group("a", ha=-2.0, dec=5.0, priority=3, cadence={"min_interval": 3600}),
+        group("b", ha=4.5, dec=30.0, priority=1.17),
+    ]
+    d = make(groups, clock=clock, config=cfg)
+    d.visits["a-r"] = [NIGHT - timedelta(seconds=4500)]
+    c = by_id(d)
+    for g, gid in zip(groups, ("a-r", "b-r"), strict=True):
+        t = g["requests"][0]["configurations"][0]["target"]
+        x_best = sky.airmass(sky.transit_altitude(MINERVA.latitude, t["dec"]))
+        ha = sky.hour_angle(sky.sky_now(MINERVA, NIGHT).lst_hours, t["ra"] / 15.0)
+        h_set = min(sky.setting_hour_angle(MINERVA.latitude, t["dec"], 21.0), 12.0)
+        t_left = (h_set - ha) * 3600.0 * sky.SIDEREAL
+        old = (
+            g["ipp_value"]
+            + 0.7 * min(1.0, x_best / _airmass(g))
+            + 1.3 * max(0.0, 1.0 - t_left / 7200.0)
+        )
+        if gid == "a-r":
+            old += 0.9 * 0.25  # (4500 - 3600) / 3600
+        assert c[gid].score == pytest.approx(old, rel=1e-9)
+        assert c[gid].score == sum(c[gid].terms.values())
+    assert set(c["a-r"].terms) == {"priority", "airmass", "setting", "cadence"}
+
+
+@pytest.mark.parametrize("mode", ["multiply", "add"])
+async def test_regression_20261215_a_seeded_hour_observes_the_toi_at_transit_only_when_multiplied(
+    mode,
+):
+    # An hour of 15-min spectra: four priority-3 stars rising in the east
+    # (airmass ~2, once a night each) and a priority-1 TOI at transit whose
+    # window closes after the hour. Multiplied, the TOI goes first, at
+    # airmass ~1; added, the stars fill the hour and the TOI is lost.
+    clock = Clock()
+    end = (NIGHT + timedelta(hours=1)).isoformat()
+    once = {"min_interval": 0, "max_per_night": 1}
+    groups = [group(f"star{i}", ha=-4.6 - 0.1 * i, priority=3, cadence=once) for i in range(4)]
+    groups.append(
+        group(
+            "toi",
+            ha=0.0,
+            priority=1,
+            cadence=once,
+            windows=[{"start": NIGHT.isoformat(), "end": end}],
+        )
+    )
+    d = make(groups, clock=clock, config=DispatchConfig(score_mode=mode))
+    names: list[str] = []
+    while clock.t < NIGHT + timedelta(hours=1):
+        obs = await d.next_observation("t1")
+        if not isinstance(obs, Observation):
+            break
+        names.append(obs.name.split()[0])
+        clock.advance(900)
+        d.report("t1", obs, "complete", obs.count)
+    if mode == "multiply":
+        assert names[0] == "toi"
+    else:
+        assert "toi" not in names and len(names) == 4
+
+
+def test_score_mode_is_checked():
+    with pytest.raises(ValueError, match="score_mode"):
+        DispatchConfig(score_mode="product")
+    with pytest.raises(ValueError, match="airmass_power"):
+        DispatchConfig(airmass_power=-1.0)
 
 
 def test_ties_are_broken_by_id():

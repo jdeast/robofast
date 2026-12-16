@@ -832,6 +832,16 @@ def render_markdown(rep: dict[str, Any]) -> str:
         L += [f"![{Path(f).stem}]({Path(f).name})" for f in plots.get("files") or []]
         if plots.get("skipped"):
             L.append(f"Plots skipped: {plots['skipped']}.")
+        st = plots.get("stamps")
+        if st:
+            L += [
+                "",
+                f"Spectrum stamps: {st.get('drawn', 0)} of {st.get('frames', 0)} frames"
+                f" (rows/columns {st.get('region')}) from {st.get('raw_dir')}"
+                + (f"; test frames: {len(st['test_frames'])}" if st.get("test_frames") else "")
+                + ".",
+            ]
+            L += [f"- {n}" for n in st.get("notes") or []]
     return "\n".join(L) + "\n"
 
 
@@ -902,11 +912,19 @@ async def notify(
 
 
 def _plots(
-    inp: _Inputs, out: Path, weather_config: str | None
+    inp: _Inputs,
+    out: Path,
+    weather_config: str | None,
+    *,
+    raw_dir: str | None = None,
+    stamp_region: Any = None,
+    stamp_max: int = 36,
 ) -> tuple[dict[str, Any], list[Path]]:
-    """The night's PNGs in ``out`` (robofast.morning_plots): the report's
-    ``plots`` section and the files. Never raises: a missing matplotlib or a
-    failed plot is said in the section, and the report goes out without."""
+    """The night's PNGs in ``out`` (robofast.morning_plots; with
+    ``raw_dir``, the spectrum stamps, robofast.morning_stamps): the
+    report's ``plots`` section and the files. Never raises: a missing
+    matplotlib or a failed plot is said in the section, and the report goes
+    out without."""
     try:
         morning_plots = importlib.import_module("robofast.morning_plots")
     except ImportError as exc:  # matplotlib missing
@@ -916,10 +934,29 @@ def _plots(
         files = morning_plots.write_plots(inp, out, weather_config=weather_config)
     except Exception as exc:
         log.exception("plots failed")
-        return {"files": [], "skipped": f"plotting failed: {type(exc).__name__}: {exc}"}, []
-    section: dict[str, Any] = {"files": [p.name for p in files]}
-    if not inp.weather:
-        section["skipped"] = "no weather plot: no weather record (--weather)"
+        files = []
+        section: dict[str, Any] = {"skipped": f"plotting failed: {type(exc).__name__}: {exc}"}
+    else:
+        section = {}
+        if not inp.weather:
+            section["skipped"] = "no weather plot: no weather record (--weather)"
+    if raw_dir:
+        try:
+            stamps = importlib.import_module("robofast.morning_stamps")
+            png, section["stamps"] = stamps.stamps_figure(
+                inp.sidecars,
+                inp.night,
+                raw_dir,
+                out / f"stamps-{inp.night}.png",
+                region=stamp_region,
+                max_frames=stamp_max,
+            )
+            if png is not None:
+                files.append(png)
+        except Exception as exc:
+            log.exception("spectrum stamps failed")
+            section["stamps"] = {"notes": [f"stamps failed: {type(exc).__name__}: {exc}"]}
+    section["files"] = [p.name for p in files]
     return section, files
 
 
@@ -958,10 +995,30 @@ def main(argv: list[str] | None = None) -> int:
         help="the weather bridge's config: its open/close limits on the weather plot",
     )
     ap.add_argument("--no-plots", action="store_true", help="no PNG plots")
+    ap.add_argument(
+        "--raw-dir",
+        default=None,
+        help="the spectrograph's raw data (its night directories, read only): the"
+        " spectrum postage stamps (stamps-<night>.png)",
+    )
+    ap.add_argument(
+        "--stamp-region",
+        default="894:995,950:1051",
+        help="the stamps' rows and columns, y0:y1,x0:x1 (0-based, end exclusive)",
+    )
+    ap.add_argument("--stamp-max", type=int, default=36, help="at most this many stamps")
     args = ap.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    region = None
+    if args.raw_dir:
+        from robofast.morning_stamps import Region
+
+        try:
+            region = Region.parse(args.stamp_region)
+        except ValueError as exc:
+            ap.error(str(exc))
     rule = None
     if args.site_config:
         rule = NightRule.from_site(json.loads(Path(args.site_config).read_text()).get("site"))
@@ -987,7 +1044,14 @@ def main(argv: list[str] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     pngs: list[Path] = []
     if not args.no_plots:
-        rep["plots"], pngs = _plots(inp, out, args.weather_config)
+        rep["plots"], pngs = _plots(
+            inp,
+            out,
+            args.weather_config,
+            raw_dir=args.raw_dir,
+            stamp_region=region,
+            stamp_max=args.stamp_max,
+        )
     md = render_markdown(rep)
     (out / f"report-{args.night}.md").write_text(md)
     print(out / f"report-{args.night}.md")

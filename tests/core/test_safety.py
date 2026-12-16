@@ -685,3 +685,38 @@ async def test_regression_20261211_operator_conditions_page_only_with_the_roof_n
     assert rig.supervisor.critical() == []
     rig.supervisor.shutter = 0  # open
     assert rig.supervisor.critical() == ["E-STOP reported by the enclosure (test)"]
+
+
+async def test_regression_20261215_unsafe_event_says_why(make_rig):
+    """12-15: the supervisor's "unsafe" said only SafetyMonitor.IsSafe=False.
+    It now also logs the weather bridge's reasons, read from the monitor's
+    Action("WeatherStatus") (passive, best effort), as the event's ``why``."""
+    rig = make_rig()
+    await rig.start(sequencer=False)
+    lease = await _open(rig)
+    rig.weather.reasons = ["cloud: sky(mearth)=-17.8 > -18 (close limit)"]
+    rig.weather.set_safe(False)
+    await asyncio.wait_for(lease.revoked.wait(), 1)
+    ev = rig.timeline.events("unsafe")[-1]
+    assert ev.detail == {
+        "reason": "SafetyMonitor.IsSafe=False",
+        "why": ["cloud: sky(mearth)=-17.8 > -18 (close limit)"],
+    }
+    await wait_until(rig.dome_closed, 1, what="dome closed")
+
+
+async def test_unsafe_without_weather_status_is_still_unsafe(make_rig):
+    """A safety monitor without Action("WeatherStatus") (another driver):
+    the verdict and the close stand, with no ``why``."""
+    rig = make_rig()
+    await rig.start(sequencer=False)
+    lease = await _open(rig)
+
+    def no_action(name, params=""):
+        raise RuntimeError("action not implemented")
+
+    rig.sm.Action = no_action
+    rig.weather.set_safe(False)
+    await asyncio.wait_for(lease.revoked.wait(), 1)
+    assert rig.timeline.events("unsafe")[-1].detail == {"reason": "SafetyMonitor.IsSafe=False"}
+    await wait_until(rig.dome_closed, 1, what="dome closed")

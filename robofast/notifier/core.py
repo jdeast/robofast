@@ -75,6 +75,9 @@ class Notification:
     body: str
     time: float
     alarm: dict[str, Any] | None = None
+    #: Files to attach (paths): the email sink attaches them, other sinks
+    #: ignore them (the morning report's plots).
+    attachments: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +87,7 @@ class Notification:
             "body": self.body,
             "time": datetime.fromtimestamp(self.time).astimezone().isoformat(),
             "alarm": self.alarm,
+            **({"attachments": list(self.attachments)} if self.attachments else {}),
         }
 
 

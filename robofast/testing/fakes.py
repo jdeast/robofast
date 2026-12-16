@@ -651,6 +651,9 @@ class FakeWeather:
     def __init__(self, safe: bool = True) -> None:
         self._lock = threading.Lock()
         self.safe = safe
+        #: The weather bridge's reasons, as the SafetyMonitor's
+        #: ``Action("WeatherStatus")`` serves them (robofast.weather_server).
+        self.reasons: list[str] = []
         self.frozen_at: float | None = None
         self.last_update = time.monotonic()
 
@@ -685,6 +688,11 @@ class FakeSafetyMonitor(FakeDevice):
     @property
     def IsSafe(self) -> bool:
         return self._weather.safe
+
+    def Action(self, name: str, params: str = "") -> str:
+        if name.lower() != "weatherstatus":
+            raise FakeDeviceError(f"action {name!r} not supported")
+        return json.dumps({"safe": self._weather.safe, "reasons": list(self._weather.reasons)})
 
 
 class FakeObservingConditions(FakeDevice):

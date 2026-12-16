@@ -39,22 +39,44 @@ next observation, and it decides from scratch, RTS2/POCS-style:
    window).
 
 2. **Score** of each request that passes, using its first remaining
-   configuration's target (all bonuses are in [0, 1])::
+   configuration's target. Three time terms, each in [0, 1] before its
+   weight::
 
-       score = priority
-             + w_setting  * max(0, 1 - t_left / setting_horizon)
-             + w_airmass  * airmass_at_transit / airmass_now
-             + w_cadence  * min(1, max(0, (t_since_last - min_interval) / min_interval))
+       setting   = w_setting * max(0, 1 - t_left / setting_horizon)
+       ratio     = min(1, airmass_at_transit / airmass_now)
+       cadence   = w_cadence * min(1, max(0, (t_since_last - min_interval) / min_interval))
 
    ``priority`` is the request group's ``ipp_value``. ``t_left`` is the time until the
    target can no longer be observed: it sinks below ``min_alt``, reaches
-   ``max_ha``, its window ends, or (a ToO) its deadline passes -- so a
-   target about to be lost gets up to ``w_setting`` extra. The airmass term
-   favours a target near its best altitude of the night. The cadence term
-   favours a standing request that is overdue (a request never observed
-   gets the full bonus). With the default weights (1, 1, 1) the bonuses
-   break ties between priorities within about 3; scale ``priority``
-   accordingly (legacy MINERVA priorities are 1-10).
+   ``max_ha``, its window ends, or (a ToO) its deadline passes, so a
+   target about to be lost scores higher. ``ratio`` is 1 at the target's
+   best altitude of the night. The cadence term favours a standing request
+   that is overdue (a request never observed gets the full term; a request
+   with no cadence has none).
+
+   ``score_mode`` (``DispatchConfig``) says how they combine with the
+   priority. ``"multiply"`` (the default, like legacy MINERVA's
+   ``(HA terms + cadence + history) * priority``)::
+
+       placement = ratio ** airmass_power          (1 with no light configuration)
+       f         = placement * (1 + setting + cadence)
+       score     = priority * f
+
+   so a priority-3 target needs three times the ``f`` of a priority-1 one,
+   and a poorly placed target loses that much: with ``airmass_power`` 2, a
+   priority-3 star at airmass 2 that transits at 1.05 (placement 0.28,
+   f = 0.28 * (1 + 0 + 1) = 0.55, score 1.65) ranks below a priority-1 TOI
+   near transit at airmass 1.1 that transits at 1.08 (placement 0.96,
+   f = 1.93, score 1.93). Between equally placed targets the priority
+   decides. A request that is not observable or not due (any hard
+   constraint fails, step 1) scores 0 and is never chosen. ``"add"`` (the
+   scheduler before 2026-12-15)::
+
+       score = priority + setting + w_airmass * ratio + cadence
+
+   where the time terms add at most 3, so priorities 1-5 swamp them (12-10
+   to 12-13 every spectrum went to a priority 3-5 star). Plan records
+   written before ``score_mode`` existed replay as ``"add"``.
 
 3. **Ranking**: by priority class first (a ToO's ``priority_class``, 0 for
    normal requests), then by score; ties by request id, so a decision is
@@ -366,11 +388,22 @@ class DispatchConfig:
     #: acquisition), and per frame on top of its exposure time (readout).
     slew_overhead: float = 120.0
     frame_overhead: float = 10.0
+    #: How the priority combines with the time terms (module doc, step 2):
+    #: ``"multiply"`` (priority x f(placement, setting, cadence), like
+    #: legacy MINERVA) or ``"add"`` (priority + the terms, robofast before
+    #: 2026-12-15).
+    score_mode: str = "multiply"
     #: Score weights and the setting horizon (s); see the module doc.
+    #: ``w_airmass`` is used only by ``"add"``; ``airmass_power`` only by
+    #: ``"multiply"``.
     w_setting: float = 1.0
     w_airmass: float = 1.0
     w_cadence: float = 1.0
     setting_horizon: float = 7200.0
+    #: ``"multiply"``: placement = (airmass at transit / airmass now) to
+    #: this power; the higher, the harder a poorly placed target is pushed
+    #: down against a well placed one of lower priority.
+    airmass_power: float = 2.0
     #: Idle: ask again after this long when nothing is observable.
     idle_poll: float = 60.0
     #: How often the background task re-checks waiting ToOs (the drop box
@@ -392,6 +425,48 @@ class DispatchConfig:
     #: was picked again at once after every failure until dawn). Not after
     #: a failure the sequencer marks as a device's (telescope, spectrograph).
     failure_backoff: float = 3600.0
+
+    def __post_init__(self) -> None:
+        if self.score_mode not in SCORE_MODES:
+            raise ValueError(
+                f"dispatch: score_mode {self.score_mode!r} is not one of {', '.join(SCORE_MODES)}"
+            )
+        if not (math.isfinite(self.airmass_power) and self.airmass_power >= 0):
+            raise ValueError(f"dispatch: airmass_power {self.airmass_power!r} must be >= 0")
+
+
+#: The ways a request's priority combines with its time terms.
+SCORE_MODES = ("multiply", "add")
+
+
+def combine_score(mode: str, terms: dict[str, float]) -> tuple[float, dict[str, float]]:
+    """The score from a candidate's terms, and the terms to log and record.
+
+    ``terms`` holds ``priority``, ``setting``, optionally ``cadence``, and
+    (a request with a light configuration) ``airmass`` (``"add"``: the
+    weighted airmass ratio) or ``placement`` (``"multiply"``: the ratio to
+    ``airmass_power``). ``"add"`` sums them. ``"multiply"`` gives
+    ``priority * f`` with ``f = placement * (1 + setting + cadence)``, and
+    adds ``f`` to the recorded terms. A request with no light configuration
+    (a calibration) has placement 1.
+    """
+    if mode == "add":
+        return sum(terms.values()), terms
+    boost = 1.0 + terms.get("setting", 0.0) + terms.get("cadence", 0.0)
+    f = terms.get("placement", 1.0) * boost
+    return terms["priority"] * f, terms | {"f": f}
+
+
+def describe_score(score: float, terms: dict[str, float]) -> str:
+    """The score and its terms, for the decision log line."""
+    if "f" not in terms:  # "add"
+        return f"score {score:.3f}: " + ", ".join(f"{k}={v:.3f}" for k, v in terms.items())
+    boost = " + ".join(f"{k} {terms[k]:.3f}" for k in ("setting", "cadence") if k in terms)
+    place = f"placement {terms['placement']:.3f} x " if "placement" in terms else ""
+    return (
+        f"score {score:.3f} = priority {terms['priority']:.3f} x f {terms['f']:.3f};"
+        f" f = {place}(1 + {boost})"
+    )
 
 
 @dataclass
@@ -790,11 +865,10 @@ class DispatchScheduler:
         self._too.pop(req.id, None)
         self.decisions.append((now, telescope, req.id, best.score))
         log.info(
-            "%s: %s (score %.3f: %s)%s",
+            "%s: %s (%s)%s",
             telescope,
             req.id,
-            best.score,
-            ", ".join(f"{k}={v:.3f}" for k, v in best.terms.items()),
+            describe_score(best.score, best.terms),
             f" -- demoted ({best.demoted}), nothing else observable" if best.demoted else "",
         )
         obs = self._observation(visit)
@@ -808,6 +882,7 @@ class DispatchScheduler:
             observation=obs.name,
             priority_class=req.group.priority_class,
             score=best.score,
+            score_mode=self.config.score_mode,
             terms=best.terms,
             **self._guide_record(visit, obs),
             **self._seeing_record(now),
@@ -1351,6 +1426,11 @@ class DispatchScheduler:
                     cand.ok = True
             except Exception as exc:
                 self._error(now, cand.request, exc, cand)
+        if self.config.score_mode == "multiply":
+            # Not observable, or not due: f = 0 (it is never chosen either way).
+            for cand in out:
+                if not cand.ok:
+                    cand.score = 0.0
         return out
 
     def _error(self, now: datetime, req: Request, exc: Exception, cand: Candidate) -> None:
@@ -1690,7 +1770,11 @@ class DispatchScheduler:
             for what, v in (("t_left", t_left), ("x_best", x_best), ("x_now", x_now)):
                 if math.isnan(v):
                     raise ValueError(f"{what} is NaN")
-            terms["airmass"] = cfg.w_airmass * min(1.0, x_best / x_now)
+            ratio = min(1.0, x_best / x_now)
+            if cfg.score_mode == "add":
+                terms["airmass"] = cfg.w_airmass * ratio
+            else:
+                terms["placement"] = ratio**cfg.airmass_power
         end = req.window_end(now)
         if end is not None:
             t_left = min(t_left, (end - now).total_seconds())
@@ -1706,7 +1790,7 @@ class DispatchScheduler:
                 mi = req.cadence.min_interval
                 overdue = 1.0 if mi <= 0 else min(1.0, max(0.0, (since - mi) / mi))
             terms["cadence"] = cfg.w_cadence * overdue
-        score = sum(terms.values())
+        score, terms = combine_score(cfg.score_mode, terms)
         if not math.isfinite(score):
             raise ValueError(f"score is not finite: {terms}")
         cand.score, cand.terms = score, terms
@@ -2166,7 +2250,8 @@ class DispatchScheduler:
                 t: TelescopeLimits.from_dict(d, f"telescopes.{t}")
                 for t, d in snap["telescopes"].items()
             },
-            config=DispatchConfig(**snap["config"]),
+            # A record written before score_mode existed was additive.
+            config=DispatchConfig(**{"score_mode": "add", **snap["config"]}),
             clock=clock,
             instruments=snap.get("instruments"),
             **kw,

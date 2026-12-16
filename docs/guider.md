@@ -588,6 +588,10 @@ built-in `robofast.devices` plug-in. In short:
   side, compressed, with the target (fiber) and its radius, the last
   centroid and the guide window to draw over it. Display only: the
   observer console's guider thumbnails (docs/console.md, "Images");
+- `POST /snapshot` (`exposure`, `max`, optional window `x`, `y`, `width`,
+  `height`): one exposure now, the whole sensor by default, encoded as
+  `/frame` with its `roi`, `binning` and `utc_end`; refused (409) while
+  guiding. The Moon-limb fiber finder's FAU frames (docs/fiber_sweep.md);
 - `POST /start` (`target`, `mode`, `exposure`, `dec`; `offset_guide` to
   guide on an offset star: `docs/offset_guiding.md`), `/stop`, `/mode`
   (`closed`, or `open`: measure only, for commissioning), `/target` (moves

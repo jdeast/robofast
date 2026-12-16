@@ -168,9 +168,20 @@ Moon's bright limb as a moving edge
    at least `--min-steps` (6), with lit and dark both seen (logged as
    `found`); or after `--max-steps` (20; logged as `estimate`, exit code
    4). Exit codes: 0 found, 2 stopped, 3 refused, 4 not converged.
-   It stops early after 5 steps with no limb in the FAU field while the
-   mapping is unknown (searching radially meanwhile), and after
-   `--max-dark-steps` (8) with no light on the trace at all.
+   It stops early after `--max-misses` (4) steps in a row whose FAU frame
+   shows no Moon edge (all sky or all Moon), and after `--max-dark-steps`
+   (8) with no light on the trace at all. A step with no edge is a failed
+   pointing, not a dark constraint: the mapping's latest sample is dropped
+   and the next step puts the limb on the field centre at another of
+   `--angles`. A limb fit counts for the mapping only if its circle fits
+   within `--limb-rms` (8 px), and only if its centre moved from the
+   others' as the offsets did, at one scale (0.4-1.3 x the plate scale's,
+   within 35 %; the scale measured is logged as `k`: a mount whose moves
+   fall short shows there). Each step's FAU frame is saved as
+   `<log>_fau/stepNN.npz` (image, origin and binning, time, exposure, the
+   fit; `--no-save-frames` not to), for replaying a failure. Interrupted
+   (Ctrl-C or SIGTERM), every sweep aborts its spectrum at once, freeing
+   the spectrograph, and exits 130.
 
 **The trace mask.** `--trace-frame` is a frame lit through the hunted
 fiber alone (T4: a daylight frame). For a telescope that has none, a frame

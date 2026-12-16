@@ -465,19 +465,27 @@ class Sweep:
         job = await self.spec.expose(**frame)
         samples: list[dict[str, Any]] = []
         t0 = self.now()
-        while True:
-            view = await self.spec.job(job["id"], wait=min(5.0, a.exptime))
-            try:
-                gs = await self.guider.status()
-                samples.append({"state": gs.get("state"), **(gs.get("telemetry") or {})})
-            except Exception as exc:
-                samples.append({"error": repr(exc)})
-            if view.get("state") in ("done", "failed", "aborted"):
-                break
-            await self.sleep(0.0)
-            if self.now() - t0 > a.exptime + a.job_timeout:
-                await self.spec.abort(f"fiber sweep: not finished in {a.exptime + a.job_timeout} s")
-                raise SweepStopped(f"spectrum job {job['id']} overran")
+        try:
+            while True:
+                view = await self.spec.job(job["id"], wait=min(5.0, a.exptime))
+                try:
+                    gs = await self.guider.status()
+                    samples.append({"state": gs.get("state"), **(gs.get("telemetry") or {})})
+                except Exception as exc:
+                    samples.append({"error": repr(exc)})
+                if view.get("state") in ("done", "failed", "aborted"):
+                    break
+                await self.sleep(0.0)
+                if self.now() - t0 > a.exptime + a.job_timeout:
+                    await self.spec.abort(
+                        f"fiber sweep: not finished in {a.exptime + a.job_timeout} s"
+                    )
+                    raise SweepStopped(f"spectrum job {job['id']} overran")
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            # Ctrl-C or SIGTERM: free the spectrograph now (2026-12-16: a
+            # job kept its lease 28 s after the sweep was interrupted).
+            await asyncio.shield(self.spec.abort("fiber sweep interrupted"))
+            raise
         if view.get("state") != "done":
             raise SweepStopped(f"spectrum job {job['id']} {view.get('state')}: {view.get('error')}")
         res = (view.get("results") or [{}])[-1]
@@ -1092,9 +1100,29 @@ async def amain(
     return await sweep.run(points)
 
 
+async def _main(argv: list[str] | None) -> int:
+    """:func:`amain`, cancelled (so it aborts its spectrum and ends at zero)
+    on SIGTERM as on Ctrl-C."""
+    import signal
+
+    task = asyncio.ensure_future(amain(argv))
+    loop = asyncio.get_running_loop()
+    try:
+        loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    except (NotImplementedError, RuntimeError):  # not the main thread
+        pass
+    try:
+        return await task
+    except asyncio.CancelledError:
+        return 130
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    return asyncio.run(amain(argv))
+    try:
+        return asyncio.run(_main(argv))
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

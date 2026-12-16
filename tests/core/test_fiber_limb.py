@@ -261,7 +261,7 @@ async def test_a_far_pointing_error_is_searched_out_before_the_hunt(tmp_path):
     v = sky.J @ fl.unit_pa(sky.ephem.bright_pa)
     sky.perr = -900.0 * v / np.hypot(*v)  # the limb 900 px off, the field beyond it
     log = tmp_path / "far.jsonl"
-    code = await fs.amain(limb_args(log, "--max-steps", "24"), limb=fakes)
+    code = await fs.amain(limb_args(log, "--max-steps", "30"), limb=fakes)
     steps = [x for x in rows(log) if x["event"] == "limb_step"]
     assert steps[0]["fau"][0]["kind"] == "none" and steps[0]["fau"][0]["lit_fraction"] == 0.0
     assert "searching" in steps[1]["why"] and steps[1]["fau"][0]["kind"] == "limb"
@@ -370,3 +370,118 @@ async def test_a_trace_that_never_lights_stops_after_the_dark_steps(tmp_path):
     assert "no light on the trace in 8 steps" in stopped["why"] and stopped["done"] == 8
     assert len(fakes[3].calls) == 8
     assert all(s["fau"][0]["kind"] == "limb" for s in r if s["event"] == "limb_step")
+
+
+def test_regression_20261216_t4_mapping_rejects_centres_that_moved_too_far():
+    # T4, 2026-12-16 02:22 UTC: two "limb" fits 714" of offset apart whose
+    # centres moved 6752 px (2694 px expected at 0.265"/px): the second
+    # made the mapping send the field off the Moon. It is rejected now.
+    m = fl.Mapping(0.265, 1, np.array([967.5, 607.5]))
+    first = m.add(np.array([-846.33, -349.31]), np.array([-343.02, 3552.55]))
+    assert not first["rejected"] and m.known
+    theta = m.theta
+    second = m.add(np.array([-400.96, -907.54]), np.array([1706.44, -2882.86]))
+    assert second["rejected"] and second["ratios"][0] == pytest.approx(2.51, abs=0.02)
+    assert len(m.samples) == 1 and m.theta == theta
+    # Short moves (T4's mount: 0.49-0.75 of the offsets) at one scale: kept,
+    # and the scale is measured.
+    m = fl.Mapping(0.265, 1, np.array([967.5, 607.5]))
+    J = 0.6 * m.J(theta=40.0)
+    for o in ([0.0, 0.0], [300.0, 0.0], [0.0, 300.0], [300.0, 300.0]):
+        assert not m.add(np.array(o), np.array([900.0, 600.0]) - J @ np.array(o))["rejected"]
+    assert m.k == pytest.approx(0.6, abs=0.01) and m.theta == pytest.approx(40.0, abs=0.1)
+    m.drop_last()
+    assert len(m.samples) == 3
+
+
+class _OffMount(fl.FakeMount):
+    """T4: from the third slew on, the field lands off the Moon."""
+
+    async def slew(self, ra_h, dec):
+        r = await super().slew(ra_h, dec)
+        if len(self.calls) >= 3:
+            self.sky.pointing = (ra_h, dec - 1.0)  # a degree south: all sky
+        return r
+
+
+async def test_regression_20261216_t4_steps_with_no_moon_stop_the_hunt(tmp_path):
+    # T4, 2026-12-16: lit, dark, then the field off the Moon (kind none)
+    # step after step, the same plan repeated until stopped by hand. Now
+    # every such step distrusts the mapping, falls back to the limb on the
+    # field centre at another orientation, and after --max-misses it stops.
+    sky, fakes = rig((951.0, 621.0))
+    fakes = (fakes[0], fakes[1], fakes[2], _OffMount(sky), fakes[4], fakes[5])
+    log = tmp_path / "t4.jsonl"
+    assert await fs.amain(limb_args(log), limb=fakes) == 2
+    r = rows(log)
+    steps = [x for x in r if x["event"] == "limb_step"]
+    kinds = [s["fau"][0]["kind"] for s in steps]
+    assert kinds[:2] == ["limb", "limb"] and kinds[2:] == ["none"] * 4
+    misses = [x for x in r if x["event"] == "pointing_miss"]
+    assert [x["misses"] for x in misses] == [1, 2, 3, 4]
+    assert all(s["pointing_miss"] and not s["constrained"] for s in steps[2:])
+    # The mapping's samples dropped, the plans not repeated.
+    assert steps[3]["why"] != steps[2]["why"] or steps[3]["psi"] != steps[2]["psi"]
+    assert len({round(s["psi"], 1) for s in steps[3:]}) >= 2
+    stopped = next(x for x in r if x["event"] == "stopped")
+    assert "4 steps in a row found no Moon edge" in stopped["why"] and stopped["done"] == 6
+    # Each step's FAU frame is saved for replay.
+    saved = np.load(steps[0]["fau_file"])
+    assert saved["img"].shape == (608, 968) and list(saved["origin"]) == [0, 0, 2]
+
+
+class _NeverDone(fl.FakeMoonKiwiSpec):
+    def __init__(self, sky):
+        super().__init__(sky)
+        self.aborts: list[str] = []
+
+    async def job(self, job_id, wait=0.0):
+        await self.sky.clock.sleep(min(wait, 1.0))
+        return {"id": job_id, "state": "running", "results": []}
+
+    async def abort(self, reason):
+        self.aborts.append(reason)
+        return {"ended": True}
+
+
+@pytest.mark.parametrize("sweep", ["limb", "focus"])
+async def test_an_interrupted_sweep_aborts_its_spectrum(tmp_path, sweep):
+    # 2026-12-16: after a SIGINT, KiwiSpec job 12 (fiber_sweep/T4) kept its
+    # lease until its frame ended, 28 s later. Interrupted (Ctrl-C, SIGTERM:
+    # the task cancelled), a sweep aborts its spectrum at once.
+    sky, fakes = rig((951.0, 621.0))
+    spec = _NeverDone(sky)
+    log = tmp_path / "i.jsonl"
+    if sweep == "limb":
+        coro = fs.amain(limb_args(log), limb=(fakes[0], spec, *fakes[2:]))
+    else:
+        coro = fs.amain(
+            ["focus", "--telescope", "T4", "--log", str(log), "--job-timeout", "1e9"],
+            fakes=(fs.FakeGuider(), spec, fs.FakeWeather(5.0)),
+        )
+    task = asyncio.ensure_future(coro)
+    for _ in range(10000):
+        await asyncio.sleep(0)
+        if spec.frames:
+            break
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert spec.frames and not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert spec.aborts == ["fiber sweep interrupted"]
+
+
+def test_sigterm_cancels_the_sweep(tmp_path, monkeypatch):
+    # The command line: SIGTERM cancels the sweep as Ctrl-C does (exit 130).
+    import os
+    import signal
+
+    async def forever(argv):
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.sleep(30)
+        return 0
+
+    monkeypatch.setattr(fs, "amain", forever)
+    assert fs.main(["limb", "--telescope", "T4", "--log", str(tmp_path / "x")]) == 130

@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -292,6 +293,10 @@ class Limb:
     point: np.ndarray | None = None
     rms: float | None = None
     n_edge: int = 0
+    #: A circle of free radius through the edge (diagnostic: the radius
+    #: says the plate scale, or that the edge is not the limb).
+    free_radius: float | None = None
+    free_rms: float | None = None
 
     def as_json(self) -> dict[str, Any]:
         def r(v: Any) -> Any:
@@ -308,6 +313,8 @@ class Limb:
             "point": r(self.point),
             "rms": None if self.rms is None else round(self.rms, 2),
             "n_edge": self.n_edge,
+            "free_radius": None if self.free_radius is None else round(self.free_radius, 1),
+            "free_rms": None if self.free_rms is None else round(self.free_rms, 2),
         }
 
 
@@ -317,6 +324,7 @@ def analyse(
     saturation: float = 60000.0,
     lit_adu: float = 2000.0,
     min_contrast: float = 200.0,
+    max_rms: float = 8.0,
 ) -> Limb:
     """The lit mask of a FAU frame and the limb fitted to its edge.
 
@@ -367,12 +375,35 @@ def analyse(
     lit_c = np.array([X[lit].mean(), Y[lit].mean()])
     h, w = img.shape
     fc = np.array([fr.x0 + w * fr.b / 2.0 - 0.5, fr.y0 + h * fr.b / 2.0 - 0.5])
-    _fit(out, pts, lit_c, fc, radius_px, fr.b)
+    _fit(out, pts, lit_c, fc, radius_px, fr.b, max_rms)
     return out
 
 
-def _fit(out: Limb, pts: np.ndarray, lit_c: np.ndarray, fc: np.ndarray, R: float, b: int):
+def _fit(
+    out: Limb,
+    pts: np.ndarray,
+    lit_c: np.ndarray,
+    fc: np.ndarray,
+    R: float,
+    b: int,
+    max_rms: float = 8.0,
+):
     m = pts.mean(axis=0)
+    # Kasa's algebraic circle, radius free (logged only).
+    try:
+        q = pts - m
+        A = np.column_stack([q[:, 0], q[:, 1], np.ones(len(q))])
+        sol, *_ = np.linalg.lstsq(A, -(q[:, 0] ** 2 + q[:, 1] ** 2), rcond=None)
+        cx, cy = -sol[0] / 2.0, -sol[1] / 2.0
+        r2 = cx * cx + cy * cy - sol[2]
+        if r2 > 0:
+            fr_ = math.sqrt(r2)
+            out.free_radius = fr_
+            out.free_rms = float(
+                np.sqrt(np.mean((np.hypot(q[:, 0] - cx, q[:, 1] - cy) - fr_) ** 2))
+            )
+    except np.linalg.LinAlgError:
+        pass
     evals, evecs = np.linalg.eigh(np.cov((pts - m).T))
     n = evecs[:, 0]
     if float(np.dot(m - lit_c, n)) < 0:
@@ -397,7 +428,9 @@ def _fit(out: Limb, pts: np.ndarray, lit_c: np.ndarray, fc: np.ndarray, R: float
         if float(np.hypot(*dc)) < 1e-3 and it >= 4:
             break
     out.n_edge = int(keep.sum())
-    if rms <= max(1.5 * b, 1.2 * line_rms):
+    # A limb only if the circle really fits (2026-12-16, T4: "limbs" with an
+    # rms of 150-330 px gave the mapping centres 2.5x too far apart).
+    if rms <= max(1.5 * b, 1.2 * line_rms) and rms <= max(max_rms, 1.5 * b):
         v = fc - c
         u = v / max(float(np.hypot(*v)), 1e-9)
         out.kind, out.centre, out.rms = "limb", c, rms
@@ -421,7 +454,10 @@ class Mapping:
     pointing error is small."""
 
     def __init__(self, scale: float, parity: int, centre: np.ndarray, prior_px: float = 300.0):
-        self.s = 1.0 / scale  # px per arcsec
+        self.s0 = 1.0 / scale  # px per arcsec, the plate scale's
+        #: The measured scale over the plate scale's (the mount's moves may
+        #: be short: T4 2026-12-15, 0.49-0.75 of the commanded offsets).
+        self.k = 1.0
         self.hint = 1 if parity >= 0 else -1
         self.parity = self.hint
         self.theta: float | None = None
@@ -440,9 +476,63 @@ class Mapping:
         rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
         return self.s * rot @ np.diag([float(p), 1.0])
 
-    def add(self, o: np.ndarray, centre: np.ndarray) -> None:
+    @property
+    def s(self) -> float:
+        return self.s0 * self.k
+
+    def ratios(self, o: np.ndarray, centre: np.ndarray) -> list[float]:
+        """|centre moved| / (plate scale x |offset moved|) against each
+        sample (pairs over 60" apart)."""
+        out = []
+        for so, sc in self.samples:
+            do = float(np.hypot(*(np.asarray(o) - so)))
+            if do > 60.0:
+                out.append(float(np.hypot(*(np.asarray(centre) - sc))) / (self.s0 * do))
+        return out
+
+    def add(
+        self, o: np.ndarray, centre: np.ndarray, k_range: tuple[float, float] = (0.4, 1.3)
+    ) -> dict[str, Any]:
+        """Add a limb centre if it agrees with the samples: the centres must
+        move as the offsets do, at one scale (``k`` in ``k_range`` of the
+        plate scale's, the same for every pair within 35 %); else it is
+        rejected. Returns what was decided (logged)."""
+        r = self.ratios(o, centre)
+        info: dict[str, Any] = {"ratios": [round(v, 3) for v in r]}
+        if r:
+            ref = self.k if len(self.samples) >= 2 else 1.0
+            lo, hi = k_range
+            bad = [v for v in r if not lo <= v <= hi]
+            if len(self.samples) >= 2:
+                bad += [v for v in r if abs(v - ref) > 0.35 * ref]
+            if bad:
+                info["rejected"] = True
+                return info
         self.samples.append((np.asarray(o, float), np.asarray(centre, float)))
+        self._scale()
         self.fit()
+        info["rejected"] = False
+        info["k"] = round(self.k, 3)
+        return info
+
+    def drop_last(self) -> None:
+        """Forget the latest sample (a pointing that missed the Moon)."""
+        if self.samples:
+            self.samples.pop()
+            self._scale()
+            if self.samples:
+                self.fit()
+            else:
+                self.theta, self.c0, self.parity = None, self.field_centre.copy(), self.hint
+
+    def _scale(self) -> None:
+        r = []
+        for i, (o, c) in enumerate(self.samples):
+            for o2, c2 in self.samples[i + 1 :]:
+                do = float(np.hypot(*(o - o2)))
+                if do > 60.0:
+                    r.append(float(np.hypot(*(c - c2))) / (self.s0 * do))
+        self.k = float(np.median(r)) if r else 1.0
 
     def _cost(self, thetas: np.ndarray, p: int) -> tuple[np.ndarray, np.ndarray]:
         o = np.array([s[0] for s in self.samples])  # (n, 2)
@@ -487,6 +577,7 @@ class Mapping:
         return {
             "theta": None if self.theta is None else round(self.theta, 2),
             "parity": self.parity,
+            "k": round(self.k, 3),
             "c0": [round(float(v), 1) for v in self.c0],
             "samples": len(self.samples),
         }
@@ -769,6 +860,34 @@ class LimbHunt(fs.Sweep):
         self.lead = float(args.lead)
         #: The first steps' radial search (arcsec) while no limb is seen.
         self.radial = 0.0
+        #: Pointings that missed the Moon (planned with the mapping), in a row,
+        #: and how many fallback orientations have been used.
+        self.misses = 0
+        self.fallback = 0
+
+    def save_frame(self, i: int, snaps: list[tuple[FauFrame, Limb]]) -> str | None:
+        """The FAU frame a step used, for replaying it offline
+        (``<log>_fau/stepNN.npz``: the image, its origin, binning, time,
+        exposure, and the fit)."""
+        if not snaps or not self.args.save_frames:
+            return None
+        fr, limb = snaps[0]
+        d = self.log_path.with_name(self.log_path.stem + "_fau")
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            path = d / f"step{i:02d}.npz"
+            np.savez_compressed(
+                path,
+                img=fr.img.astype(np.float32),
+                origin=np.array([fr.x0, fr.y0, fr.b]),
+                exposure=fr.exposure,
+                utc_mid=fr.utc_mid.isoformat(),
+                limb=json.dumps(limb.as_json()),
+            )
+            return str(path)
+        except OSError as exc:
+            self.write({"event": "save_error", "error": repr(exc)})
+            return None
 
     def use_clock(self, clock: VirtualClock) -> None:
         self.sleep, self.now, self.utc = clock.sleep, clock.now, clock.utc
@@ -827,6 +946,16 @@ class LimbHunt(fs.Sweep):
             frame["iodine"] = a.iodine
         t_sub = self.utc()
         job = await self.spec.expose(**frame)
+        try:
+            return await self._finish(job, snaps, snap, t_sub)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            # Ctrl-C or SIGTERM: free the spectrograph now, not when the frame
+            # ends (2026-12-16: job 12 kept its lease 28 s after a SIGINT).
+            await asyncio.shield(self.spec.abort("fiber sweep interrupted"))
+            raise
+
+    async def _finish(self, job: dict[str, Any], snaps: list, snap: Any, t_sub: datetime) -> dict:
+        a = self.args
         t0 = self.now()
         while True:
             covering = self.utc() < t_sub + timedelta(seconds=a.exptime + a.snap_after)
@@ -895,10 +1024,18 @@ class LimbHunt(fs.Sweep):
 
     def first_plan(self, moon: MoonState) -> Plan:
         """The bright limb's midpoint on the field centre, moved out (in) by
-        ``self.radial`` arcsec after frames that were all lit (all dark)."""
+        ``self.radial`` arcsec after frames that were all lit (all dark);
+        after a pointing that missed the Moon, at the next of ``--angles``
+        (nearest the midpoint first)."""
         plan = plan_cut(moon, Mapping(1.0, 1, np.zeros(2)), None, (), None, 1e9)
+        if self.fallback:
+            order = sorted(self.args.angles, key=lambda v: (abs(v), v))
+            psi = (moon.bright_pa + order[self.fallback % len(order)]) % 360.0
+            plan = Plan(
+                psi, moon.radius * unit_pa(psi), why=f"the limb at PA {psi:.1f} on the field centre"
+            )
         if self.radial:
-            plan.offset = plan.offset + self.radial * unit_pa(moon.bright_pa)
+            plan.offset = plan.offset + self.radial * unit_pa(plan.psi)
             plan.why += f', searching {self.radial:+.0f}" radially (no limb seen yet)'
         return plan
 
@@ -953,7 +1090,8 @@ class LimbHunt(fs.Sweep):
                         f"the Moon is at {moon.alt:.1f} deg, under {a.min_moon_alt}"
                     )
                 radius_px = moon.radius / scale
-                if self.mapping is not None and self.mapping.known:
+                mapped = self.mapping is not None and self.mapping.known
+                if mapped:
                     plan = plan_cut(
                         moon, self.mapping, self.feas, tuple(a.angles), last_psi, a.max_offset
                     )
@@ -970,7 +1108,15 @@ class LimbHunt(fs.Sweep):
                 snaps = []
                 if frames:
                     fr = min(frames, key=lambda f: abs((f.utc_mid - t_mid).total_seconds()))
-                    snaps = [(fr, analyse(fr, radius_px, a.fau_saturation, a.fau_lit_adu))]
+                    snaps = [
+                        (
+                            fr,
+                            analyse(
+                                fr, radius_px, a.fau_saturation, a.fau_lit_adu, max_rms=a.limb_rms
+                            ),
+                        )
+                    ]
+                fau_file = self.save_frame(i, snaps)
                 self.lead = max(5.0, (t_mid - now).total_seconds())
                 light = fs.excess(await fetch(res.get("file")), mask=mask, floor=floor)
                 lights.append(light)
@@ -982,13 +1128,39 @@ class LimbHunt(fs.Sweep):
                         [fr0.x0 + w * fr0.b / 2.0 - 0.5, fr0.y0 + h * fr0.b / 2.0 - 0.5]
                     )
                     self.mapping = Mapping(scale, parity, centre)
+                sample = None
                 for fr, limb in snaps:
                     if limb.kind == "limb" and limb.centre is not None and self.mapping is not None:
                         o_eff = offset_of(ra, dec, self.ephem.at(fr.utc_mid))
-                        self.mapping.add(o_eff, limb.centre)
+                        sample = self.mapping.add(o_eff, limb.centre)
+                # A planned cut that found no Moon at all is a failed pointing,
+                # not a dark step (2026-12-16, T4: a bad mapping sent the field
+                # off the Moon and the same plan was repeated): forget the
+                # mapping's latest sample, fall back to the limb on the field
+                # centre at another orientation; stop after --max-misses.
+                miss = bool(snaps and snaps[0][1].kind == "none")
+                if miss:
+                    # Counted whatever the mapping's state (2026-12-16: a known
+                    # but wrong mapping repeated a step with no Moon 8 times).
+                    self.misses += 1
+                    if mapped:
+                        self.fallback += 1
+                    if self.mapping is not None and self.mapping.known:
+                        self.mapping.drop_last()
+                    self.write(
+                        {
+                            "event": "pointing_miss",
+                            "index": i,
+                            "misses": self.misses,
+                            "lit_fraction": float(snaps[0][1].lit.mean()),
+                            "mapping": None if self.mapping is None else self.mapping.as_json(),
+                        }
+                    )
+                elif snaps:
+                    self.misses = 0
                 # The constraint, from that frame moved to the spectrum's middle.
                 cons = None
-                if snaps:
+                if snaps and not miss:
                     fr, limb = snaps[0]
                     if self.feas is None:
                         self.feas = Feasible(fr, a.light_sigma)
@@ -1004,7 +1176,7 @@ class LimbHunt(fs.Sweep):
                         cons = self.feas.constraint(i, light, fr, limb, move, a.fiber_radius, extra)
                         self.feas.constraints.append(cons)
                 no_limb = 0 if any(lm.kind == "limb" for _, lm in snaps) else no_limb + 1
-                if no_limb and snaps and (self.mapping is None or not self.mapping.known):
+                if no_limb and snaps and not mapped:
                     # No edge: all lit, point farther out; all dark, farther in
                     # (2/3 of the field's short side each time).
                     fr0, lm0 = snaps[0]
@@ -1058,6 +1230,9 @@ class LimbHunt(fs.Sweep):
                         "class": classes[-1],
                         "constrained": cons is not None,
                         "mapping": None if self.mapping is None else self.mapping.as_json(),
+                        "mapping_sample": sample,
+                        "pointing_miss": miss,
+                        "fau_file": fau_file,
                     }
                 )
                 self.write(
@@ -1070,6 +1245,12 @@ class LimbHunt(fs.Sweep):
                     }
                 )
                 done += 1
+                if self.misses >= a.max_misses:
+                    raise fs.SweepStopped(
+                        f"{self.misses} steps in a row found no Moon edge in the FAU field (all"
+                        " sky or all Moon): the pointing, the sky->FAU mapping or the mount's"
+                        " moves are not to be trusted"
+                    )
                 if no_limb >= 5 and (self.mapping is None or not self.mapping.known):
                     raise fs.SweepStopped("no limb in the FAU field in 5 steps: check the pointing")
                 if (
@@ -1356,6 +1537,24 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
         type=float,
         default=0.01,
         help="limb: refuse if the trace mask keeps under this fraction of the frame (0.01)",
+    )
+    g.add_argument(
+        "--max-misses",
+        type=int,
+        default=4,
+        help="limb: stop after this many steps in a row with no Moon edge in the field (4)",
+    )
+    g.add_argument(
+        "--limb-rms",
+        type=float,
+        default=8.0,
+        help="limb: px; a limb circle fitting worse is not used for the mapping (8)",
+    )
+    g.add_argument(
+        "--no-save-frames",
+        dest="save_frames",
+        action="store_false",
+        help="limb: do not save each step's FAU frame (<log>_fau/stepNN.npz)",
     )
     g.add_argument(
         "--max-dark-steps",

@@ -61,6 +61,18 @@ _LINE = re.compile(
     r"^(?P<ts>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) \w+ robofast\.timeline: "
     r"(?P<source>\S+): (?P<what>\w+)(?: (?P<detail>\{.*\}))?\s*$"
 )
+#: The hold console's log line: ``operator pause by minerva-hp on ['t1', 't2']:
+#: <reason> (preempted: {...})`` (robofast/console/hold.py).
+_HOLD = re.compile(
+    r"^(?P<ts>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) \w+ robofast\.console\.hold: "
+    r"operator (?P<action>\w+) by (?P<operator>\S+) on (?P<tels>\[[^\]]*\]): "
+    r"(?P<reason>.*) \((?:preempted|was disabled): .*\)\s*$"
+)
+#: Its holds carried over a restart: ``operator holds carried over from <dir>: ['t4']``.
+_HOLD_CARRIED = re.compile(
+    r"^(?P<ts>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) \w+ robofast\.console\.hold: "
+    r"operator holds carried over from .*: (?P<tels>\[[^\]]*\])\s*$"
+)
 
 
 @dataclass
@@ -78,7 +90,8 @@ class QAConfig:
 
 
 def parse_timeline_log(path: str | Path) -> list[dict[str, Any]]:
-    """Timeline events (``robofast.timeline`` log lines) of a service's log."""
+    """Timeline events (``robofast.timeline`` log lines) of a service's log,
+    and its operator holds (``operator_hold``, :func:`_hold_event`)."""
     out = []
     try:
         lines = Path(path).read_text(errors="replace").splitlines()
@@ -88,6 +101,9 @@ def parse_timeline_log(path: str | Path) -> list[dict[str, Any]]:
     for line in lines:
         m = _LINE.match(line)
         if not m:
+            hold = _hold_event(line) if "robofast.console.hold: operator " in line else None
+            if hold is not None:
+                out.append(hold)
             continue
         detail: Any = {}
         if m["detail"]:
@@ -101,6 +117,31 @@ def parse_timeline_log(path: str | Path) -> list[dict[str, Any]]:
             continue
         out.append({"t": t, "source": m["source"], "what": m["what"], "detail": detail})
     return out
+
+
+def _hold_event(line: str) -> dict[str, Any] | None:
+    """An operator hold (``robofast.console.hold``'s log line) as an
+    ``operator_hold`` event: the hold console logs it, not the timeline,
+    and a hold taken while no generation runs has no ``preempt_requested``
+    that names it (onsky n20261215: T1/T2 paused 00:48 UTC)."""
+    m = _HOLD.match(line) or _HOLD_CARRIED.match(line)
+    if not m:
+        return None
+    try:
+        t = datetime.strptime(m["ts"], "%Y-%m-%d %H:%M:%S,%f")
+        tels = ast.literal_eval(m["tels"])
+    except (ValueError, SyntaxError):
+        return None
+    if not isinstance(tels, list):
+        return None
+    groups = m.groupdict()
+    detail = {
+        "action": groups.get("action") or "carried_over",
+        "operator": groups.get("operator"),
+        "telescopes": [str(x) for x in tels],
+        "reason": groups.get("reason") or "held before the service restarted",
+    }
+    return {"t": t, "source": "console.hold", "what": "operator_hold", "detail": detail}
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:

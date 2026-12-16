@@ -1,0 +1,472 @@
+2026-12-15 16:00:05,837 WARNING robofast.console.hold: operator holds carried over from control/aqawan2: ['t4']
+2026-12-15 16:00:06,170 INFO robofast.timeline: aqawan2-sequencer: startup_cleanup_start {}
+2026-12-15 16:00:06,240 INFO robofast.timeline: aqawan1-sequencer: startup_cleanup_start {}
+2026-12-15 16:00:06,381 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-15 16:00:06,595 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1', 'why': 'cleanup'}
+2026-12-15 16:00:06,596 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2', 'why': 'cleanup'}
+2026-12-15 16:00:15,952 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'spectrograph calibration'}
+2026-12-15 16:00:15,961 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'bias'}
+2026-12-15 16:00:15,969 INFO robofast.timeline: aqawan1-sequencer: spectrograph_calibration_started {'telescope': 't1', 'job': 1}
+2026-12-15 16:01:23,763 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'dark60'}
+2026-12-15 16:02:32,790 INFO robofast.timeline: aqawan2: close_commanded {'shutter': None}
+2026-12-15 16:02:34,867 INFO robofast.timeline: aqawan2: enclosure_closed {}
+2026-12-15 16:06:57,873 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'dark300'}
+2026-12-15 16:45:22,088 INFO robofast.timeline: aqawan1: weather_safe {'hold': 1200.0}
+2026-12-15 16:45:22,919 INFO robofast.timeline: aqawan2: weather_safe {'hold': 1200.0}
+2026-12-15 17:06:16,563 INFO robofast.timeline: aqawan1-sequencer: spectrograph_calibration_done {'telescope': 't1', 'job': 1}
+2026-12-15 17:06:16,579 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'bias'}
+2026-12-15 17:07:37,761 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'dark60'}
+2026-12-15 17:13:27,311 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'dark300'}
+2026-12-15 17:28:55,725 INFO robofast.timeline: aqawan1-sequencer: cleanup_start {}
+2026-12-15 17:28:55,775 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1', 'why': 'cleanup'}
+2026-12-15 17:28:55,775 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2', 'why': 'cleanup'}
+2026-12-15 17:28:56,371 INFO robofast.timeline: aqawan1-sequencer: telescope_done {'telescope': 't1'}
+2026-12-15 17:28:56,371 INFO robofast.timeline: aqawan1-sequencer: telescope_done {'telescope': 't2'}
+2026-12-15 17:28:56,371 INFO robofast.timeline: aqawan1-sequencer: plan_exhausted
+2026-12-15 17:48:37,048 WARNING robofast.console.hold: operator pause by minerva-hp on ['t1', 't2']: T4 Moon-limb fiber hunt first (JDE 12-15) (preempted: {'t1': False, 't2': False})
+2026-12-15 17:48:37,134 INFO robofast.timeline: aqawan1-sequencer: startup_cleanup_start {}
+2026-12-15 17:48:37,208 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1', 'why': 'cleanup'}
+2026-12-15 17:48:37,208 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2', 'why': 'cleanup'}
+2026-12-15 19:00:39,135 WARNING robofast.console.hold: operator manual by minerva-hp on ['t4']: T4 Moon-limb fiber hunt (JDE 12-15); park hold carried over from 12-14 kept A2 idle (preempted: {'t4': False})
+2026-12-15 19:00:39,264 INFO robofast.timeline: aqawan2: lease_granted {'lease': 1}
+2026-12-15 19:00:39,266 INFO robofast.timeline: aqawan2-sequencer: target_start {'telescope': 't4', 'target': 'manual-t4'}
+2026-12-15 19:00:39,267 INFO robofast.timeline: aqawan2-sequencer: manual_start {'telescope': 't4'}
+2026-12-15 19:00:40,609 INFO robofast.timeline: aqawan2: open_commanded {'lease': 1}
+2026-12-15 19:03:40,413 INFO robofast.timeline: aqawan2: enclosure_open {'lease': 1}
+2026-12-15 19:21:29,234 WARNING robofast.console.hold: operator manual by minerva-hp on ['t1']: Moon-limb fiber hunts T4/T1/T2 (JDE 12-15) (preempted: {'t1': False})
+2026-12-15 19:21:29,928 INFO robofast.timeline: aqawan1: lease_granted {'lease': 1}
+2026-12-15 19:21:29,939 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'manual-t1'}
+2026-12-15 19:21:29,939 INFO robofast.timeline: aqawan1-sequencer: manual_start {'telescope': 't1'}
+2026-12-15 19:21:34,831 INFO robofast.timeline: aqawan1: open_commanded {'lease': 1}
+2026-12-15 19:22:33,775 INFO robofast.timeline: aqawan1: alarm {'msg': 'shutter in error while open was wanted; closing, no reopen for 1800 s'}
+2026-12-15 19:22:33,775 INFO robofast.timeline: aqawan1: lease_revoked {'lease': 1, 'reason': 'shutter in error'}
+2026-12-15 19:22:33,780 INFO robofast.timeline: aqawan1-sequencer: manual_end {'telescope': 't1', 'why': 'the lease was revoked'}
+2026-12-15 19:22:33,781 INFO robofast.timeline: aqawan1-sequencer: cleanup_start {}
+2026-12-15 19:22:33,812 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1', 'why': 'cleanup'}
+2026-12-15 19:22:33,812 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2', 'why': 'cleanup'}
+2026-12-15 19:22:34,556 INFO robofast.timeline: aqawan1-sequencer: lease_released {'lease': 1}
+2026-12-15 19:22:34,558 INFO robofast.timeline: aqawan1: lease_released {'lease': 1}
+2026-12-15 19:22:37,335 INFO robofast.timeline: aqawan1: close_commanded {'shutter': 'ERROR'}
+2026-12-15 19:23:34,563 INFO robofast.timeline: aqawan1-sequencer: lease_waiting {'seconds': 60, 'telescopes': ['t1']}
+2026-12-15 19:23:37,613 INFO robofast.timeline: aqawan1: enclosure_closed {}
+2026-12-15 19:31:14,306 WARNING robofast.console.hold: operator manual by minerva-hp on ['t1']: Moon-limb fiber hunts T4/T1/T2 (JDE 12-15) (preempted: {'t1': False})
+2026-12-15 19:31:45,354 WARNING robofast.console.hold: operator release by minerva-hp on ['t1']: Moon-limb fiber hunts T4/T1/T2 (JDE 12-15) (preempted: {'t1': False})
+2026-12-15 19:32:01,383 WARNING robofast.console.hold: operator manual by minerva-hp on ['t2']: Moon-limb fiber hunts T4/T1/T2 (JDE 12-15) (preempted: {'t2': False})
+2026-12-15 19:32:33,446 WARNING robofast.console.hold: operator release by minerva-hp on ['t2']: Moon-limb fiber hunts T4/T1/T2 (JDE 12-15) (preempted: {'t2': False})
+2026-12-15 19:32:51,493 WARNING robofast.console.hold: operator resume by minerva-hp on ['t1', 't2']: Moon-limb fiber hunts T4/T1/T2 (JDE 12-15) (preempted: {})
+2026-12-15 19:37:01,932 WARNING robofast.console.hold: operator pause by minerva-hp on ['t1', 't2']: T4 Moon-limb hunt re-run on the fixed tool (JDE 12-15 hunt first) (preempted: {'t1': False, 't2': False})
+2026-12-15 19:37:39,430 INFO robofast.timeline: aqawan1-sequencer: lease_request_withdrawn {'seconds': 905, 'why': 'no light work'}
+2026-12-15 19:51:59,511 WARNING robofast.console.hold: operator resume by minerva-hp on ['t1', 't2']: T4 Moon-limb hunt re-run on the fixed tool (JDE 12-15 hunt first) (preempted: {'t1': False, 't2': False})
+2026-12-15 19:52:19,711 INFO robofast.timeline: aqawan2-sequencer: preempt_requested {'telescope': 't4', 'policy': 'next', 'reason': 'operator release: T4 hunts over for tonight; PWI2 lost the mount at 02:51 UTC: back to rob'}
+2026-12-15 19:52:19,711 WARNING robofast.console.hold: operator release by minerva-hp on ['t4']: T4 hunts over for tonight; PWI2 lost the mount at 02:51 UTC: back to robotic so the recovery ladder handles it (preempted: {'t4': True})
+2026-12-15 19:52:19,714 INFO robofast.timeline: aqawan2-sequencer: manual_end {'telescope': 't4', 'why': 'released'}
+2026-12-15 19:52:19,718 INFO robofast.timeline: aqawan2-sequencer: target_start {'telescope': 't4', 'target': 'bias'}
+2026-12-15 19:52:20,264 INFO robofast.timeline: aqawan2-sequencer: telescope_error {'telescope': 't4'}
+2026-12-15 19:52:20,291 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-15 19:52:20,848 INFO robofast.timeline: aqawan2-sequencer: camera_disabled {'telescope': 't4'}
+2026-12-15 19:52:20,850 INFO robofast.timeline: aqawan2-sequencer: target_start {'telescope': 't4', 'target': 'bias'}
+2026-12-15 19:52:20,850 INFO robofast.timeline: aqawan2-sequencer: observation_unsupported {'telescope': 't4', 'target': 'bias'}
+2026-12-15 19:52:20,876 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-15 19:52:21,022 INFO robofast.timeline: aqawan2-sequencer: target_start {'telescope': 't4', 'target': 'dark60'}
+2026-12-15 19:52:21,023 INFO robofast.timeline: aqawan2-sequencer: observation_unsupported {'telescope': 't4', 'target': 'dark60'}
+2026-12-15 19:52:21,048 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-15 19:52:21,310 INFO robofast.timeline: aqawan2-sequencer: target_start {'telescope': 't4', 'target': 'dark300'}
+2026-12-15 19:52:21,311 INFO robofast.timeline: aqawan2-sequencer: observation_unsupported {'telescope': 't4', 'target': 'dark300'}
+2026-12-15 19:52:21,336 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-15 19:52:21,484 INFO robofast.timeline: aqawan2-sequencer: telescope_done {'telescope': 't4'}
+2026-12-15 19:52:21,485 INFO robofast.timeline: aqawan2-sequencer: cleanup_start {}
+2026-12-15 19:52:21,499 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-15 19:52:22,278 INFO robofast.timeline: aqawan2-sequencer: lease_released {'lease': 1}
+2026-12-15 19:52:22,278 INFO robofast.timeline: aqawan2-sequencer: plan_exhausted
+2026-12-15 19:52:22,281 INFO robofast.timeline: aqawan2: lease_released {'lease': 1}
+2026-12-15 19:52:27,076 INFO robofast.timeline: aqawan2-sequencer: night_state_restored {'telescope': 't4', 'gave_up': None, 'camera_disabled': 'camera cooling fault'}
+2026-12-15 19:52:27,202 INFO robofast.timeline: aqawan2-sequencer: startup_cleanup_start {}
+2026-12-15 19:52:27,250 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-15 19:52:27,650 INFO robofast.timeline: aqawan2: close_commanded {'shutter': 'OPEN'}
+2026-12-15 19:52:35,057 INFO robofast.timeline: aqawan1: lease_granted {'lease': 2}
+2026-12-15 19:52:35,150 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP111802 [RV-HIP111802/c#0]'}
+2026-12-15 19:52:35,188 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP111802 [RV-HIP111802/c#0]'}
+2026-12-15 19:52:38,137 INFO robofast.timeline: aqawan1: open_commanded {'lease': 2}
+2026-12-15 19:53:28,543 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 60, 'telescopes': ['t4']}
+2026-12-15 19:54:36,751 INFO robofast.timeline: aqawan1: enclosure_open {'lease': 2}
+2026-12-15 19:55:06,827 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-15 19:55:07,395 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-15 19:55:31,889 INFO robofast.timeline: aqawan2: enclosure_closed {}
+2026-12-15 20:02:54,470 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 467.2}
+2026-12-15 20:03:08,592 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 471.5}
+2026-12-15 20:03:59,096 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-15 20:05:54,711 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-15 20:05:54,725 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-15 20:05:54,727 INFO robofast.timeline: aqawan1-sequencer: observation_failed {'telescope': 't1'}
+2026-12-15 20:05:54,791 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP96441 [RV-HIP96441/c#0]'}
+2026-12-15 20:05:54,923 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-15 20:05:54,959 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP96441 [RV-HIP96441/c#0]'}
+2026-12-15 20:06:16,953 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-15 20:06:17,221 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-15 20:07:40,750 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': True, 'wall': 83.5}
+2026-12-15 20:07:47,513 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 82.1}
+2026-12-15 20:07:59,702 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-15 20:08:14,222 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't1'}
+2026-12-15 20:08:14,250 INFO robofast.timeline: aqawan1-sequencer: spectrum_joined {'telescope': 't2'}
+2026-12-15 20:08:16,521 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't1', 'spectrum': 'RV-HIP96441/c#0@20261216T030554.729558'}
+2026-12-15 20:08:30,038 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 962, 'telescopes': ['t4']}
+2026-12-15 20:23:30,925 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 1862, 'telescopes': ['t4']}
+2026-12-15 20:38:31,762 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 2763, 'telescopes': ['t4']}
+2026-12-15 20:38:50,235 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't1'}
+2026-12-15 20:38:50,269 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-15 20:38:50,271 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-15 20:38:50,344 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP9724 [RV-HIP9724/c#0]'}
+2026-12-15 20:38:50,383 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP9724 [RV-HIP9724/c#0]'}
+2026-12-15 20:38:52,744 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'now-after-readout', 'reason': 'operator manual: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan)'}
+2026-12-15 20:38:52,745 WARNING robofast.console.hold: operator manual by minerva-hp on ['t1']: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan) (preempted: {'t1': True})
+2026-12-15 20:38:53,124 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-15 20:38:53,126 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'manual-t1'}
+2026-12-15 20:38:53,127 INFO robofast.timeline: aqawan1-sequencer: manual_start {'telescope': 't1'}
+2026-12-15 20:38:53,746 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't2', 'policy': 'now-after-readout', 'reason': 'operator pause: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan)'}
+2026-12-15 20:38:53,747 WARNING robofast.console.hold: operator pause by minerva-hp on ['t2']: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan) (preempted: {'t2': True})
+2026-12-15 20:38:54,267 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-15 20:51:36,188 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't2', 'policy': 'now-after-readout', 'reason': 'operator manual: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan)'}
+2026-12-15 20:51:36,188 WARNING robofast.console.hold: operator manual by minerva-hp on ['t2']: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan) (preempted: {'t2': True})
+2026-12-15 20:51:36,192 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'manual-t2'}
+2026-12-15 20:51:36,192 INFO robofast.timeline: aqawan1-sequencer: manual_start {'telescope': 't2'}
+2026-12-15 20:51:37,192 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'now-after-readout', 'reason': 'operator pause: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan)'}
+2026-12-15 20:51:37,192 WARNING robofast.console.hold: operator pause by minerva-hp on ['t1']: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan) (preempted: {'t1': True})
+2026-12-15 20:51:37,194 INFO robofast.timeline: aqawan1-sequencer: manual_end {'telescope': 't1', 'why': 'released'}
+2026-12-15 20:53:32,772 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 3664, 'telescopes': ['t4']}
+2026-12-15 21:05:17,837 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't2', 'policy': 'next', 'reason': 'operator release: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan)'}
+2026-12-15 21:05:17,838 WARNING robofast.console.hold: operator release by minerva-hp on ['t2']: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan) (preempted: {'t2': True})
+2026-12-15 21:05:17,841 INFO robofast.timeline: aqawan1-sequencer: manual_end {'telescope': 't2', 'why': 'released'}
+2026-12-15 21:05:17,913 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP9724 [RV-HIP9724/c#0]'}
+2026-12-15 21:05:18,841 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'operator resume: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan)'}
+2026-12-15 21:05:18,842 WARNING robofast.console.hold: operator resume by minerva-hp on ['t1']: Moon-limb hunts T1/T2 on the fixed tool (JDE 12-15 plan) (preempted: {'t1': True})
+2026-12-15 21:05:38,604 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-15 21:07:54,839 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 125.2}
+2026-12-15 21:08:33,813 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 4565, 'telescopes': ['t4']}
+2026-12-15 21:08:45,952 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-15 21:08:46,845 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP9724/c#0@20261216T040517.841807'}
+2026-12-15 21:23:34,772 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 5466, 'telescopes': ['t4']}
+2026-12-15 21:38:35,626 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 6367, 'telescopes': ['t4']}
+2026-12-15 21:39:22,282 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-15 21:39:22,303 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-15 21:39:22,359 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP7170/c#0@20261216T043922.307576'}
+2026-12-15 21:39:22,359 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP7170 [RV-HIP7170/c#0]'}
+2026-12-15 21:39:22,395 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP7170 [RV-HIP7170/c#0]'}
+2026-12-15 21:39:38,581 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-15 21:39:43,179 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-15 21:47:30,314 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 461.6}
+2026-12-15 21:48:19,050 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-15 21:53:27,286 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 824.1}
+2026-12-15 21:53:36,545 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 7268, 'telescopes': ['t4']}
+2026-12-15 21:56:27,347 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-15 21:56:27,367 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-15 21:56:27,383 INFO robofast.timeline: aqawan1-sequencer: observation_failed {'telescope': 't1'}
+2026-12-15 21:56:28,160 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP7170/c#0@20261216T043922.307576'}
+2026-12-15 22:08:37,487 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 8169, 'telescopes': ['t4']}
+2026-12-15 22:23:38,603 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 9070, 'telescopes': ['t4']}
+2026-12-15 22:27:02,318 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-15 22:27:02,342 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-15 22:27:02,426 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP10531/c#0@20261216T052702.350036'}
+2026-12-15 22:27:02,426 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP10531 [RV-HIP10531/c#0]'}
+2026-12-15 22:27:02,460 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP10531 [RV-HIP10531/c#0]'}
+2026-12-15 22:27:26,693 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-15 22:27:27,945 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-15 22:29:01,284 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': True, 'wall': 93.3}
+2026-12-15 22:29:08,056 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 93.6}
+2026-12-15 22:29:39,477 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-15 22:30:14,230 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't1'}
+2026-12-15 22:30:14,230 INFO robofast.timeline: aqawan1-sequencer: spectrum_joined {'telescope': 't1'}
+2026-12-15 22:30:15,195 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP10531/c#0@20261216T052702.350036'}
+2026-12-15 22:38:39,433 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 9971, 'telescopes': ['t4']}
+2026-12-15 22:53:40,295 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 10872, 'telescopes': ['t4']}
+2026-12-15 23:00:46,462 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-15 23:00:46,505 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-15 23:00:46,508 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-15 23:00:46,585 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP12843 [RV-HIP12843/c#0]'}
+2026-12-15 23:00:46,621 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP12843 [RV-HIP12843/c#0]'}
+2026-12-15 23:01:12,476 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-15 23:01:12,870 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-15 23:02:32,020 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': True, 'wall': 78.9}
+2026-12-15 23:02:41,604 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 79.5}
+2026-12-15 23:02:52,999 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-15 23:03:18,434 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't1'}
+2026-12-15 23:03:18,638 INFO robofast.timeline: aqawan1-sequencer: spectrum_joined {'telescope': 't2'}
+2026-12-15 23:03:19,879 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't1', 'spectrum': 'RV-HIP12843/c#0@20261216T060046.517620'}
+2026-12-15 23:08:41,444 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 11773, 'telescopes': ['t4']}
+2026-12-15 23:23:42,550 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 12674, 'telescopes': ['t4']}
+2026-12-15 23:33:50,548 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't1'}
+2026-12-15 23:33:50,587 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-15 23:33:50,588 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-15 23:33:50,654 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HD219623 [RV-HD219623/c#0]'}
+2026-12-15 23:33:50,691 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HD219623 [RV-HD219623/c#0]'}
+2026-12-15 23:34:13,547 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-15 23:34:13,902 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-15 23:35:33,338 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': True, 'wall': 79.4}
+2026-12-15 23:35:41,310 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 78.5}
+2026-12-15 23:36:11,538 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't1'}
+2026-12-15 23:36:24,777 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-15 23:36:25,085 INFO robofast.timeline: aqawan1-sequencer: spectrum_joined {'telescope': 't1'}
+2026-12-15 23:36:26,005 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HD219623/c#0@20261216T063350.593080'}
+2026-12-15 23:37:56,980 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-15 23:37:57,037 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-15 23:37:57,040 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-15 23:37:57,108 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP23932 [RV-HIP23932/c#0]'}
+2026-12-15 23:37:57,142 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP23932 [RV-HIP23932/c#0]'}
+2026-12-15 23:38:22,956 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-15 23:38:23,348 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-15 23:38:43,684 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 13575, 'telescopes': ['t4']}
+2026-12-15 23:45:57,788 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': False, 'wall': 444.1}
+2026-12-15 23:46:18,397 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': True, 'wall': 475.0}
+2026-12-15 23:46:48,337 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-15 23:47:06,360 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't1'}
+2026-12-15 23:47:06,360 INFO robofast.timeline: aqawan1-sequencer: spectrum_joined {'telescope': 't1'}
+2026-12-15 23:47:07,342 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP23932/c#0@20261216T063757.046205'}
+2026-12-15 23:53:44,831 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 14476, 'telescopes': ['t4']}
+2026-12-16 00:08:46,012 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 15378, 'telescopes': ['t4']}
+2026-12-16 00:17:40,278 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 00:17:40,327 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 00:17:40,329 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 00:17:40,394 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP25119 [RV-HIP25119/c#0]'}
+2026-12-16 00:17:40,434 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP25119 [RV-HIP25119/c#0]'}
+2026-12-16 00:17:57,851 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 00:17:58,235 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 00:19:54,379 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 107.1}
+2026-12-16 00:20:32,449 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 00:23:47,211 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 16279, 'telescopes': ['t4']}
+2026-12-16 00:24:37,271 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': True, 'wall': 399.0}
+2026-12-16 00:26:05,385 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't1'}
+2026-12-16 00:26:05,385 INFO robofast.timeline: aqawan1-sequencer: spectrum_joined {'telescope': 't1'}
+2026-12-16 00:26:06,359 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP25119/c#0@20261216T071740.334459'}
+2026-12-16 00:38:48,360 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 17180, 'telescopes': ['t4']}
+2026-12-16 00:53:49,540 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 18081, 'telescopes': ['t4']}
+2026-12-16 00:56:41,205 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 00:56:41,250 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 00:56:41,252 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 00:56:41,316 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP29568 [RV-HIP29568/c#0]'}
+2026-12-16 00:56:41,352 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP29568 [RV-HIP29568/c#0]'}
+2026-12-16 00:56:59,453 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 00:57:00,557 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 00:58:20,065 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': True, 'wall': 79.5}
+2026-12-16 00:58:31,646 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 81.9}
+2026-12-16 00:58:49,370 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 00:59:15,544 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't1'}
+2026-12-16 00:59:15,957 INFO robofast.timeline: aqawan1-sequencer: spectrum_joined {'telescope': 't2'}
+2026-12-16 00:59:16,909 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't1', 'spectrum': 'RV-HIP29568/c#0@20261216T075641.257516'}
+2026-12-16 01:08:50,722 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 18982, 'telescopes': ['t4']}
+2026-12-16 01:23:51,899 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 19883, 'telescopes': ['t4']}
+2026-12-16 01:29:51,052 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't1'}
+2026-12-16 01:29:51,126 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 01:29:51,127 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 01:29:51,194 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP28035 [RV-HIP28035/c#0]'}
+2026-12-16 01:29:51,232 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP28035 [RV-HIP28035/c#0]'}
+2026-12-16 01:30:06,692 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 01:30:06,783 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 01:37:44,990 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': False, 'wall': 448.5}
+2026-12-16 01:38:53,056 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 20785, 'telescopes': ['t4']}
+2026-12-16 01:40:45,096 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't2'}
+2026-12-16 01:40:45,118 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 01:40:45,121 INFO robofast.timeline: aqawan1-sequencer: observation_failed {'telescope': 't2'}
+2026-12-16 01:40:45,195 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP27188 [RV-HIP27188/c#0]'}
+2026-12-16 01:41:11,357 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 01:44:08,424 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': True, 'wall': 841.7}
+2026-12-16 01:46:14,891 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': False, 'wall': 295.3}
+2026-12-16 01:46:36,546 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 01:47:02,452 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't1'}
+2026-12-16 01:47:02,468 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 01:47:02,510 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP27188 [RV-HIP27188/c#0]'}
+2026-12-16 01:47:28,515 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 01:51:48,946 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 260.4}
+2026-12-16 01:53:54,232 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 21686, 'telescopes': ['t4']}
+2026-12-16 01:54:49,192 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-16 01:54:49,220 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 01:54:49,221 INFO robofast.timeline: aqawan1-sequencer: observation_failed {'telescope': 't1'}
+2026-12-16 01:54:50,026 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP27188/c#0@20261216T084045.126374'}
+2026-12-16 01:56:24,192 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 01:56:24,216 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 01:56:24,532 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP46853/c#0@20261216T085624.222776'}
+2026-12-16 01:56:24,532 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP46853 [RV-HIP46853/c#0]'}
+2026-12-16 01:56:24,566 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP46853 [RV-HIP46853/c#0]'}
+2026-12-16 01:57:00,140 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 01:57:01,392 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 01:58:30,134 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 81.1}
+2026-12-16 01:58:41,637 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 02:01:20,575 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 259.2}
+2026-12-16 02:01:53,793 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-16 02:01:53,826 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 02:01:53,827 INFO robofast.timeline: aqawan1-sequencer: observation_failed {'telescope': 't1'}
+2026-12-16 02:01:54,355 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP46853/c#0@20261216T085624.222776'}
+2026-12-16 02:08:55,406 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 22587, 'telescopes': ['t4']}
+2026-12-16 02:13:39,834 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 02:13:39,859 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 02:13:39,915 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP117712/c#0@20261216T091339.862967'}
+2026-12-16 02:13:39,915 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP117712 [RV-HIP117712/c#0]'}
+2026-12-16 02:13:39,963 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP117712 [RV-HIP117712/c#0]'}
+2026-12-16 02:13:59,702 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 02:14:00,646 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 02:15:33,794 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 85.9}
+2026-12-16 02:15:54,972 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 02:18:33,091 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 272.4}
+2026-12-16 02:20:23,097 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-16 02:20:23,131 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 02:20:23,131 INFO robofast.timeline: aqawan1-sequencer: telescope_error {'telescope': 't1'}
+2026-12-16 02:20:23,149 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1', 'why': 'cleanup'}
+2026-12-16 02:20:23,819 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP117712/c#0@20261216T091339.862967'}
+2026-12-16 02:20:40,282 INFO robofast.timeline: aqawan1-sequencer: telescope_backoff {'telescope': 't1', 'seconds': 300}
+2026-12-16 02:23:56,605 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 23488, 'telescopes': ['t4']}
+2026-12-16 02:38:57,778 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 24389, 'telescopes': ['t4']}
+2026-12-16 02:50:54,053 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 02:50:54,097 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 02:50:54,183 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP35495/c#0@20261216T095054.103048'}
+2026-12-16 02:50:54,183 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP35495 [RV-HIP35495/c#0]'}
+2026-12-16 02:50:54,218 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP35495 [RV-HIP35495/c#0]'}
+2026-12-16 02:51:13,282 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 02:51:16,216 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 02:53:58,950 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 25290, 'telescopes': ['t4']}
+2026-12-16 02:55:39,308 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 263.1}
+2026-12-16 02:56:16,563 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': False, 'wall': 293.7}
+2026-12-16 02:57:54,155 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 02:58:39,482 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-16 02:58:39,513 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 02:58:39,514 INFO robofast.timeline: aqawan1-sequencer: observation_failed {'telescope': 't1'}
+2026-12-16 02:58:40,375 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP35495/c#0@20261216T095054.103048'}
+2026-12-16 03:00:13,929 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 03:00:13,955 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 03:00:14,029 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP10531/c#0@20261216T100013.961449'}
+2026-12-16 03:00:14,029 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP10531 [RV-HIP10531/c#0]'}
+2026-12-16 03:00:14,064 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP10531 [RV-HIP10531/c#0]'}
+2026-12-16 03:00:33,498 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 03:00:35,458 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 03:05:50,168 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 314.7}
+2026-12-16 03:06:32,461 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 348.7}
+2026-12-16 03:06:57,974 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 03:08:50,413 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-16 03:08:50,449 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 03:08:50,450 INFO robofast.timeline: aqawan1-sequencer: observation_failed {'telescope': 't1'}
+2026-12-16 03:08:51,202 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP10531/c#0@20261216T100013.961449'}
+2026-12-16 03:09:00,100 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 26192, 'telescopes': ['t4']}
+2026-12-16 03:24:01,274 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 27093, 'telescopes': ['t4']}
+2026-12-16 03:39:02,470 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 27994, 'telescopes': ['t4']}
+2026-12-16 03:39:23,555 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 03:39:23,582 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 03:39:23,672 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP21482/c#0@20261216T103923.588020'}
+2026-12-16 03:39:23,673 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP21482 [RV-HIP21482/c#0]'}
+2026-12-16 03:39:23,708 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP21482 [RV-HIP21482/c#0]'}
+2026-12-16 03:39:42,732 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 03:39:44,258 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 03:41:47,616 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 116.8}
+2026-12-16 03:42:33,238 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 03:46:24,341 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 400.1}
+2026-12-16 03:49:24,445 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-16 03:49:24,478 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 03:49:24,478 INFO robofast.timeline: aqawan1-sequencer: telescope_error {'telescope': 't1'}
+2026-12-16 03:49:24,499 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1', 'why': 'cleanup'}
+2026-12-16 03:49:25,333 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP21482/c#0@20261216T103923.588020'}
+2026-12-16 03:49:45,761 INFO robofast.timeline: aqawan1-sequencer: telescope_backoff {'telescope': 't1', 'seconds': 300}
+2026-12-16 03:54:03,626 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 28895, 'telescopes': ['t4']}
+2026-12-16 04:09:04,819 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 29796, 'telescopes': ['t4']}
+2026-12-16 04:19:57,821 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 04:19:57,838 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 04:19:57,909 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP49973/c#0@20261216T111957.842729'}
+2026-12-16 04:19:57,909 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP49973 [RV-HIP49973/c#0]'}
+2026-12-16 04:19:57,945 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP49973 [RV-HIP49973/c#0]'}
+2026-12-16 04:20:26,387 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 04:20:30,020 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 04:24:05,983 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 30698, 'telescopes': ['t4']}
+2026-12-16 04:27:17,221 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 410.8}
+2026-12-16 04:28:14,889 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 455.5}
+2026-12-16 04:29:04,530 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 04:30:17,408 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-16 04:30:17,445 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 04:30:17,445 INFO robofast.timeline: aqawan1-sequencer: observation_failed {'telescope': 't1'}
+2026-12-16 04:30:18,333 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP49973/c#0@20261216T111957.842729'}
+2026-12-16 04:39:07,146 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 31599, 'telescopes': ['t4']}
+2026-12-16 04:54:08,342 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 32500, 'telescopes': ['t4']}
+2026-12-16 05:00:48,822 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 05:00:48,847 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 05:00:48,930 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP57361/c#0@20261216T120048.853270'}
+2026-12-16 05:00:48,930 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP57361 [RV-HIP57361/c#0]'}
+2026-12-16 05:00:48,965 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP57361 [RV-HIP57361/c#0]'}
+2026-12-16 05:01:07,260 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 05:01:07,699 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 05:02:06,748 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 05:04:07,821 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-16 05:04:07,852 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 05:04:07,852 INFO robofast.timeline: aqawan1-sequencer: observation_failed {'telescope': 't1'}
+2026-12-16 05:04:08,401 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP57361/c#0@20261216T120048.853270'}
+2026-12-16 05:09:09,485 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 33401, 'telescopes': ['t4']}
+2026-12-16 05:24:10,654 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 34302, 'telescopes': ['t4']}
+2026-12-16 05:34:38,882 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 05:34:38,894 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 05:34:38,955 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP63253/c#0@20261216T123438.898251'}
+2026-12-16 05:34:38,956 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP63253 [RV-HIP63253/c#0]'}
+2026-12-16 05:34:38,998 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP63253 [RV-HIP63253/c#0]'}
+2026-12-16 05:35:00,414 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 05:35:00,935 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 05:39:11,964 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 35203, 'telescopes': ['t4']}
+2026-12-16 05:41:50,281 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 409.3}
+2026-12-16 05:42:54,300 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': True, 'wall': 464.1}
+2026-12-16 05:43:42,848 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 05:44:50,375 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-16 05:44:50,412 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 05:44:50,412 INFO robofast.timeline: aqawan1-sequencer: telescope_error {'telescope': 't1'}
+2026-12-16 05:44:50,435 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1', 'why': 'cleanup'}
+2026-12-16 05:44:51,360 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP63253/c#0@20261216T123438.898251'}
+2026-12-16 05:45:11,743 INFO robofast.timeline: aqawan1-sequencer: telescope_backoff {'telescope': 't1', 'seconds': 300}
+2026-12-16 05:54:13,064 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 36105, 'telescopes': ['t4']}
+2026-12-16 06:09:14,053 INFO robofast.timeline: aqawan2-sequencer: lease_waiting {'seconds': 37006, 'telescopes': ['t4']}
+2026-12-16 06:15:21,665 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 06:15:21,775 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 06:15:21,856 INFO robofast.timeline: aqawan1-sequencer: preempt_requested {'telescope': 't1', 'policy': 'next', 'reason': 'feed RV-HIP27188/c#0@20261216T131521.781274'}
+2026-12-16 06:15:21,857 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'HIP27188 [RV-HIP27188/c#0]'}
+2026-12-16 06:15:21,892 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'HIP27188 [RV-HIP27188/c#0]'}
+2026-12-16 06:15:40,931 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't1'}
+2026-12-16 06:15:44,368 INFO robofast.timeline: aqawan1-sequencer: on_target {'telescope': 't2'}
+2026-12-16 06:19:14,810 INFO robofast.timeline: aqawan2-sequencer: telescope_done {'telescope': 't4'}
+2026-12-16 06:19:14,811 INFO robofast.timeline: aqawan2-sequencer: lease_request_withdrawn {'seconds': 37606, 'why': 'no light work'}
+2026-12-16 06:19:14,814 INFO robofast.timeline: aqawan2-sequencer: plan_exhausted
+2026-12-16 06:19:17,725 INFO robofast.timeline: aqawan2-sequencer: night_state_restored {'telescope': 't4', 'gave_up': None, 'camera_disabled': 'camera cooling fault'}
+2026-12-16 06:19:18,054 INFO robofast.timeline: aqawan2-sequencer: startup_cleanup_start {}
+2026-12-16 06:19:18,496 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-16 06:19:19,215 INFO robofast.timeline: aqawan2-sequencer: target_start {'telescope': 't4', 'target': 'bias'}
+2026-12-16 06:19:19,215 INFO robofast.timeline: aqawan2-sequencer: observation_unsupported {'telescope': 't4', 'target': 'bias'}
+2026-12-16 06:19:19,291 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-16 06:19:19,433 INFO robofast.timeline: aqawan2-sequencer: target_start {'telescope': 't4', 'target': 'dark60'}
+2026-12-16 06:19:19,433 INFO robofast.timeline: aqawan2-sequencer: observation_unsupported {'telescope': 't4', 'target': 'dark60'}
+2026-12-16 06:19:19,448 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-16 06:19:19,614 INFO robofast.timeline: aqawan2-sequencer: target_start {'telescope': 't4', 'target': 'dark300'}
+2026-12-16 06:19:19,614 INFO robofast.timeline: aqawan2-sequencer: observation_unsupported {'telescope': 't4', 'target': 'dark300'}
+2026-12-16 06:19:19,640 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-16 06:19:19,832 INFO robofast.timeline: aqawan2-sequencer: cleanup_start {}
+2026-12-16 06:19:19,858 INFO robofast.timeline: aqawan2-sequencer: guiding_stopped {'telescope': 't4', 'why': 'cleanup'}
+2026-12-16 06:19:20,687 INFO robofast.timeline: aqawan2-sequencer: telescope_done {'telescope': 't4'}
+2026-12-16 06:19:20,687 INFO robofast.timeline: aqawan2-sequencer: plan_exhausted
+2026-12-16 06:20:03,531 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't1', 'success': False, 'wall': 262.6}
+2026-12-16 06:20:50,810 INFO robofast.timeline: aqawan1-sequencer: fau_autofocus {'telescope': 't2', 'success': False, 'wall': 297.4}
+2026-12-16 06:21:13,266 INFO robofast.timeline: aqawan1-sequencer: guiding {'telescope': 't2'}
+2026-12-16 06:23:03,627 INFO robofast.timeline: aqawan1-sequencer: acquisition_failed {'telescope': 't1'}
+2026-12-16 06:23:03,660 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1'}
+2026-12-16 06:23:03,660 INFO robofast.timeline: aqawan1-sequencer: observation_failed {'telescope': 't1'}
+2026-12-16 06:23:03,705 INFO robofast.timeline: aqawan1-sequencer: telescope_done {'telescope': 't1'}
+2026-12-16 06:23:04,407 INFO robofast.timeline: aqawan1-sequencer: spectrum_started {'telescope': 't2', 'spectrum': 'RV-HIP27188/c#0@20261216T131521.781274'}
+2026-12-16 06:24:34,348 INFO robofast.timeline: aqawan1-sequencer: spectrum_done {'telescope': 't2'}
+2026-12-16 06:24:34,376 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2'}
+2026-12-16 06:24:34,437 INFO robofast.timeline: aqawan1-sequencer: telescope_done {'telescope': 't2'}
+2026-12-16 06:24:34,437 INFO robofast.timeline: aqawan1-sequencer: cleanup_start {}
+2026-12-16 06:24:34,465 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1', 'why': 'cleanup'}
+2026-12-16 06:24:34,465 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2', 'why': 'cleanup'}
+2026-12-16 06:24:52,170 INFO robofast.timeline: aqawan1-sequencer: lease_released {'lease': 2}
+2026-12-16 06:24:52,170 INFO robofast.timeline: aqawan1-sequencer: plan_exhausted
+2026-12-16 06:24:52,191 INFO robofast.timeline: aqawan1: lease_released {'lease': 2}
+2026-12-16 06:24:54,819 INFO robofast.timeline: aqawan1: close_commanded {'shutter': 'OPEN'}
+2026-12-16 06:24:55,293 INFO robofast.timeline: aqawan1-sequencer: startup_cleanup_start {}
+2026-12-16 06:24:55,777 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't1', 'why': 'cleanup'}
+2026-12-16 06:24:55,778 INFO robofast.timeline: aqawan1-sequencer: guiding_stopped {'telescope': 't2', 'why': 'cleanup'}
+2026-12-16 06:24:57,614 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'spectrograph calibration'}
+2026-12-16 06:24:57,631 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'bias'}
+2026-12-16 06:24:57,640 INFO robofast.timeline: aqawan1-sequencer: spectrograph_calibration_started {'telescope': 't1', 'job': 19}
+2026-12-16 06:26:03,374 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'dark60'}
+2026-12-16 06:26:49,680 INFO robofast.timeline: aqawan1: enclosure_closed {}
+2026-12-16 06:31:36,425 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't2', 'target': 'dark300'}
+2026-12-16 07:30:57,454 INFO robofast.timeline: aqawan1-sequencer: spectrograph_calibration_done {'telescope': 't1', 'job': 19}
+2026-12-16 07:30:57,458 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'bias'}
+2026-12-16 07:32:13,296 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'dark60'}
+2026-12-16 07:37:56,197 INFO robofast.timeline: aqawan1-sequencer: target_start {'telescope': 't1', 'target': 'dark300'}

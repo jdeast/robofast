@@ -60,19 +60,36 @@ the email (the email sink attaches a notification's files; other sinks
 ignore them). Without it, or if a plot fails, the report still goes out and
 says the plots were skipped. `--no-plots` turns them off.
 
-- `weather-<night>-<enclosure>.png` (with `--weather`), one per
-  enclosure: rain, pressure, wind gust, wind, wind direction, humidity, dew
-  point, temperature, sky temperatures, the all-sky clear fraction, the
-  Sun's altitude and the verdicts (the bridge's and the supervisor's).
+- `weather-<night>.png` (with `--weather`), one for the site (the weather
+  is the site's, not an enclosure's): rain, pressure, wind gust, wind, wind
+  direction, humidity, dew point, temperature, sky temperatures, the
+  all-sky clear fraction and the Sun's altitude, as legacy's plot had them.
   The bridge's close limits are shaded red and its open limits dashed:
   from `--weather-config` (the bridge's own config, dynamic limits
   included), else the limits its reasons quote during the night. The Sun
-  above -12 deg is shaded yellow and the enclosure closed grey; the
-  supervisor's decisions are vertical lines (opened green, closed black,
-  closed for the weather red, unsafe red dotted).
-- `timeline-<night>.png`: a row per telescope, its state from the
-  sequencer's events (slewing from `target_start`, acquiring, FAU autofocus,
-  guiding, exposing, idle) over its enclosure's closed spans.
+  above -12 deg is shaded yellow, every enclosure closed grey. What differs
+  per enclosure is drawn per enclosure: a "requests" panel with a row each
+  (its sequencer waiting for a lease, the lease held, the roof open; open
+  and close commands as markers, a close for the weather in red), the
+  verdict panel's supervisor verdict (a line each, beside the bridge's), and
+  the supervisor's decisions as vertical lines in the enclosure's own line
+  style (opened green, closed black, closed for the weather red, unsafe
+  thin red).
+- `timeline-<night>.png`: a row per telescope, under a strip that shows its
+  enclosure open (green) or closed (grey), then a row for the spectrograph
+  (its calibrations and spectra). What the telescope did, from the
+  sequencer's events: slewing (a sky target, `target_start` to
+  `on_target` or a failure), acquiring, FAU autofocus, guiding, exposing,
+  calibration (a calibration target: the spectrograph's, while the
+  telescope is parked and its lane busy, or its own camera's biases and
+  darks), manual (an operator's session). While it did nothing, the most
+  binding reason that held, in this order: dropped (gave up), shutter
+  lockout (the supervisor's "no reopen for N s" alarm, until then or the
+  roof opens), operator hold (pause, park or manual through the hold
+  console, from its log lines or a `preempt_requested` naming one, until
+  resume or release), error backoff, waiting for lease, dropped (camera
+  disabled), enclosure closed; else done or idle. After its sequencer's last
+  event a telescope is "unknown": no state is drawn on to the edge.
 
 Both span an hour either side of the Sun below the horizon (from the weather
 lines), else the data's span, in UTC.

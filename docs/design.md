@@ -582,17 +582,54 @@ may be wrong about the 60-inch's focus.
   but never applied its altitude and Moon limits, and gave a target whose
   window computation raised a 100-year window). Then the score:
 
+  Three time terms, each in [0, 1] before its weight:
+
   ```
-  score = priority
-        + w_setting * max(0, 1 - t_left / setting_horizon)
-        + w_airmass * airmass_at_transit / airmass_now
-        + w_cadence * min(1, max(0, (t_since_last - min_interval) / min_interval))
+  setting = w_setting * max(0, 1 - t_left / setting_horizon)
+  ratio   = min(1, airmass_at_transit / airmass_now)
+  cadence = w_cadence * min(1, max(0, (t_since_last - min_interval) / min_interval))
   ```
 
   `t_left` is the time until the target is lost (below its altitude limit,
-  past its hour-angle limit, its window's end, or a ToO's deadline); all
-  three bonuses lie in [0, 1], weights default to 1 and `setting_horizon`
-  to 2 h. Ranking is by priority class (ToOs above normal requests), then
+  past its hour-angle limit, its window's end, or a ToO's deadline);
+  `ratio` is 1 at the target's best altitude of the night; a standing
+  request never observed gets the full cadence term, a request with no
+  cadence none. Weights default to 1 and `setting_horizon` to 2 h.
+  `score_mode` says how the priority (`ipp_value`) combines with them.
+  **`multiply`** (the default since 2026-12-15, like legacy MINERVA's
+  `calc_weight_multi`, `(HA gaussians + cadence + history) * priority`):
+
+  ```
+  placement = ratio ** airmass_power        (airmass_power 2; 1 with no light configuration)
+  f         = placement * (1 + setting + cadence)
+  score     = priority * f
+  ```
+
+  A request that is not observable or not due (any hard constraint fails)
+  has f = 0 and is never chosen; a target near transit has placement ~1;
+  one about to be lost has its f raised by up to `w_setting`. Between
+  equally placed targets the priority decides, in proportion. Worked
+  example (both never observed, so cadence 1, neither setting):
+
+  | target | priority | airmass now / at transit | placement | f | score |
+  |---|---|---|---|---|---|
+  | RV star, low in the east | 3 | 2.0 / 1.05 | (1.05/2.0)^2 = 0.28 | 0.28 x 2 = 0.55 | **1.65** |
+  | TOI near transit | 1 | 1.1 / 1.08 | (1.08/1.1)^2 = 0.96 | 0.96 x 2 = 1.93 | **1.93** |
+
+  The TOI is taken. The same pair under `add` scores 3 + 0.53 + 1 = 4.53
+  against 1 + 0.98 + 1 = 2.98: the star. With `airmass_power` 2, a
+  priority-3 target beats a priority-1 one placed as well as it can be
+  while its airmass is below about 1.73 times its transit airmass.
+  **`add`** (robofast before 2026-12-15):
+
+  ```
+  score = priority + setting + w_airmass * ratio + cadence
+  ```
+
+  The time terms add at most 3, so MINERVA's sheet priorities (36 rows at
+  3, every TOI at or below 1.17) swamped them: 12-10 to 12-13 every spectrum
+  went to a priority 3-5 star, no TOI and one B star. A plan record written
+  before `score_mode` existed replays as `add`. Ranking is by priority class (ToOs above normal requests), then
   score, then id, so decisions are reproducible. Positions come from
   astropy, vectorized over all requests (one decision over a few hundred
   configurations takes tens of milliseconds), with IERS downloads turned
@@ -1141,7 +1178,9 @@ support is often worse. So:
 | `min_az`, `max_az` | 0°, 360° (none) | per-telescope azimuth window (dispatch): a light configuration's target must stay inside it for the whole visit; `min_az` > `max_az` is a window through north. The hardware rehearsal sets it from `--az-window` (docs/demo.md) |
 | `max_sun_alt` | -12° | observe light frames only with the Sun below this (legacy HORIZON) |
 | `min_moon_sep` | 10° | Moon separation limit (legacy MINMOONSEP) |
-| `w_setting`, `w_airmass`, `w_cadence` | 1, 1, 1 | dispatch score weights (section 3.7) |
+| `score_mode` | `multiply` | how the dispatch score combines priority with the time terms: `multiply` (priority x f) or `add` (section 3.7) |
+| `w_setting`, `w_airmass`, `w_cadence` | 1, 1, 1 | dispatch score weights (section 3.7); `w_airmass` is used only by `add` |
+| `airmass_power` | 2 | `multiply`: placement = (airmass at transit / airmass now) to this power (section 3.7) |
 | `setting_horizon` | 2 h | a target lost within this gets a setting bonus |
 | `idle_poll` | 60 s | with nothing observable, ask again this often |
 | `too_poll` | 10 s | re-check waiting ToOs this often (the drop box is taken in as files arrive: `robofast.doorbell`) |

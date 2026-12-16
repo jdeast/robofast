@@ -224,5 +224,6 @@ it changes.
   settled.
 - Legacy's B-star boost through the night, and its weighting of three
   visits a night by hour angle (`calc_weight_multi`): the dispatch score
-  has its own terms (design.md 3.7).
+  has its own terms (design.md 3.7). Like legacy it multiplies them by the
+  priority (`score_mode` `multiply`).
 - Writing to the Sheet: never; the scope is read only.

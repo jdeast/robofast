@@ -47,8 +47,16 @@ class Service:
         ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
         line = self.proc.stdout.readline() if ready else ""
         if not line:
+            rc = self.proc.poll()
             self.stop()
-            raise RuntimeError(f"{self.proc.args} did not start; see {self.log_path}")
+            try:
+                tail = self.log_path.read_text(errors="replace")[-2000:]
+            except OSError:
+                tail = ""
+            state = f"exited {rc}" if rc is not None else f"silent for {timeout:g} s"
+            raise RuntimeError(
+                f"{self.proc.args} did not start ({state}); {self.log_path}:\n{tail}"
+            )
         return line
 
     def log_line(self, text: str) -> str | None:

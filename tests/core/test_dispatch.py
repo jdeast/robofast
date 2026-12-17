@@ -182,6 +182,63 @@ def test_cadence_bonus_grows_until_overdue():
     assert by_id(d)["a-r"].terms["cadence"] == pytest.approx(0.5)
 
 
+@pytest.mark.parametrize("mi", [600.0, 3600.0, 10800.0, 43200.0])
+@pytest.mark.parametrize("over", [0.0, 0.1, 0.5, 0.9, 1.0, 2.0])
+def test_a_short_cadence_ramps_over_min_interval_as_before(mi, over):
+    """min_interval <= cadence_ramp (2-3 h program stars): the term is
+    exactly the formula before 2026-12-16."""
+    clock = Clock()
+    d = make([group("a", cadence={"min_interval": mi})], clock=clock)
+    since = mi * (1.0 + over)
+    d.visits["a-r"] = [NIGHT - timedelta(seconds=since)]
+    assert by_id(d)["a-r"].terms["cadence"] == pytest.approx(min(1.0, max(0.0, (since - mi) / mi)))
+
+
+def test_a_long_cadence_ramps_over_cadence_ramp():
+    mi = 14 * 86400.0
+    d = make([group("a", cadence={"min_interval": mi})])
+    for after, want in ((3600.0, 1 / 12), (21600.0, 0.5), (43200.0, 1.0), (86400.0, 1.0)):
+        d.visits["a-r"] = [NIGHT - timedelta(seconds=mi + after)]
+        assert by_id(d)["a-r"].terms["cadence"] == pytest.approx(want)
+    d.config = DispatchConfig(cadence_ramp=None)  # before 2026-12-16
+    d.visits["a-r"] = [NIGHT - timedelta(seconds=mi + 21600.0)]
+    assert by_id(d)["a-r"].terms["cadence"] == pytest.approx(21600.0 / mi)
+    with pytest.raises(ValueError, match="cadence_ramp"):
+        DispatchConfig(cadence_ramp=0.0)
+
+
+async def _revisit_days(cadence_ramp: float | None) -> float:
+    """Nights at the same sidereal time (the same placements every night),
+    one visit a night: a 14-day standard at transit against three
+    short-cadence program stars of the same priority, each at full cadence
+    weight. The days between the standard's first two visits."""
+    clock = Clock()
+    groups = [
+        group("std", ha=0.0, cadence={"min_interval": 14 * 86400.0, "max_per_night": 1}),
+        *(group(f"p{i}", ha=-0.5, cadence={"min_interval": 7200.0}) for i in range(3)),
+    ]
+    d = make(
+        groups, clock=clock, config=DispatchConfig(cadence_ramp=cadence_ramp, min_moon_sep=0.0)
+    )
+    for night in range(40):
+        clock.t = NIGHT + timedelta(seconds=night * 86400.0 * sky.SIDEREAL)
+        await run_visit(d)
+        seen = d.visits.get("std-r", [])
+        if len(seen) == 2:
+            return (seen[1] - seen[0]).total_seconds() / 86400.0
+    raise AssertionError(f"the standard was seen {len(seen)} times in 40 nights")
+
+
+async def test_regression_20261216_a_long_min_interval_is_honoured():
+    """A scheduler replay (2026-12-16) of the RV standards: with the cadence
+    term ramping over a whole min_interval after the request came due, a
+    just-due standard lost to short-cadence stars already at full weight,
+    and an 11.6-day setting was realised as 16-21 days. Now the term is
+    full half a day after the request is due."""
+    assert 14.0 <= await _revisit_days(43200.0) <= 15.0
+    assert await _revisit_days(None) > 21.0  # the old ramp
+
+
 # -- score_mode "multiply" (the default; JDE 2026-12-15) ---------------------
 
 

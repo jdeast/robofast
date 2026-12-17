@@ -14,7 +14,14 @@ fresh connection) and sends the command once more, within the command's
 timeout; so does the rehearsal's mount guard for its own requests. Before
 this (night 2026-11-09/10) T2's restarted PWI server answered the
 supervisor's `AtPark` with NotConnected for the rest of the night, and the
-park-before-open check refused every lease: T1 sat idle.
+park-before-open check refused every lease: T1 sat idle. A client kept
+without an owner (the guider's mount and rotator clients, the ADC's
+telescope feed) does the same itself: an `AlpacaDevice` made with
+`reconnect=True` sets `Connected` again on a NotConnected and resends the
+request once. Before this (night 2026-12-16) a deploy restarted T1's and
+T2's PWI servers after their guiders; every guider read and correction
+failed "not connected", the guider ladder did not help, and both
+telescopes were dropped for the night.
 
 ## The ladder
 
@@ -308,7 +315,8 @@ after legacy `imager.recover()` (disconnect and reconnect; quit, then kill
 MaxIm; power-cycle):
 
 - `reconnect`: `POST /reconnect` to the guider service -- it stops
-  guiding, closes the guide camera and opens it again;
+  guiding, closes the guide camera and opens it again, and connects its
+  mount and sky-PA clients again;
 - `restart`: the hook restarts what serves the camera -- for an Alpaca
   guide camera its driver (e.g. the ASCOM Remote server on the
   telescope's PC: the counterpart of legacy's MaxIm restart), or the

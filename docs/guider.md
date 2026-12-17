@@ -599,7 +599,8 @@ built-in `robofast.devices` plug-in. In short:
   `/focus_offset` ("Fiber offsets"), `/gains`, `/roi`,
   `/exposure`, `/locate`, `/calibrate`;
 - `POST /reconnect`: stop guiding if it is, close the guide camera and open
-  it again (state `idle`; 503 if it does not open): the recovery ladder's
+  it again, and connect the mount and sky-PA clients again (state `idle`;
+  503 if the camera does not open): the recovery ladder's
   `reconnect` rung for the `guider` device (docs/recovery.md).
 
 **Telemetry**: state and reason; per frame (ring buffer): centroid, error,

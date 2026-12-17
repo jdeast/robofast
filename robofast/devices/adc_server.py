@@ -353,7 +353,8 @@ class AlpacaTelescopeFeed:
     def __init__(self, address: str, number: int, timeout: float) -> None:
         from robofast.alpaca_client import AlpacaDevice
 
-        self.device = AlpacaDevice(address, "telescope", number)
+        # Connects again after a PWI server restart (robofast.alpaca_client).
+        self.device = AlpacaDevice(address, "telescope", number, reconnect=True)
         self.timeout = timeout
         self._connected = False
         self._state = True

@@ -58,7 +58,8 @@ calibrated) or 503 (a device failed).
   ``max_adu`` (unbinned). A frame on demand while not guiding (the fiber
   hunt's Moon limb, docs/fiber_sweep.md). 409 while guiding or busy.
 * ``POST /reconnect`` -- stop guiding (if it is), close the guide camera and
-  open it again (the recovery ladder's ``reconnect`` rung for the
+  open it again, and connect the mount and sky-PA clients again (the
+  recovery ladder's ``reconnect`` rung for the
   ``guider`` device, docs/recovery.md; legacy ``imager.recover()``'s
   disconnect and reconnect); the state becomes ``idle``. 503 if the camera
   does not open.
@@ -694,8 +695,10 @@ class GuiderService:
             log.error("sky_pa: needs an address and a plate scale; not used")
             return
         live = LiveSkyPA(
-            AlpacaDevice(str(address), "telescope", 0),
-            AlpacaDevice(str(address), "rotator", 0),
+            # Kept all night: connect again after a server restart
+            # (robofast.alpaca_client, "A restarted device server").
+            AlpacaDevice(str(address), "telescope", 0, reconnect=True),
+            AlpacaDevice(str(address), "rotator", 0, reconnect=True),
             rotator_offset=float(sp["rotator_offset"]),
             plate_scale=float(ps),
             device=self.parts.mount.name,
@@ -775,7 +778,11 @@ class GuiderService:
 
     async def reconnect_camera(self) -> None:
         """Stop guiding, close the camera and open it again (``POST
-        /reconnect``); raises :class:`GuiderError` if it does not open."""
+        /reconnect``); raises :class:`GuiderError` if it does not open.
+        The mount and sky-PA clients connect again too (each logs, never
+        raises): their device server may have restarted (night 2026-12-16:
+        the ladder's reconnect reopened only the camera, and every mount
+        read and correction still failed "not connected")."""
         g = self.guider
         if g.running:
             await g.stop("reconnecting the camera")
@@ -790,6 +797,10 @@ class GuiderService:
         except Exception as exc:
             g._set_state("failed", f"camera did not reopen: {exc!r}")
             raise GuiderError(f"camera did not reopen: {type(exc).__name__}: {exc}") from exc
+        if self.parts.mount is not None:
+            await self.parts.mount.open()
+        if self.sky_pa is not None:
+            await self.sky_pa.open()
         g._set_state("idle", "camera reconnected")
         log.warning("guider %s: camera reconnected", self.config.scope)
 

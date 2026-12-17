@@ -10,6 +10,7 @@ import math
 import numpy as np
 import pytest
 
+from robofast.hwgate import SimulatorRegistration
 from robofast.guider.base import (
     ROI,
     Frame,
@@ -559,3 +560,102 @@ async def test_regression_20261211_mount_offset_connects_its_client():
             raise RuntimeError("server down")
 
     await MountOffset(Broken()).open()  # logged, not fatal
+
+
+# -- a restarted mount server (night 2026-12-16) ---------------------------------------
+
+
+class _PWI:
+    """A PWI4 simulator and robofast's PWI server on it. :meth:`restart`
+    forgets every connected client, as a restarted server does (the
+    deploy's restart, without the process: a test's own server)."""
+
+    def __init__(self) -> None:
+        from robofast.devices.pwi_server import PWIServer
+        from robofast.devices.pwi_sim import PWISim
+        from tests.core.test_pwi import config
+
+        self.sim = PWISim(
+            "pwi4", slew_rate=20.0, ready=True, homed=True, report_homed=True, alt=50.0, az=120.0
+        ).start()
+        self.server = PWIServer(config(self.sim.port, "pwi4")).start()
+        self.address = self.server.address
+        # A PWI server on a simulator: the guider's hardware gate may pass it.
+        self.registration = SimulatorRegistration(self.server.server_address[1])
+
+    def restart(self) -> None:
+        with self.server._clients_lock:
+            self.server._clients.clear()
+
+    def stop(self) -> None:
+        self.server.stop()
+        self.registration.close()
+        self.sim.stop()
+
+
+@pytest.fixture
+async def mount_rig(tmp_path):
+    """A guider service whose mount and sky-PA clients talk to a PWI
+    server (tracking, so a mount offset is accepted)."""
+    from robofast.alpaca_client import AlpacaDevice
+    from robofast.guider.service import GuiderService
+    from tests.core.test_guider_loop import _service_config
+
+    pwi = _PWI()
+    tel = AlpacaDevice(pwi.address, "telescope")
+    await tel.connect(timeout=5)
+    await tel.set("Tracking", True, timeout=5)
+    await tel.aclose()
+    cfg = _service_config(
+        tmp_path,
+        mount={"kind": "alpaca", "address": pwi.address, "timeout": 5.0},
+        sky_pa={"rotator_offset": 102.88, "refresh": 3600},
+    )
+    svc = await GuiderService(cfg).start()
+    try:
+        yield svc, pwi
+    finally:
+        await svc.stop()
+        pwi.stop()
+
+
+async def test_regression_20261216_guider_mount_clients_survive_a_pwi_server_restart(
+    mount_rig, caplog
+):
+    # Night 2026-12-16: the 13:00 deploy restarted T1's and T2's PWI servers
+    # after their guiders. Every sky-PA read failed "RightAscension: not
+    # connected" and every mount correction "Action: not connected"; the
+    # guider ladder did not help and both telescopes were dropped.
+    svc, pwi = mount_rig
+    mount = svc.parts.mount
+    assert await svc.sky_pa.calibration() is not None
+    await mount.move_by(1.0, 0.0)
+    pwi.restart()
+    caplog.set_level("WARNING", logger="robofast.alpaca_client")
+    assert await svc.sky_pa.calibration() is not None  # the sky PA reads live
+    await mount.move_by(0.0, 1.0)  # the correction goes through
+    assert mount.sent == [(1.0, 0.0), (0.0, 1.0)]
+    assert any("connecting again" in r.getMessage() for r in caplog.records)
+
+
+async def test_regression_20261216_the_guider_reconnect_rung_reconnects_the_mount(mount_rig):
+    # The ladder's reconnect (POST /reconnect) reopened only the camera.
+    import httpx
+
+    from robofast.alpaca_client import CLIENT_ID
+
+    svc, pwi = mount_rig
+    clients = (svc.parts.mount.driver, svc.sky_pa.telescope, svc.sky_pa.rotator)
+    for dev in clients:
+        dev.reconnect = False  # as before: no reconnect of its own
+    pwi.restart()
+    with pytest.raises(TipTiltError, match="not connected"):
+        await svc.parts.mount.move_by(1.0, 0.0)
+    assert await svc.sky_pa.calibration() is None
+    async with httpx.AsyncClient(base_url=svc.url, trust_env=False, timeout=30) as http:
+        r = await http.post("/reconnect", json={})
+        assert r.status_code == 200, r.text
+    assert pwi.server.connected("telescope", CLIENT_ID)
+    assert pwi.server.connected("rotator", CLIENT_ID)
+    await svc.parts.mount.move_by(1.0, 0.0)
+    assert await svc.sky_pa.calibration() is not None

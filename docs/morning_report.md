@@ -11,6 +11,7 @@ python -m robofast.morning --night n20261109 --data-root /data \
     [--throughput sites/minerva/throughput.example.json] \
     [--site-config /etc/robofast/aqawan1.json] [--log-timezone UTC] \
     [--weather /var/lib/robofast/telemetry] [--weather-config sites/minerva/weather.yaml] \
+    [--raw-dir /Data/kiwispec-raw [--stamp-region 894:995,950:1051] [--stamp-max 36]] \
     [--no-plots]
 ```
 
@@ -91,7 +92,24 @@ says the plots were skipped. `--no-plots` turns them off.
   disabled), enclosure closed; else done or idle. After its sequencer's last
   event a telescope is "unknown": no state is drawn on to the edge.
 
-Both span an hour either side of the Sun below the horizon (from the weather
+- `stamps-<night>.png` (with `--raw-dir`, the spectrograph's raw data,
+  read only): postage stamps of the night's KiwiSpec frames, as legacy's
+  `Plot_fits.py` drew them: 101 x 101 px cutouts (`--stamp-region
+  y0:y1,x0:x1`, 0-based, end exclusive; the default `894:995,950:1051`
+  holds MINERVA's four fiber traces mid-detector, labelled T1-T4), a 5-95 %
+  stretch, each titled by its file and its IMAGETYP and object; test frames
+  (IMAGETYP `test` or "test" in the name) in red. The frames are those the
+  spectrograph's sidecars list (every science frame, the first and last of
+  each calibration kind, at most `--stamp-max`, science evenly sampled);
+  without sidecars, the raw directories' `<night>.*.fits`. A file is looked
+  for in `<raw-dir>/<night>/`, the next day's directory and `<raw-dir>`: the
+  KiwiSpec PC names its directories for the UTC date and its files for the
+  sequencer's night (`n20261216/` holds `n20261215.*`). Only the stamp's rows
+  are read, from SI Image's raw file or the legal FITS robofast makes of it,
+  within a time budget (180 s: the share may hang); a frame not found,
+  unreadable or not read in time is an empty stamp, listed under "Plots".
+
+The weather and timeline plots span an hour either side of the Sun below the horizon (from the weather
 lines), else the data's span, in UTC.
 
 | Section | From |

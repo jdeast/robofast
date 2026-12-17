@@ -48,6 +48,14 @@ A duplicate asks for what is already happening. That the PAC ignores such a
 duplicate is assumed (not yet seen on hardware); the simulator does, and a
 test checks that a duplicated open does not restart the shutter's travel.
 
+The same holds one level up: a background `OPEN_SHUTTER_n` of the open
+sequence that gets no reply at all (a lone PAC timeout) is not a failed open.
+The server reads `STATUS` again (for up to `start_grace`), waits for a
+shutter that started moving, and sends the command again to one that did not,
+at most `open_command_retries` (2) times; only then is it `shutterError`
+(n20261215: one 4 s timeout on Aqawan 1 cost a 30 min reopen backoff). A
+shutter that faults or stops is a failure at once, and closing is untouched.
+
 The one hazard: a slow PAC could execute a duplicate `OPEN_SHUTTER_n` after
 a later close. That is no worse than any other unexpected motion. Once the
 PAC has acknowledged the close (reports a shutter `CLOSING`), the server

@@ -1517,3 +1517,109 @@ async def test_a_close_that_fails_late_is_a_shutter_error(make_rig):
     rig.sim.set_mode("ok")
     assert rig.sim.open()
     await until_status(dome, ERROR, 3)
+
+
+# -- a lone PAC timeout on an open command (n20261215) -------------------------------
+
+
+@pytest.mark.parametrize("taken", [True, False], ids=["reply_lost", "command_lost"])
+async def test_regression_20261215_a_lone_open_timeout_is_retried(make_rig, caplog, taken):
+    """n20261215 02:22 UTC: Aqawan 1's OPEN_SHUTTER_1 (the second shutter,
+    open_order [2, 1]) got no reply within the PAC client's 4 s; the open
+    sequence failed, ShutterStatus read shutterError, and the supervisor
+    closed and held the roof shut for its 30 min backoff on a clear night.
+    Now STATUS is read again: a shutter that took the command (``taken``:
+    the reply was lost) is waited for, one that did not gets the command
+    again. Either way the enclosure opens and never reads shutterError."""
+    rig = make_rig(
+        {"heartbeat_timeout": 30.0},
+        open_order=[2, 1],
+        pac_kw={"command_timeout": 0.5, "max_attempts": 1, "resend_after": 1.0},
+    )
+    dome = rig.dome()
+    await dome.call("Action", "Heartbeat", "")
+    rig.sim.drop_reply("OPEN_SHUTTER_1", 1, execute=taken)
+    await dome.call("OpenShutter")
+    seen: set[int] = set()
+    t0 = time.monotonic()
+    s = None
+    while s != OPEN:
+        assert time.monotonic() - t0 < 10, f"not open: ShutterStatus {s}"
+        await asyncio.sleep(0.02)
+        try:
+            s = await dome.get("ShutterStatus")
+        except DriverException:  # the PAC still busy with the lost exchange
+            continue  # unreadable, which the supervisor tolerates (heartbeat)
+        seen.add(s)
+    assert ERROR not in seen
+    assert rig.sim.open()
+    failed = [r for r in caplog.records if r.getMessage().startswith("open sequence failed")]
+    assert "no complete reply" in caplog.text and not failed
+    # Taken once either way; sent again only when the shutter did not move.
+    assert rig.sim.commands().count("OPEN_SHUTTER_1") == 1
+    assert ("sending OPEN_SHUTTER_1 again" in caplog.text) is (not taken)
+
+
+async def test_open_timeouts_beyond_the_retries_are_a_shutter_error(make_rig, caplog):
+    """A PAC that never takes the open command (every retry times out too)
+    is still a failed open: shutterError, as before (the supervisor closes
+    and backs off). A real fault during the retry is one at once."""
+    rig = make_rig(
+        {"heartbeat_timeout": 30.0},
+        open_order=[2, 1],
+        open_command_retries=1,
+        pac_kw={"command_timeout": 0.5, "max_attempts": 1, "resend_after": 1.0},
+    )
+    dome = rig.dome()
+    await dome.call("Action", "Heartbeat", "")
+    rig.sim.drop_reply("OPEN_SHUTTER_1", 2, execute=False)
+    await dome.call("OpenShutter")
+    await wait_until(
+        lambda: any(r.getMessage().startswith("open sequence failed") for r in caplog.records),
+        10,
+        what="the open failed",
+    )
+    await asyncio.sleep(1.5)  # the last lost exchange ends: STATUS readable again
+    await until_status(dome, ERROR, 3)
+    assert rig.sim.shutter_states() == ("CLOSED", "OPEN")
+    assert rig.sim.commands().count("OPEN_SHUTTER_1") == 0  # both sends lost
+    await dome.call("CloseShutter")
+    await until_status(dome, CLOSED, 5)
+
+
+def test_open_command_retries_config_is_checked():
+    base = {"name": "a", "open_order": [1, 2]}
+    assert AqawanConfig.from_dict(base).open_command_retries == 2
+    assert AqawanConfig.from_dict({**base, "open_command_retries": 0}).open_command_retries == 0
+    for bad in (-1, 1.5, True, "2"):
+        with pytest.raises(ValueError, match="open_command_retries"):
+            AqawanConfig.from_dict({**base, "open_command_retries": bad})
+
+
+async def test_regression_20261215_supervisor_opens_through_a_lone_open_timeout(make_rig):
+    """The supervisor's view of the same night: the open goes through, no
+    lease is revoked for a shutter error, and no reopen backoff is set."""
+    rig = make_rig(
+        {"heartbeat_timeout": 30.0},
+        open_order=[2, 1],
+        pac_kw={"command_timeout": 0.5, "max_attempts": 1, "resend_after": 1.0},
+    )
+    rig.sim.drop_reply("OPEN_SHUTTER_1", 1, execute=False)
+    s = start_supervisor(rig)
+    try:
+        lease = await asyncio.wait_for(s.sup.request_open("tester"), 10)
+
+        async def renew() -> None:
+            while True:
+                lease.renew()
+                await asyncio.sleep(0.2)
+
+        renewer = asyncio.create_task(renew())
+        await asyncio.wait_for(lease.wait_open(), 15)
+        renewer.cancel()
+        assert rig.sim.open() and not lease.revoked.is_set()
+        assert not any("shutter in error" in a for a in s.sup.alarms), s.sup.alarms
+        assert rig.sim.commands().count("OPEN_SHUTTER_1") == 1  # the re-send
+        lease.release()
+    finally:
+        await s.stop()

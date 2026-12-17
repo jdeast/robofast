@@ -70,6 +70,7 @@
   "w_setting": 1.0,
   "w_airmass": 1.0,
   "w_cadence": 1.0,
+  "cadence_ramp": 43200,
   "setting_horizon": 7200,
   "idle_poll": 60,
   "too_poll": 10

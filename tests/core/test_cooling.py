@@ -262,6 +262,11 @@ async def test_a_cooler_found_off_is_turned_back_on_rate_limited(make_rig):
     await wait_until(lambda: rig.cam.cooler_switched_on == on + 1, timeout=10)
     unit = rig.sequencer.units["t1"]
     assert "t1 camera: cooler found off; turning it back on" in unit.alarms
+    # Let that check finish (an exposure starts) before switching it off
+    # again: off between its apply() and its CCDTemperature read, the CCD
+    # heads for ambient and the check waits out settle_timeout (CI 3.14, 12-17).
+    m = rig.cam.exposures_started
+    await wait_until(lambda: rig.cam.exposures_started > m, timeout=10)
     # Off again at once: not switched on again within restart_interval.
     rig.cam.CoolerOn = False
     await wait_until(lambda: rig.timeline.events("cooler_off"), timeout=10)

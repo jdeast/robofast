@@ -814,6 +814,91 @@ async def test_regression_20261215_an_unparked_telescope_does_not_deadlock_the_l
     assert not rig.sequencer.needs_operator
 
 
+async def test_regression_20261215_a_disconnected_unparked_mount_gets_its_ladder(make_rig):
+    """n20261215 (Aqawan 2, T4 alone): PWI2 lost the mount (``PWI is not
+    connected to the mount``) with the telescope unparked, the roof closed.
+    The cleanup's park failed, the one park while waiting for a lease failed,
+    and the supervisor granted no lease while T4 was not parked: the
+    sequencer logged ``lease_waiting`` for ~10 h. No rung of T4's ladder
+    ever ran -- the ladder ran only in a generation, a generation needs a
+    lease, a lease needs T4 parked, and parking needed the ladder.
+
+    Here, at the shipped timings, with ``park_before_close`` and T4's ladder
+    (reconnect, restart, home, powercycle): right after the startup cleanup
+    the mount is left unparked and PWI disconnected from it. The park while
+    waiting fails, the ladder runs outside any lease (its reconnect rung's
+    MountConnect and MotorsEnable bring the mount back; no PWI restart, no
+    power cycle), the telescope is parked, the lease is granted after the
+    reopen hold and the night is observed. Without the ladder while waiting
+    no lease is ever granted."""
+    plan = make(
+        [
+            group(
+                "a", telescopes=["t1"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+        ]
+    )  # fmt: skip
+    rig = make_rig(
+        safety={**SHIPPED_SAFETY, "park_before_close": True},
+        seq=SHIPPED_SEQ,
+        command_timeout=5.0,
+        telescopes=1,
+        plan=plan,
+    )
+    rig.dome._travel = TRAVEL
+    tel, cam = rig.tels[0], rig.cams[0]
+    tel._slew_time, tel._park_time = 30.0, 40.0
+    tel.pwi = FakePWI(model_time=12.0)
+    restarts: list[float] = []
+
+    async def hook(h: dict, timeout: float) -> str:
+        restarts.append(time.monotonic())
+        return "ok"
+
+    _CYCLES.clear()
+    unit = rig.sequencer.units["t1"]
+    unit.recovery = RecoveryLadder.from_config(
+        "t1",
+        {
+            "telescope": {
+                "steps": ["reconnect", "restart", "home", "powercycle"],
+                "restart": {"command": ["pwi", "restart"]},
+                "powercycle": {"pdu": "127.0.0.1:1", "switch": 1},
+                "requires_parked": True,
+            }
+        },
+        pdu=_NoCycle,
+        hook=hook,
+    )
+    tl = rig.timeline
+    serve = asyncio.create_task(plan.serve())
+    await rig.start()
+    t0 = time.monotonic()
+    try:
+        async with asyncio.timeout(600.0):
+            while not tl.events("startup_cleanup_done", "seq"):
+                await asyncio.sleep(1.0)
+        assert not tl.events("lease_granted")
+        tel.Unpark()
+        tel.pwi.model.disconnect()  # PWI2 lost the mount
+        await asyncio.sleep(4 * 3600.0)
+    finally:
+        serve.cancel()
+    waits = [e.detail for e in tl.events("park_while_waiting", "seq")]
+    assert waits[0]["parked"] is False and "not connected" in (waits[0]["error"] or "")
+    assert waits[-1]["parked"] is True and waits[-1].get("after") == "recovery", waits
+    steps = [(e.detail["step"], e.detail["ok"]) for e in tl.events("recovery_step", "seq")]
+    assert steps == [("reconnect", True)], steps
+    assert restarts == [] and _CYCLES == []
+    granted = tl.events("lease_granted")
+    assert granted, "no lease granted: the disconnected mount deadlocked the night"
+    late = granted[0].t - t0 - SHIPPED_SAFETY["reopen_hold"]
+    assert late < SequencerConfig().lease_wait_recheck + 2 * 40.0 + 120.0, f"{late:.0f} s late"
+    assert rig.dome.opens > 0 and cam.exposures_started > 5
+    assert not unit.gave_up and tel.pwi.model.connected
+
+
 #: What test_a_mount_drive_fault_mid_night's PDU was asked to do.
 _CYCLES: list[str] = []
 

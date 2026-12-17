@@ -378,7 +378,7 @@ by hand, from the **Manual control** section (operators only):
 | `expose` | `exptime` (s), `count` (1 to 50), `light` (default true), `object` | saved like every frame (`docs/data.md`), object `manual` unless named |
 | `guide_start`, `guide_stop` | | the telescope's guider at the mount's declination |
 | `abort` | | stop what it is doing now (the exposure and the slew aborted, as for a `now` preemption); the session goes on |
-| `release` (reason) | | back to robotic: the session ends and the telescope asks its plan |
+| `release` (reason) | | back to robotic: the session ends and the telescope asks its plan; a mount left faulted (PWI not connected to it, an axis disabled) is the telescope's error at once, so its recovery ladder runs (n20261215) |
 
 **The owner and grant model holds.** The console still never touches a
 device: each command goes through `operator_control` to the sequencer,

@@ -157,6 +157,17 @@ Night 2026-12-14/15: a telescope homed by hand (left at home, not parked)
 kept the roof closed for 28 min of dark time, the sequencer logging
 ``lease_waiting``, until a person parked it.
 
+A telescope that cannot be parked there (its park fails: PWI not connected
+to the mount, a drive fault) gets its telescope recovery ladder at once,
+with grants of its own and the enclosure closed -- the rungs and guards it
+has in a generation (docs/recovery.md) -- and is parked again after a rung
+that worked; while it is still not parked the next recheck tries again (the
+ladder climbs), and an exhausted ladder is escalated as in a generation (an
+agent, else the telescope gives up). Without it no ladder could ever run:
+the ladder runs in a generation, a generation needs a lease, and no lease
+is granted until the telescope is parked (n20261215: T4's PWI2 lost the
+mount, its one park while waiting failed, and the enclosure waited ~10 h).
+
 Dark frames that a plan hands out during an open generation are taken
 there (the enclosure is open for another telescope's light work anyway).
 
@@ -663,6 +674,13 @@ class ObservationFailed(Exception):
 class LampOff(DeviceError):
     """The lamp of a lamp observation went off before its frames were taken
     (its switch's max-on limit, or switched off by hand)."""
+
+
+class MountNotUsable(Exception):
+    """A telescope's mount found not usable (PWI not connected to it, an
+    axis disabled) outside an observation's own commands: after an
+    operator's manual control ends (docs/console.md, "Manual control"). Its
+    message names the telescope's device, so its recovery ladder runs."""
 
 
 class ManualRefused(Exception):
@@ -2884,6 +2902,88 @@ class Sequencer:
                 error=error,
                 level="warning" if error is None else "error",
             )
+            if not parked and await self._recover_unparked(u, error or "the park did not end"):
+                tried.discard(u.name)  # still not parked: again at the next recheck
+
+    async def _recover_unparked(self, unit: TelescopeUnit, error: str) -> bool:
+        """A telescope that cannot be parked while a lease request waits
+        (module doc, "The closed phase"): the supervisor grants no lease
+        until it is, and a generation (where the ladder otherwise runs)
+        needs a lease. So its telescope recovery ladder runs here, with
+        grants of its own and the enclosure closed -- the same rungs and
+        guards as in a generation -- then it is parked again
+        (n20261215: T4's PWI2 lost the mount, the park failed once, and the
+        enclosure waited ~10 h for a lease that could never come).
+
+        True: the ladder ran and it is still not parked (try again at the
+        next recheck: the ladder climbs, and is exhausted in the end).
+        False: parked, no ladder, or exhausted (escalated: an agent at work,
+        or the telescope gives up for the night)."""
+        ladder = unit.recovery
+        if ladder is None or "telescope" not in ladder.policies:
+            return False
+        holder = f"{self.name}/unparked-recovery:{unit.name}"
+        tel, cam = unit.telescope.grant(holder), unit.camera.grant(holder)
+        self._event(
+            "recovery_start",
+            gen=None,
+            telescope=unit.name,
+            device="telescope",
+            why=f"not parked while waiting for a lease: {error[:200]}",
+        )
+
+        async def others(device: str, member: str) -> Any:
+            return await cam.get(member) if device == "camera" else None
+
+        try:
+            result = await ladder.recover(
+                "telescope",
+                reconnect=lambda: unit.telescope.reconnect("recovery"),
+                probe=lambda member: tel.get(member),
+                others=others,
+                call=lambda member, *args: tel.call(member, *args),
+            )
+        except GrantRevoked:
+            return False
+        finally:
+            tel.revoke("unparked recovery done")
+            cam.revoke("unparked recovery done")
+        self._event(
+            "recovery_done",
+            gen=None,
+            telescope=unit.name,
+            device="telescope",
+            recovered=result.recovered,
+            tried=[f"{r}: {o}" for r, o in result.tried],
+        )
+        if result.recovered:
+            parked, _, perr = await self._park_outside(unit, f"park-after-recovery:{unit.name}")
+            if perr is not None:
+                log.error("%s: %s: park after its recovery: %s", self.name, unit.name, perr)
+            self._event(
+                "park_while_waiting",
+                telescope=unit.name,
+                parked=parked,
+                error=perr,
+                after="recovery",
+                level="info" if parked else "error",
+            )
+            return not parked
+        why = self._escalate(unit, result, error)
+        if why is None:
+            return False  # an agent is at work: out of the plan meanwhile
+        unit.gave_up = True
+        self._event(
+            "giving_up",
+            telescope=unit.name,
+            errors=unit.consecutive_errors,
+            reason=(
+                "recovery ladder exhausted (telescope, not parked while waiting"
+                f" for a lease); {why}"
+            ),
+            level="critical",
+        )
+        return False
 
     async def _operator_park(self, state: _Generation, unit: TelescopeUnit, tel: Grant) -> None:
         """Park this one telescope now (:meth:`request_park`): its guider is
@@ -3164,7 +3264,13 @@ class Sequencer:
         cfg = self.config
         ladder = unit.recovery
         if ladder is None or "camera" not in ladder.policies:
-            self._disable_camera(unit, f"{_fault_text(error)}; no camera recovery ladder")
+            skipped = None if ladder is None else ladder.skipped.get("camera")
+            why = (
+                "no camera recovery ladder configured"
+                if skipped is None
+                else f"camera recovery ladder skipped in the config ({skipped})"
+            )
+            self._disable_camera(unit, f"{_fault_text(error)}; {why}")
             return
         result = await self._recover_device(state, unit, tel, cam, error, kind="camera")
         # None: fenced mid-ladder (the generation is ending); counted as any
@@ -5098,7 +5204,7 @@ class Sequencer:
                 cmd = await session.next()
                 if cmd is None:
                     released = True
-                    return
+                    break
                 op = cmd.get("op")
                 try:
                     detail = await self._manual_command(state, unit, mtel, mcam, cmd, taken)
@@ -5144,6 +5250,27 @@ class Sequencer:
                 if g in state.extra_grants:
                     state.extra_grants.remove(g)
             self._event("manual_end", gen=state.gen, telescope=unit.name, why=why)
+        await self._mount_after_manual(unit, tel)
+
+    async def _mount_after_manual(self, unit: TelescopeUnit, tel: Grant) -> None:
+        """An operator released ``unit`` back to robotic control
+        (docs/console.md, "Manual control"): a mount they left faulted (PWI not
+        connected to it, an axis disabled) is this telescope's error now,
+        so its recovery ladder runs at once (n20261215: T4's PWI2 lost the
+        mount in a manual session, the operator released it for the ladder,
+        and no rung ever ran). A telescope with no telescope ladder, or not
+        a PWI server, is not checked."""
+        ladder = unit.recovery
+        if ladder is None or "telescope" not in ladder.policies:
+            return
+        try:
+            why = await ladder.mount_fault(
+                lambda member: tel.get(member), lambda member, *args: tel.call(member, *args)
+            )
+        except DeviceError as exc:
+            why = f"Status unreadable: {exc}"
+        if why is not None:
+            raise MountNotUsable(f"{unit.telescope.name}.Status after manual control: {why}")
 
     async def _manual_command(
         self,

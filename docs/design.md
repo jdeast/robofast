@@ -587,14 +587,24 @@ may be wrong about the 60-inch's focus.
   ```
   setting = w_setting * max(0, 1 - t_left / setting_horizon)
   ratio   = min(1, airmass_at_transit / airmass_now)
-  cadence = w_cadence * min(1, max(0, (t_since_last - min_interval) / min_interval))
+  cadence = w_cadence * min(1, max(0, (t_since_last - min_interval) / ramp))
+  ramp    = min(min_interval, cadence_ramp)
   ```
 
   `t_left` is the time until the target is lost (below its altitude limit,
   past its hour-angle limit, its window's end, or a ToO's deadline);
   `ratio` is 1 at the target's best altitude of the night; a standing
   request never observed gets the full cadence term, a request with no
-  cadence none. Weights default to 1 and `setting_horizon` to 2 h.
+  cadence none. The cadence term is full `ramp` after the request comes
+  due: at most `cadence_ramp` (12 h), so a standard with a 14-day
+  `min_interval` is at full weight half a day after it is due. Before
+  2026-12-16 the ramp was the whole `min_interval`: a just-due standard
+  lost to 2-3 h program stars already at full weight for up to another
+  `min_interval`, and a replay of the RV standards realised an 11.6-day
+  setting as 16-21 days. Intervals up to `cadence_ramp` ramp over
+  `min_interval` as before; a plan record written before `cadence_ramp`
+  existed replays with `ramp = min_interval`. Weights default to 1 and
+  `setting_horizon` to 2 h.
   `score_mode` says how the priority (`ipp_value`) combines with them.
   **`multiply`** (the default since 2026-12-15, like legacy MINERVA's
   `calc_weight_multi`, `(HA gaussians + cadence + history) * priority`):
@@ -1180,6 +1190,7 @@ support is often worse. So:
 | `min_moon_sep` | 10° | Moon separation limit (legacy MINMOONSEP) |
 | `score_mode` | `multiply` | how the dispatch score combines priority with the time terms: `multiply` (priority x f) or `add` (section 3.7) |
 | `w_setting`, `w_airmass`, `w_cadence` | 1, 1, 1 | dispatch score weights (section 3.7); `w_airmass` is used only by `add` |
+| `cadence_ramp` | 12 h | the cadence term reaches full weight this long after a standing request comes due (or after `min_interval`, if shorter); null: after `min_interval` (before 2026-12-16; section 3.7) |
 | `airmass_power` | 2 | `multiply`: placement = (airmass at transit / airmass now) to this power (section 3.7) |
 | `setting_horizon` | 2 h | a target lost within this gets a setting bonus |
 | `idle_poll` | 60 s | with nothing observable, ask again this often |

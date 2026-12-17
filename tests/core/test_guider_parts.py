@@ -10,7 +10,6 @@ import math
 import numpy as np
 import pytest
 
-from robofast.hwgate import SimulatorRegistration
 from robofast.guider.base import (
     ROI,
     Frame,
@@ -59,6 +58,7 @@ from robofast.guider.tiptilt import (
     alpaca_telescope,
     open_pi_gcs,
 )
+from robofast.hwgate import SimulatorRegistration
 from robofast.sites.flwo60.guider_calibration import from_tres_legacy
 from robofast.sites.minerva.guider_calibration import from_sx_legacy
 from robofast.testing.alpaca_server import FakeAlpacaServer

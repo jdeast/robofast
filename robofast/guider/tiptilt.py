@@ -712,8 +712,9 @@ class MountOffset(_Tally):
 
 def alpaca_telescope(address: str, number: int = 0, *, allow_hardware: bool = False) -> Any:
     """An Alpaca telescope driver for :class:`MountOffset` (non-loopback:
-    gated)."""
+    gated). It connects again after a server restart
+    (:mod:`robofast.alpaca_client`, "A restarted device server")."""
     from robofast.alpaca_client import AlpacaDevice
 
     check_address(address, "Alpaca telescope", allowed=allow_hardware)
-    return AlpacaDevice(address, "telescope", number)
+    return AlpacaDevice(address, "telescope", number, reconnect=True)

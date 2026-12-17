@@ -335,3 +335,68 @@ async def test_regression_20261211_a_closed_device_reopens():
     assert await dev.get("Connected", timeout=1) is True
     await dev.aclose()
     assert await dev.get("Connected", timeout=1) is True
+
+
+class RestartingServer(Recorder):
+    """A server that tracks ``Connected`` (as robofast's own do) and can be
+    restarted: it then answers NotConnected until connected again."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.connected = False
+        self.reply = self._reply
+
+    def restart(self) -> None:
+        self.connected = False
+
+    def _reply(self, req: httpx.Request) -> httpx.Response:
+        member = req.url.path.rsplit("/", 1)[-1]
+        error, value = 0, None
+        if member == "connected":
+            if req.method == "PUT":
+                self.connected = self.params()["Connected"] == "True"
+            else:
+                value = self.connected
+        elif not self.connected:
+            error = 0x407
+        else:
+            value = 12.5
+        body = {"Value": value, "ErrorNumber": error, "ErrorMessage": "not connected"}
+        return httpx.Response(200, json=body if error else {**body, "ErrorMessage": ""})
+
+
+async def test_regression_20261216_a_kept_client_connects_again_after_a_server_restart(caplog):
+    # Night 2026-12-16: the deploy restarted T1's and T2's PWI servers after
+    # their guiders; the guiders' mount clients got NotConnected for every
+    # read and correction until the guider services were restarted by hand.
+    srv = RestartingServer()
+    dev = AlpacaDevice("sim:1234", "telescope", transport=httpx.MockTransport(srv), reconnect=True)
+    with pytest.raises(ac.NotConnectedException):  # never connected: not connected for it
+        await dev.get("RightAscension", timeout=1)
+    await dev.connect(timeout=1)
+    assert await dev.get("RightAscension", timeout=1) == 12.5
+    srv.restart()
+    caplog.set_level("WARNING", logger="robofast.alpaca_client")
+    assert await dev.get("RightAscension", timeout=1) == 12.5
+    assert any("connecting again" in r.getMessage() for r in caplog.records)
+    srv.restart()
+    await dev.call("Action", "Offset", '{"east": 1}', timeout=1)  # a PUT too
+    puts = [r for r in srv.requests if r.method == "PUT"]
+    names = [r.url.path.rsplit("/", 1)[-1] for r in puts]
+    assert names == ["connected", "connected", "action", "connected", "action"]
+    # Connected itself is never resent; disconnecting ends the reconnects.
+    await dev.set("Connected", False, timeout=1)
+    with pytest.raises(ac.NotConnectedException):
+        await dev.get("RightAscension", timeout=1)
+
+
+async def test_without_reconnect_a_not_connected_is_raised():
+    # DeviceOwner handles NotConnected itself (it must run its on_connect
+    # hook): a plain client only raises.
+    srv = RestartingServer()
+    dev = AlpacaDevice("sim:1234", "telescope", transport=httpx.MockTransport(srv))
+    await dev.connect(timeout=1)
+    srv.restart()
+    with pytest.raises(ac.NotConnectedException):
+        await dev.get("RightAscension", timeout=1)
+    assert not srv.connected

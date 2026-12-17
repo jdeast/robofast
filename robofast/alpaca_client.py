@@ -43,11 +43,28 @@ read into one preallocated buffer when its length is known, and the pixels
 are a zero-copy view of it (:mod:`robofast.imagebytes`). The caller's
 timeout bounds the whole transfer, so size it by the image
 (:func:`robofast.imaging.download_timeout`).
+
+A restarted device server
+-------------------------
+A device server starts with ``Connected`` false, and robofast's own servers
+(``pwi_server`` among them) track ``Connected`` per ClientID, so after a
+server restart a client that connected before it gets NotConnected (0x407)
+for every request. :class:`~robofast.owner.DeviceOwner` handles that itself
+(it connects again, runs its ``on_connect`` hook and resends). A client
+used without an owner and kept for hours (the guider's mount and rotator
+clients, the ADC's telescope feed) is made with ``reconnect=True``: once
+it has connected (:meth:`AlpacaDevice.connect`, or ``Connected`` set
+true), a NotConnected answer to any other request is logged, ``Connected``
+is set true again and the request is sent once more. Night 2026-12-16: the
+13:00 deploy restarted T1's and T2's PWI servers after their guiders; every
+guider read and correction failed "not connected" until the guider
+services were restarted by hand, and both telescopes were dropped.
 """
 
 from __future__ import annotations
 
 import itertools
+import logging
 import random
 from typing import Any
 
@@ -60,6 +77,8 @@ from robofast.owner import DeviceError, DeviceTimeout
 #: One ClientID per process, as the spec suggests (a random 1..65535).
 CLIENT_ID = random.randint(1, 65535)
 _UINT32_MAX = 2**32 - 1
+
+log = logging.getLogger(__name__)
 
 
 # -- errors -------------------------------------------------------------------
@@ -236,8 +255,13 @@ class AlpacaDevice:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         imagebytes: bool = True,
+        reconnect: bool = False,
     ) -> None:
         self.device_type = device_type.lower()
+        #: Connect again on NotConnected (module doc, "A restarted device
+        #: server"); only once this client has connected.
+        self.reconnect = reconnect
+        self._connected = False
         #: Ask cameras for the ImageBytes transfer (module doc).
         self.imagebytes = imagebytes
         self.number = number
@@ -269,6 +293,20 @@ class AlpacaDevice:
         return n
 
     async def _request(self, verb: str, member: str, params: dict[str, Any], timeout: float) -> Any:
+        try:
+            value = await self._send(verb, member, params, timeout)
+        except NotConnectedException as exc:
+            if not (self.reconnect and self._connected) or member.lower() == "connected":
+                raise
+            # A restarted device server (module doc): connect again, send once more.
+            log.warning("%s: %s; connecting again and resending %s", self.label, exc, member)
+            await self._send("PUT", "Connected", {"Connected": True}, timeout)
+            value = await self._send(verb, member, params, timeout)
+        if verb == "PUT" and member.lower() == "connected":
+            self._connected = params.get("Connected") is True
+        return value
+
+    async def _send(self, verb: str, member: str, params: dict[str, Any], timeout: float) -> Any:
         args = {"ClientID": CLIENT_ID, "ClientTransactionID": self._next_ctid()}
         args.update({k: _encode(v) for k, v in params.items()})
         what = f"{self.label} {verb} {member}"
@@ -356,6 +394,7 @@ class AlpacaDevice:
         """Make sure the device is connected (``Connected`` = True)."""
         if not await self.get("Connected", timeout=timeout):
             await self.set("Connected", True, timeout=timeout)
+        self._connected = True
 
     async def aclose(self) -> None:
         await self._http.aclose()

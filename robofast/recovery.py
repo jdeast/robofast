@@ -94,9 +94,14 @@ fails the rung at once, so ``home`` comes next), and no ``clock_error``
 (``step_timeout``; ``home``: ``home_timeout``) and alarmed (the sequencer's
 :meth:`alarm`). A rung that
 worked is remembered: if the same device fails again within
-``escalate_window`` the ladder starts one rung higher, and once every rung
-has been tried and it still fails, the telescope **gives up for the night**.
-A quiet ``escalate_window`` resets it.
+``escalate_window`` the ladder starts one rung higher (that rung did not
+hold), but never past the top rung: a repeat fault after the top rung
+worked, or after a climb that failed, runs the top rung again. The ladder
+is **exhausted** only when a rung ran in this climb and every rung from
+there up failed or was refused by its guards (the power-cycle guards are
+the brake on a device that keeps failing). A quiet ``escalate_window`` resets it. What an
+exhausted ladder means for the telescope is the sequencer's
+(docs/recovery.md, "When recovery fails").
 
 Power cycling is guarded: only outlets the policy names (and the PDU
 server marks ``cycle``: never the enclosure controller, the weather
@@ -399,7 +404,7 @@ class RecoveryResult:
     #: The rungs tried and how each went.
     tried: list[tuple[str, str]]
     recovered: bool
-    #: Every rung has been used up: give up for the night.
+    #: A rung ran in this climb and every rung from there up failed.
     exhausted: bool
 
 
@@ -495,7 +500,8 @@ class RecoveryLadder:
         # patches it: robofast/testing/virtual_time.py).
         self.clock = clock or (lambda: time.monotonic())
         self.sleep = sleep
-        #: Next rung per device, when it last failed, power cycles tonight.
+        #: Next rung per device (clamped to the top rung), when it last
+        #: failed, power cycles tonight.
         self.level: dict[str, int] = {}
         self.last_failure: dict[str, float] = {}
         self.cycles: dict[str, list[float]] = {}
@@ -636,7 +642,15 @@ class RecoveryLadder:
         if now - self.last_failure.get(kind, -1e18) > pol.escalate_window:
             self.level[kind] = 0
         self.last_failure[kind] = now
-        start = self.level.get(kind, 0)
+        # A repeat fault within escalate_window starts one rung above the
+        # last that worked (it did not hold), but never past the top rung: a
+        # repeat fault after the top rung worked (or after a climb that
+        # failed) runs the top rung again, its own guards (min_interval,
+        # max_powercycles, max_failed_powercycles) the brake. So the ladder
+        # is exhausted only by a rung that ran in this climb (MINERVA T4
+        # 2026-12-18, the guiders 2026-12-17: a fault soon after a power
+        # cycle that worked was "exhausted" with no rung tried).
+        start = min(self.level.get(kind, 0), len(pol.steps) - 1)
         tried: list[tuple[str, str]] = []
         who = f"{self.telescope} {kind}"
         for i in range(start, len(pol.steps)):

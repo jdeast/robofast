@@ -311,7 +311,7 @@ async def test_port_action_refused_by_the_mount_is_an_error(make_rig):
     plan = StaticPlan([{"name": "x", "port": "9", "exptime": 0.1, "count": 1}], ["t1"])
     rig = make_rig(plan=plan, port_action="SelectPort", seq=dict(max_consecutive_errors=1))
     await rig.start()
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 10)
+    await rig.until_over(10)
     assert "no port '9'" in _events(rig, "telescope_error")[0].detail["error"]
     assert rig.cams[0].exposures_started == 0
 

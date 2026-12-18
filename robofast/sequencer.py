@@ -67,7 +67,8 @@ in. docs/recovery.md, "When recovery fails", is the full rule; in short:
   **rejoins** (``rejoined``); fail: its ladder again, at most every
   ``sit_out_recheck`` s, within the ladder's guards.
 * The same error (:func:`~robofast.escalation.fault_signature`)
-  ``max_consecutive_errors`` times in a row: an incident (``repeat``),
+  ``max_consecutive_errors`` times in a row (a guider error its ladder
+  recovered never makes the last: clouds): an incident (``repeat``),
   the agent if allowed, a summary for a person; it sits out with
   ``readmit_required``: no automatic check, only the agent's retry
   (verified) or an operator's :meth:`Sequencer.readmit` (the console's
@@ -3506,8 +3507,14 @@ class Sequencer:
         result = await self._recover_device(state, unit, tel, cam, error)
         # Counted whether or not the ladder brought the device back: a fault
         # that a rung "fixes" without fixing comes back, and the third time
-        # in a row it escalates (JDE 2026-12-18).
+        # in a row it escalates (JDE 2026-12-18). Except the guider's: clouds
+        # look like a guider that stops guiding, the guider ladder brings it
+        # back each time, and nobody can let a telescope back in from under
+        # clouds (fault nights, I16), so a guider error the ladder recovered
+        # never makes the third.
         same = self._count_error(unit, error)
+        if result is not None and result.recovered and result.device == "guider":
+            same = unit.same_errors = min(same, cfg.max_consecutive_errors - 1)
         repeat = same >= cfg.max_consecutive_errors
         if result is not None and result.exhausted:
             # The ladder's last step: escalate; the telescope sits out (module

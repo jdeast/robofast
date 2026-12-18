@@ -179,7 +179,8 @@ status:
 
 * 0 -- stopped by a signal, or the plan is done;
 * 2 -- bad command line or config;
-* 3 -- needs an operator: quarantined, or a telescope gave up for the night.
+* 3 -- needs an operator: quarantined, or a telescope still sits out (or
+  gave up) when the run ends.
   The process manager must not restart it (``RestartPreventExitStatus`` in
   ``deploy/robofast-sequencer@.service``).
 """

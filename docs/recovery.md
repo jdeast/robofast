@@ -182,8 +182,8 @@ always told. A telescope that is not brought back **sits out** (below,
 (...); escalation: ..."): the other telescopes observe on, and robofast
 checks it again at the next observation and lets it back in when the
 check passes. A recovered device gets another try; the same error three
-times in a row, recovered or not, escalates and the telescope sits out
-until let back in.
+times in a row, recovered or not (except the guider's, below), escalates
+and the telescope sits out until let back in.
 
 Power cycling is guarded: at most `max_powercycles` (1) a night per device
 (`null`: no nightly cap) and one per `min_interval` (1800 s) between ladder
@@ -481,9 +481,17 @@ time, or with no ladder for that device) and escalates: the agent, if one
 is configured and its limits allow, and always one summary for a person
 (the incident's `repeat` is true). The telescope then sits out **until let
 back in**, and there is no automatic check: this is a fault that a rung
-"fixes" without fixing (a guider that reconnects fine and still cannot
-acquire), and robofast's own check would let it straight back. It is let
-back in by:
+"fixes" without fixing (a mount that answers again after a power cycle and
+freezes again), and robofast's own check would let it straight back.
+
+The one exception is a **guider error that its ladder recovered**: it
+never makes the third. Clouds look like a guider that stops guiding
+("not guiding after 60 s"), the guider ladder brings it back each time,
+and nobody could let the telescope back in from under clouds (the fault
+nights' invariant I16: clouds never put a telescope out). A guider error
+the ladder could not recover counts as any other.
+
+It is let back in by:
 
 1. the agent's **retry** (it exits 0) and robofast's own check of the
    device passing; or

@@ -4,6 +4,7 @@ park; a guider failure is that telescope's ordinary error."""
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from robofast.guider.base import AcquisitionFailed, GuiderError

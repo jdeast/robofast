@@ -188,7 +188,7 @@ async def test_s4_camera_dies_on_its_own_backoff_then_give_up(make_rig):
     assert tl.events("observe_finished")[0].detail["outcome"] == "error"
     assert not tl.events("cancel_requested")  # nobody had to cancel it
     assert rig.sequencer.cleanups[0].parked
-    await wait_until(lambda: rig.sequencer.gave_up, 5, what="giving up")
+    await wait_until(lambda: rig.sequencer.units["t1"].sitting_out, 5, what="sitting out")
     assert len(tl.events("observe_start")) == 2  # one retry after the backoff
     gap = tl.events("observe_start")[1].t - tl.events("lease_released")[0].t
     assert gap >= 0.5

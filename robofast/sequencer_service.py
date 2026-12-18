@@ -710,7 +710,8 @@ TIMELINE_IN_SNAPSHOT = 100
 
 def snapshot(seq: Sequencer, interval: float = 5.0) -> dict[str, Any]:
     """The sequencer's state for status pages: per telescope ``state``
-    (``observing``, ``idle``, ``backoff``, ``escalated``, ``gave_up``, ``finished`` or
+    (``observing``, ``idle``, ``backoff``, ``escalated``, ``sitting_out``, ``gave_up``,
+    ``finished`` or
     ``waiting`` -- for the enclosure to open), whether it is exposing, and
     what it is observing (from a plan with ``current()``, the dispatch
     scheduler). Stamped with the time and a ``max_age`` (design.md 3.8)."""
@@ -729,6 +730,8 @@ def snapshot(seq: Sequencer, interval: float = 5.0) -> dict[str, Any]:
             state = "escalated"  # an agent is at work on it (docs/recovery.md)
         elif u.finished:
             state = "finished"
+        elif u.sitting_out is not None:
+            state = "sitting_out"  # out until its check passes or it is readmitted
         elif u.retry_at > now:
             state = "backoff"
         elif u.idle:
@@ -742,6 +745,11 @@ def snapshot(seq: Sequencer, interval: float = 5.0) -> dict[str, Any]:
             "spectrum": u.spectrum,
             "exposing": u.exposing,
             "consecutive_errors": u.consecutive_errors,
+            # Why it sits out (None: it does not), and whether only an
+            # agent's retry or an operator's readmit lets it back
+            # (docs/recovery.md, "When recovery fails").
+            "sitting_out": u.sitting_out,
+            "readmit_required": u.readmit_required,
             "current": current.get(name),
             "park_requested": u.park_requested,
             # Why its camera is disabled for the night (None: it is not).
@@ -903,10 +911,12 @@ def main(argv: list[str] | None = None) -> None:
     )
     if seq.needs_operator:
         log.critical(
-            "%s: needs an operator (quarantined=%s, gave up: %s, camera disabled: %s)",
+            "%s: needs an operator (quarantined=%s, gave up: %s, sitting out: %s,"
+            " camera disabled: %s)",
             seq.name,
             seq.quarantined,
             [u.name for u in seq.units.values() if u.gave_up],
+            [u.name for u in seq.units.values() if u.sitting_out is not None],
             [u.name for u in seq.units.values() if u.camera_disabled is not None],
         )
         sys.exit(NEEDS_OPERATOR)

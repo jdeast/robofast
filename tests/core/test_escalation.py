@@ -1,6 +1,6 @@
 """The recovery ladder's last step (robofast/escalation.py, docs/recovery.md,
 "Escalation"): an agent hook that fixes the device (it rejoins) or fails or
-hangs (dropped for the night, the others observe on), no agent configured,
+hangs (it sits out, the others observe on), no agent configured,
 the rate limits, robofast's own check after the agent, the one summary per
 incident through the status snapshot and the console's alarms -- with fake
 devices and small Python agents run as real subprocesses."""
@@ -19,7 +19,7 @@ import pytest
 from robofast.console.aggregate import Aggregator
 from robofast.escalation import EscalationPolicy, Incident, fault_signature, run_agent
 from robofast.owner import DeviceOwner
-from robofast.recovery import DevicePolicy, RecoveryLadder, RecoveryResult
+from robofast.recovery import DevicePolicy, RecoveryLadder
 from robofast.sequencer_service import snapshot
 from robofast.testing.checks import wait_until
 from robofast.testing.fakes import FakeCamera, FakeDeviceError
@@ -108,8 +108,8 @@ async def test_an_agent_that_fixes_it_the_telescope_rejoins(make_rig, tmp_path):
     # It rejoins the night.
     n = cam.exposures_started
     await wait_until(lambda: cam.exposures_started > n + 2, timeout=20)
-    assert not unit.gave_up and unit.escalation is None
-    assert not rig.timeline.events("giving_up")
+    assert not unit.gave_up and unit.sitting_out is None and unit.escalation is None
+    assert not rig.timeline.events("giving_up") and not rig.timeline.events("sitting_out")
     # What the agent was given.
     ctx = json.loads((tmp_path / "context.json").read_text())
     assert ctx["telescope"] == "t1" and ctx["device"] == "camera"
@@ -150,14 +150,15 @@ async def test_an_agent_that_does_not_fix_it_drops_the_telescope(
         make_rig, tmp_path, {"agent": {"command": cmd, "timeout": 30}}
     )
     await break_it(rig, cam)
-    await wait_until(lambda: unit.gave_up, timeout=30)
+    await wait_until(lambda: unit.sitting_out is not None, timeout=30)
     [inc] = incident_events(rig)
     assert inc.detail["outcome"] == "dropped" and inc.detail["level"] == "critical"
     s = inc.detail["summary"]
-    assert why in s and "DROPPED" in s and "the other telescopes observe on" in s
+    assert why in s and "SITTING OUT" in s and "the other telescopes observe on" in s
     assert ("no power" in s) or ("fine now" in s)  # the agent's own summary, from stdout
-    [give] = rig.timeline.events("giving_up")
-    assert "escalation" in give.detail["reason"]
+    [out] = rig.timeline.events("sitting_out")
+    assert "escalation" in out.detail["reason"] and not out.detail["readmit_required"]
+    assert not unit.gave_up and not rig.timeline.events("giving_up")
     t2 = rig.cams[1].exposures_started
     await wait_until(lambda: rig.cams[1].exposures_started > t2 + 1, timeout=20)
 
@@ -174,7 +175,7 @@ async def test_an_agent_that_hangs_is_killed_at_its_timeout(make_rig, tmp_path):
         make_rig, tmp_path, {"agent": {"command": cmd, "timeout": 2}}
     )
     await break_it(rig, cam)
-    await wait_until(lambda: unit.gave_up, timeout=40)
+    await wait_until(lambda: unit.sitting_out is not None, timeout=40)
     [inc] = incident_events(rig)
     assert "timed out after 2 s" in inc.detail["summary"]
     pid = int((tmp_path / "agent.pid").read_text())
@@ -185,18 +186,20 @@ async def test_an_agent_that_hangs_is_killed_at_its_timeout(make_rig, tmp_path):
 async def test_no_agent_configured_the_person_is_told_at_once(make_rig, tmp_path):
     rig, cam, unit = rig_with_escalation(make_rig, tmp_path, None)
     await break_it(rig, cam)
-    await wait_until(lambda: unit.gave_up, timeout=20)
+    await wait_until(lambda: unit.sitting_out is not None, timeout=20)
     assert not rig.timeline.events("escalation_start")
     [inc] = incident_events(rig)
     assert "Agent: no agent configured" in inc.detail["summary"]
     assert inc.detail["outcome"] == "dropped"
-    [snap] = snapshot(rig.sequencer)["telescopes"]["t1"]["incidents"]
-    assert snap["level"] == "critical" and "dropped for the night" in snap["text"]
+    snap = snapshot(rig.sequencer)["telescopes"]["t1"]
+    assert snap["state"] == "sitting_out" and "escalation" in snap["sitting_out"]
+    [inc] = snap["incidents"]
+    assert inc["level"] == "critical" and "sitting out, the others observe on" in inc["text"]
 
 
 async def test_the_same_fault_again_is_not_escalated_again(make_rig, tmp_path):
     """The agent fixed it; it fails the same way again: no second agent
-    run (and no second page for that run), the telescope is dropped."""
+    run (and no second page for that run), the telescope sits out."""
     cmd = agent(
         tmp_path,
         """
@@ -214,7 +217,7 @@ async def test_the_same_fault_again_is_not_escalated_again(make_rig, tmp_path):
     n = cam.exposures_started
     await wait_until(lambda: cam.exposures_started > n, timeout=20)
     (tmp_path / "mended").unlink()  # the same crash again
-    await wait_until(lambda: unit.gave_up, timeout=30)
+    await wait_until(lambda: unit.sitting_out is not None, timeout=30)
     assert (tmp_path / "runs").read_text() == "x"
     first, second = incident_events(rig)
     assert first.detail["outcome"] == "recovered" and second.detail["outcome"] == "dropped"
@@ -236,9 +239,9 @@ async def test_at_most_max_per_night_agent_runs_per_device(make_rig, tmp_path):
         },
     )
     tried = [("reconnect", "failed: no answer")]
-    assert seq._escalate(unit, RecoveryResult("camera", tried, False, True), "fault A") is None
+    assert seq._escalate(unit, "camera", "fault A", tried) is None
     assert unit.escalation is not None and len(seq._escalations) == 1
-    why = seq._escalate(unit, RecoveryResult("camera", tried, False, True), "fault B 2")
+    why = seq._escalate(unit, "camera", "fault B 2", tried)
     assert why is not None and "max_per_night 1" in why
     # The running agent is stopped (and killed) with the sequencer.
     await seq._stop_escalations()
@@ -354,7 +357,7 @@ def test_an_incident_is_one_console_alarm_with_its_summary():
     assert "t1 gave up for the night" in texts
     [mine] = [a for a in alarms if a[1] == inc.text]
     assert mine[2] == "alarm" and "Diagnosis: no power." in mine[3]
-    assert "Outcome: DROPPED" in mine[3]
+    assert "Outcome: SITTING OUT" in mine[3]
 
 
 async def test_after_an_agent_the_guider_is_checked_through_its_service(make_rig):
@@ -382,7 +385,7 @@ async def test_after_an_agent_the_guider_is_checked_through_its_service(make_rig
 @pytest.mark.parametrize("own", [{"agent": False}, False], ids=["agent-false", "escalate-false"])
 async def test_the_agent_step_can_be_skipped_by_config(make_rig, tmp_path, own):
     """A telescope with an agent, its camera's skipped: straight from the
-    exhausted ladder to the person, and the telescope is dropped."""
+    exhausted ladder to the person, and the telescope sits out."""
     cmd = agent(tmp_path, "(work / 'ran').touch()\n")
     rig = make_rig(exptime=0.05, count=200, telescopes=2, seq={"error_backoff": 0.1})
     cam = MendableCamera()
@@ -398,13 +401,13 @@ async def test_the_agent_step_can_be_skipped_by_config(make_rig, tmp_path, own):
     )
     assert unit.recovery.escalation("camera").skipped
     await break_it(rig, cam)
-    await wait_until(lambda: unit.gave_up, timeout=20)
+    await wait_until(lambda: unit.sitting_out is not None, timeout=20)
     assert not rig.timeline.events("escalation_start") and not (tmp_path / "ran").exists()
     [inc] = incident_events(rig)
     assert inc.detail["outcome"] == "dropped"
     assert "Agent: skipped by the config (escalate.agent: false)" in inc.detail["summary"]
-    [give] = rig.timeline.events("giving_up")
-    assert "skipped by the config" in give.detail["reason"]
+    [out] = rig.timeline.events("sitting_out")
+    assert "skipped by the config" in out.detail["reason"]
 
 
 def test_skipping_the_agent_in_config():

@@ -1,0 +1,182 @@
+"""A telescope that sits out, and is let back in (robofast/sequencer.py,
+"Sitting out"; docs/recovery.md, "When recovery fails"; JDE 2026-12-18): no
+ladder, escalation or error count drops a telescope for the night. The
+whole-night regressions are in tests/core/test_fault_nights.py
+(``test_regression_20261218_*``)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+from robofast.console.hold import OperatorHold, send_command
+from robofast.owner import DeviceOwner
+from robofast.plan import StaticPlan
+from robofast.recovery import RecoveryLadder
+from robofast.sequencer_service import snapshot
+from robofast.testing.checks import wait_until
+from robofast.testing.fakes import FakeCamera, FakeDeviceError
+
+from .test_escalation import agent
+
+
+async def no_sleep(s: float) -> None:
+    await asyncio.sleep(0)
+
+
+class BreakableCamera(FakeCamera):
+    broken = False
+
+    async def _gate(self) -> None:
+        await super()._gate()
+        if self.broken:
+            raise FakeDeviceError("camera driver crashed")
+
+
+def camera_rig(make_rig, escalate=None, **seq):
+    """Two telescopes; t1's camera breaks on demand, its ladder (one
+    reconnect) cannot fix it."""
+    rig = make_rig(exptime=0.05, count=10_000, telescopes=2, seq={"error_backoff": 0.1, **seq})
+    cam = BreakableCamera()
+    unit = rig.sequencer.units["t1"]
+    unit.camera = DeviceOwner("t1.camera", lambda: cam, rig.timeline, default_timeout=0.5)
+    entry: dict = {"camera": {"steps": ["reconnect"], "verify_timeout": 0.1}}
+    if escalate is not None:
+        entry["escalate"] = escalate
+    unit.recovery = RecoveryLadder.from_config("t1", entry, sleep=no_sleep)
+    return rig, cam, unit
+
+
+async def test_an_exhausted_ladder_sits_out_and_rejoins_at_the_next_observation(make_rig):
+    """Exhausted (no agent): the telescope sits out, the other observes on;
+    at its next check (an observation boundary of the other's, or
+    ``sit_out_recheck``) it passes once the camera works again, and it
+    rejoins without anybody's help."""
+    rig, cam, unit = camera_rig(make_rig, sit_out_min_gap=0.5, sit_out_recheck=1.0)
+    await rig.start()
+    await wait_until(lambda: cam.exposures_started >= 1, timeout=10)
+    cam.broken = True
+    await wait_until(lambda: unit.sitting_out is not None, timeout=20)
+    assert not unit.readmit_required and not unit.gave_up
+    snap = snapshot(rig.sequencer)["telescopes"]["t1"]
+    assert snap["state"] == "sitting_out" and "recovery ladder exhausted" in snap["sitting_out"]
+    # Still broken: its checks fail, and it stays out.
+    await wait_until(
+        lambda: [e for e in rig.timeline.events("sit_out_check") if not e.detail["ok"]],
+        timeout=20,
+    )
+    assert unit.sitting_out is not None
+    cam.broken = False
+    n = cam.exposures_started
+    await wait_until(lambda: cam.exposures_started > n, timeout=20)
+    assert unit.sitting_out is None
+    [back] = rig.timeline.events("rejoined")
+    # Its check (the ladder's verify), or its ladder again when the verify
+    # ran while it was still broken.
+    how = back.detail["how"]
+    assert "passed robofast's check" in how or "recovered by reconnect" in how
+    assert len(rig.timeline.events("incident")) == 1  # the checks open none
+
+
+async def test_the_same_error_three_times_waits_for_a_readmit(make_rig, tmp_path):
+    """The same error max_consecutive_errors (3) times in a row, each one
+    "recovered" by the ladder: escalated (no agent: a person), out until let
+    back in -- no automatic check, even with the device answering. The
+    console's readmit (through the command box) lets it back in."""
+    rig, cam, unit = camera_rig(make_rig, max_consecutive_errors=3, sit_out_min_gap=0.1)
+    seq = rig.sequencer
+    # Every exposure fails at the readout, the device answering fine.
+    fails = {"on": False}
+    orig = cam.StartExposure
+
+    def start(*a, **kw):
+        if fails["on"]:
+            raise FakeDeviceError("readout lost")
+        return orig(*a, **kw)
+
+    cam.StartExposure = start
+    await rig.start()
+    await wait_until(lambda: cam.exposures_started >= 1, timeout=10)
+    fails["on"] = True
+    await wait_until(lambda: unit.readmit_required, timeout=30)
+    [out] = rig.timeline.events("sitting_out")
+    assert out.detail["readmit_required"] and "3 times in a row" in out.detail["reason"]
+    [inc] = rig.timeline.events("incident")
+    assert inc.detail["outcome"] == "dropped" and "until let back in" in inc.detail["summary"]
+    fails["on"] = False
+    await asyncio.sleep(3.0)  # the other telescope's observations: no check
+    assert unit.sitting_out is not None and not rig.timeline.events("sit_out_check")
+    # The operator lets it back in.
+    hold = OperatorHold(seq.plan, ["t1", "t2"], tmp_path / "ctl")
+    hold.set_operator_hooks(readmit=seq.readmit)
+    send_command(tmp_path / "ctl", "readmit", ["t1"], operator="jde", reason="driver restarted")
+    [res] = hold.take_in()
+    assert res["ok"] and res["was_out"] == {"t1": True}
+    n = cam.exposures_started
+    await wait_until(lambda: cam.exposures_started > n, timeout=20)
+    assert unit.sitting_out is None and not unit.readmit_required
+    assert rig.timeline.events("readmit")[0].detail["operator"] == "jde"
+
+
+async def test_after_three_the_agents_retry_lets_it_back_in(make_rig, tmp_path):
+    """The agent asks for a retry and robofast's own check passes: back in,
+    with no operator."""
+    cmd = agent(tmp_path, "print('the camera is fine now')\n")
+    rig, cam, unit = camera_rig(
+        make_rig, escalate={"agent": {"command": cmd, "timeout": 30}}, max_consecutive_errors=3
+    )
+    fails = {"on": False}
+    orig = cam.StartExposure
+
+    def start(*a, **kw):
+        if fails["on"]:
+            raise FakeDeviceError("readout lost")
+        return orig(*a, **kw)
+
+    cam.StartExposure = start
+    await rig.start()
+    await wait_until(lambda: cam.exposures_started >= 1, timeout=10)
+    fails["on"] = True
+    await wait_until(lambda: rig.timeline.events("escalation_start"), timeout=30)
+    fails["on"] = False
+    [inc] = await _incidents(rig)
+    assert inc.detail["outcome"] == "recovered"
+    n = cam.exposures_started
+    await wait_until(lambda: cam.exposures_started > n, timeout=20)
+    assert unit.sitting_out is None and not unit.readmit_required
+
+
+async def _incidents(rig):
+    await wait_until(lambda: rig.timeline.events("incident"), timeout=30)
+    return rig.timeline.events("incident")
+
+
+def test_the_console_readmit_is_a_flag_action_with_a_reason(tmp_path):
+    plan = OperatorHold(StaticPlan([], ["t1"]), ["t1"], tmp_path)
+    calls = []
+    plan.set_operator_hooks(readmit=lambda t, who, why: calls.append((t, who, why)) or True)
+    send_command(tmp_path, "readmit", ["t1"], operator="bob", reason="fixed the cable")
+    [res] = plan.take_in()
+    assert res["ok"] and calls == [("t1", "bob", "fixed the cable")]
+    assert plan.held == set()  # it holds and stops nothing
+
+
+def test_the_night_state_keeps_who_sits_out(tmp_path):
+    from datetime import UTC, datetime
+
+    from robofast.night_state import NightState
+
+    when = datetime(2026, 12, 18, 7, 0, tzinfo=UTC)
+    ns = NightState(tmp_path / "ns.json", lambda t: "n20261217", lambda: when).load()
+    t = ns.telescope("t4")
+    t.sitting_out, t.sit_out_device, t.readmit_required = "ladder exhausted", "telescope", True
+    ns.save()
+    saved = json.loads((tmp_path / "ns.json").read_text())["telescopes"]["t4"]
+    assert saved["sitting_out"] == "ladder exhausted" and saved["readmit_required"] is True
+    again = NightState(tmp_path / "ns.json", lambda t: "n20261217", lambda: when).load()
+    t4 = again.telescopes["t4"]
+    assert (t4.sitting_out, t4.sit_out_device, t4.readmit_required) == (
+        "ladder exhausted",
+        "telescope",
+        True,
+    )

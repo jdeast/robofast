@@ -35,17 +35,52 @@ scratch (never resume a stale action).
 **One telescope's error is not the others' problem.** A telescope task
 catches its own errors (a device error, a timeout, a refused slew, a bug):
 it aborts its exposure and parks (bounded), then backs off for
-``error_backoff`` while the others keep observing, and after
-``max_consecutive_errors`` in a row it gives up for the night (an alarm) and
-the rest carry on. A telescope waiting out its backoff keeps the
+``error_backoff`` while the others keep observing; after
+``max_consecutive_errors`` errors of the same kind in a row it escalates
+and **sits out** until let back in (below, "Sitting out") and the rest
+carry on. A telescope waiting out its backoff keeps the
 generation going (``backoff_keeps_open``, legacy: the roof stayed open);
 only when no telescope is working or backing off does the generation end,
 so the lease is released and the enclosure closes. A dead camera cannot
-cycle the enclosure open and shut: it gives up. With ``backoff_keeps_open``
+cycle the enclosure open and shut: it sits out (below). With ``backoff_keeps_open``
 false the generation ends when none is working, and a telescope still
 waiting out a backoff then waits a full ``error_backoff`` with the
 enclosure closed before the next lease. The night ends when every telescope has
-finished its plan or given up.
+finished its plan or is out for the rest of the night (below); a telescope
+sitting out keeps the sequencer running, checking it, with the enclosure
+closed while nobody is usable.
+
+Sitting out
+-----------
+JDE 2026-12-18: a telescope that excludes itself for the whole night is a
+failure (if not the hardware's, robofast's bug); it may sit an observation
+out while its ladder works, and must be ready for the next one. Three
+errors of the same kind in a row escalate, and it sits out until let back
+in. docs/recovery.md, "When recovery fails", is the full rule; in short:
+
+* An exhausted ladder that the escalation did not fix: the telescope
+  **sits out** (``sitting_out``, an alarm). It is out of the plan and holds
+  no generation (so no enclosure) open. At every other telescope's
+  observation end (at most every ``sit_out_min_gap`` s) and at least
+  every ``sit_out_recheck`` s it is checked: the plan (nothing more:
+  finished), then its failed device's ladder verify; pass: it
+  **rejoins** (``rejoined``); fail: its ladder again, at most every
+  ``sit_out_recheck`` s, within the ladder's guards.
+* The same error (:func:`~robofast.escalation.fault_signature`)
+  ``max_consecutive_errors`` times in a row: an incident (``repeat``),
+  the agent if allowed, a summary for a person; it sits out with
+  ``readmit_required``: no automatic check, only the agent's retry
+  (verified) or an operator's :meth:`Sequencer.readmit` (the console's
+  ``readmit``; then checked at once) lets it back.
+* Out for the rest of the night (``gave_up``) only for what no check can
+  clear: frames that cannot be written, a telescope task that would not
+  stop on a preemption. An operator's readmit clears it.
+
+While no telescope is usable the enclosure stays closed (no light work is
+asked for); as soon as one rejoins, the closed phase finds its light work
+and a lease is asked for again. A run whose telescopes all sit out with
+only dark work left for them (a calibration run) ends
+(``sitting_out_dark_only``); the next run of the night checks them again.
 
 **What a telescope cannot do is not its error.** An observation that needs
 something this telescope lacks -- a moving target on a mount that cannot
@@ -421,7 +456,9 @@ evening calibrations, the night, a restart after a crash, the morning
 calibrations), each a new :class:`Sequencer`. With a ``night_state``
 (:class:`~robofast.night_state.NightState`; the service's ``night_state``
 file), what one run decided for the night holds in the next: a telescope
-that gave up stays given up, a disabled camera stays disabled (the plan is
+that sits out still does (checked at once, unless it waits for a
+readmit), one out for the rest of the night stays out, a disabled camera
+stays disabled (the plan is
 told at the start; its cooler is not touched), the recovery ladders' power
 cycles count towards ``max_powercycles``, ``min_interval`` and
 ``max_failed_powercycles`` (and the
@@ -552,6 +589,7 @@ from robofast.owner import (
 )
 from robofast.plan import Idle, Observation, PlanProvider, as_plan
 from robofast.pointmodel import PointingCorrector
+from robofast.recovery import VERIFY as VERIFY_MEMBER
 from robofast.recovery import MountAccess, RecoveryLadder, RecoveryResult, run_hook
 from robofast.registry import ValueRegistry
 from robofast.rotator_home_guard import RotatorHomeGuard
@@ -846,8 +884,32 @@ class TelescopeUnit:
     last_unsupported: str | None = field(default=None, init=False)
     #: Its capabilities have been read and told to the plan (or tried).
     capabilities_told: bool = field(default=False, init=False)
-    #: Gave up for the night after too many errors in a row.
+    #: Out for the rest of the night, for what no check can clear (frames
+    #: that cannot be written, a telescope task that would not stop; module
+    #: doc, "Sitting out"); only an operator's ``readmit`` lets it back.
     gave_up: bool = field(default=False, init=False)
+    #: Sitting out (module doc, "Sitting out"): why, or None. It is out of
+    #: the plan and holds nobody's enclosure open; at each observation
+    #: boundary and every ``sit_out_recheck`` s it is checked and rejoins
+    #: when the check passes.
+    sitting_out: str | None = field(default=None, init=False)
+    #: The device whose check lets it back (its recovery ladder's).
+    sit_out_device: str | None = field(default=None, init=False)
+    #: Out after the same error ``max_consecutive_errors`` times in a row
+    #: (JDE 2026-12-18): no automatic check, only the escalation agent's
+    #: retry (verified) or an operator's ``readmit`` lets it back.
+    readmit_required: bool = field(default=False, init=False)
+    #: ``time.monotonic()``: not before this, the next ladder climb while
+    #: sitting out; and when it was last checked.
+    sit_out_climb_at: float = field(default=0.0, init=False)
+    sit_out_checked_at: float = field(default=0.0, init=False)
+    #: At its last check the plan had only dark work for it (a calibration
+    #: run): with every telescope out on dark work, the run ends.
+    sit_out_dark_only: bool = field(default=False, init=False)
+    #: The signature of its last error (robofast.escalation.fault_signature)
+    #: and how many in a row had it.
+    error_signature: str | None = field(default=None, init=False)
+    same_errors: int = field(default=0, init=False)
     #: The plan has nothing more for it tonight.
     finished: bool = field(default=False, init=False)
     #: ``time.monotonic()`` before which it waits out an error backoff.
@@ -951,6 +1013,17 @@ class TelescopeUnit:
     def active(self) -> bool:
         return not (self.gave_up or self.finished)
 
+    @property
+    def usable(self) -> bool:
+        """Active and not sitting out: may be handed an observation."""
+        return self.active and self.sitting_out is None
+
+    def no_errors(self) -> None:
+        """An observation ended well: no errors in a row."""
+        self.consecutive_errors = 0
+        self.same_errors = 0
+        self.error_signature = None
+
 
 @dataclass
 class SequencerConfig:
@@ -982,11 +1055,19 @@ class SequencerConfig:
     rotator_home_state: str | None = None
     #: Per-device abort policy: "abort" discards the frame, "stop" keeps it.
     abort_policy: str = "abort"
-    #: After a telescope's error, wait this long before its next try; give up
-    #: on that telescope for the night after this many errors in a row (see
-    #: the module doc).
+    #: After a telescope's error, wait this long before its next try; after
+    #: this many errors **of the same kind** in a row (the same
+    #: :func:`~robofast.escalation.fault_signature`) escalate and sit out
+    #: until let back in (module doc, "Sitting out"; JDE 2026-12-18).
     error_backoff: float = 300.0
     max_consecutive_errors: int = 3
+    #: A telescope sitting out is checked (its device's recovery-ladder
+    #: verify, then if that fails its ladder) at every observation boundary
+    #: of the others (at most every ``sit_out_min_gap`` s) and at least every
+    #: ``sit_out_recheck`` s; its ladder is climbed at most every
+    #: ``sit_out_recheck`` s (module doc, "Sitting out").
+    sit_out_recheck: float = 900.0
+    sit_out_min_gap: float = 60.0
     #: A telescope waiting out its backoff keeps the generation, and so the
     #: enclosure, open (legacy: the roof stayed open between targets; onsky
     #: 2026-12-10 the backoff of T1 and T2 together closed Aqawan 1). False:
@@ -1359,6 +1440,8 @@ class _Spectrum:
 #: Events that record a decision for the night (module doc, "The night's
 #: decisions"): the night state file is written when one is emitted.
 NIGHT_EVENTS = frozenset({"giving_up", "camera_disabled", "incident"})
+#: A device error's member ("t1.camera.StartExposure:" -> "t1.camera:").
+_MEMBER = re.compile(r"\b([\w-]+\.[\w-]+)\.[A-Za-z_]\w*:")
 
 
 class Sequencer:
@@ -1544,6 +1627,7 @@ class Sequencer:
                 park=self.request_park,
                 clear_spectrograph=self.clear_spectrograph,
                 enable_rotator_home=self.enable_rotator_home,
+                readmit=self.readmit,
             )
 
     def preempt(self, telescope: str, policy: str, reason: str = "") -> bool:
@@ -1859,6 +1943,7 @@ class Sequencer:
         run reported it.)"""
         return self.quarantined or any(
             (u.gave_up and "gave_up" not in u.restored)
+            or (u.sitting_out is not None and "sitting_out" not in u.restored)
             or (u.camera_disabled is not None and "camera_disabled" not in u.restored)
             for u in self.units.values()
         )
@@ -2009,21 +2094,44 @@ class Sequencer:
         return status
 
     async def _wait_for_a_telescope(self) -> bool:
-        """Wait until some telescope may observe; False when none ever will."""
-        active = [u for u in self.units.values() if u.active]
-        if not active:
-            if all(u.gave_up for u in self.units.values()):
-                self.gave_up = True
-                self._event("night_over", why="every telescope gave up", level="critical")
-            else:
-                self._event("plan_exhausted")
-            return False
+        """Wait until some telescope may observe; False when none ever will.
+        A telescope sitting out keeps the night going (the enclosure stays
+        closed while nobody is usable): it is checked here when due, and
+        rejoins when its check passes (module doc, "Sitting out")."""
+        while True:
+            active = [u for u in self.units.values() if u.active]
+            if not active:
+                if all(u.gave_up for u in self.units.values()):
+                    self.gave_up = True
+                    self._event("night_over", why="every telescope gave up", level="critical")
+                else:
+                    self._event("plan_exhausted")
+                return False
+            due = [u for u in active if self._sit_out_due(u)]
+            if not due:
+                if all(u.sitting_out is not None and u.sit_out_dark_only for u in active):
+                    # Only dark work left, every telescope out (a calibration
+                    # run): end the run; the next run checks them again.
+                    self._event(
+                        "sitting_out_dark_only",
+                        telescopes=[u.name for u in active],
+                        level="warning",
+                    )
+                    return False
+                break
+            for u in due:
+                await self._sit_out_check(u)
         for u in active:
             u.rejoin.clear()
         wait = min(u.retry_at for u in active) - time.monotonic()
         if wait > 0:
-            self._event("error_backoff", seconds=wait)
-            # An escalation that ends sooner (rejoins or drops) wakes it.
+            out = [u.name for u in active if u.sitting_out is not None]
+            if out and len(out) == len(active):
+                self._event("all_sitting_out", telescopes=out, seconds=wait)
+            else:
+                self._event("error_backoff", seconds=wait)
+            # An escalation ending sooner (rejoins or drops), or a readmit,
+            # wakes it.
             await _wait_any([u.rejoin for u in active], wait)
         return True
 
@@ -2035,7 +2143,7 @@ class Sequencer:
         False: dark frames were taken, telescopes finished or went into a
         backoff, or an idle wait ended; the caller re-evaluates."""
         now = time.monotonic()
-        ready = [u for u in self.units.values() if u.active and u.retry_at <= now]
+        ready = [u for u in self.units.values() if u.usable and u.retry_at <= now]
         if not ready:
             return False
         for u in ready:
@@ -2055,6 +2163,10 @@ class Sequencer:
         idle = [a.seconds for a in answers.values() if isinstance(a, Idle)]
         if idle:
             seconds = max(0.0, min(idle))
+            # A telescope sitting out is checked on time (module doc).
+            out = [u.retry_at for u in self.units.values() if u.active and u.sitting_out]
+            if out:
+                seconds = max(0.0, min(seconds, min(out) - time.monotonic()))
             self._event("closed_idle", seconds=seconds, telescopes=sorted(answers))
             await _wait_any([self.units[n].wake for n in answers], seconds)
         return False
@@ -2103,7 +2215,7 @@ class Sequencer:
         now = time.monotonic()
         wanted = []
         for u in self.units.values():
-            if u.active and u.retry_at <= now:
+            if u.usable and u.retry_at <= now:
                 answer = await self._peek(u)
                 if isinstance(answer, Observation) and answer.light:
                     wanted.append(u.name)
@@ -2165,11 +2277,8 @@ class Sequencer:
             errors=unit.consecutive_errors,
         )
         log.error("%s: %s: %s", self.name, unit.name, error)
-        if unit.consecutive_errors >= cfg.max_consecutive_errors:
-            unit.gave_up = True
-            self._event(
-                "giving_up", telescope=unit.name, errors=unit.consecutive_errors, level="critical"
-            )
+        if self._count_error(unit, error) >= cfg.max_consecutive_errors:
+            self._repeated_error(unit, "telescope", error, [])
         else:
             unit.retry_at = time.monotonic() + cfg.error_backoff
             self._event("telescope_backoff", telescope=unit.name, seconds=cfg.error_backoff)
@@ -2411,7 +2520,7 @@ class Sequencer:
                     self._event(
                         "observation_failed", gen=state.gen, telescope=unit.name, error=str(exc)
                     )
-                    unit.consecutive_errors = 0
+                    unit.no_errors()
                 except _PreemptAbortFailed as exc:
                     self._report(unit, obs, "interrupted", taken)
                     await self._telescope_failed(state, unit, tel, cam, f"preemption: {exc}")
@@ -2460,7 +2569,7 @@ class Sequencer:
                     await self._telescope_failed(state, unit, tel, cam, repr(exc))
                 else:
                     self._report(unit, obs, "complete", taken)
-                    unit.consecutive_errors = 0
+                    unit.no_errors()
                 unit.last_unsupported = None
         finally:
             unit.idle = unit.exposing = False
@@ -2969,19 +3078,16 @@ class Sequencer:
                 level="info" if parked else "error",
             )
             return not parked
-        why = self._escalate(unit, result, error)
+        if unit.sitting_out is not None:
+            return False  # escalated already: it sits out on
+        why = self._escalate(unit, "telescope", error, result.tried)
         if why is None:
             return False  # an agent is at work: out of the plan meanwhile
-        unit.gave_up = True
-        self._event(
-            "giving_up",
-            telescope=unit.name,
-            errors=unit.consecutive_errors,
-            reason=(
-                "recovery ladder exhausted (telescope, not parked while waiting"
-                f" for a lease); {why}"
-            ),
-            level="critical",
+        self._sit_out(
+            unit,
+            f"recovery ladder exhausted (telescope, not parked while waiting for a lease); {why}",
+            "telescope",
+            readmit_required=False,
         )
         return False
 
@@ -3156,31 +3262,207 @@ class Sequencer:
                 self.plan.report(unit.name, obs, outcome, len(taken))
         except Exception:  # the plan's bug must not end this telescope's night
             log.exception("%s: plan.report(%s, %s)", self.name, unit.name, obs.name)
+        self._observation_boundary(unit)
+
+    # -- sitting out (module doc) ---------------------------------------------------------
+
+    def _observation_boundary(self, unit: TelescopeUnit) -> None:
+        """``unit`` ended an observation: every telescope sitting out (not
+        waiting for a readmit or an agent) is checked again before the next
+        one, at most every ``sit_out_min_gap`` s (module doc, "Sitting out")."""
+        now = time.monotonic()
+        for u in self.units.values():
+            if (
+                u is unit
+                or u.sitting_out is None
+                or u.readmit_required
+                or u.escalation is not None
+                or not u.active
+            ):
+                continue
+            due = max(now, u.sit_out_checked_at + self.config.sit_out_min_gap)
+            if due < u.retry_at:
+                u.retry_at = due
+                u.rejoin.set()
+
+    def _sit_out_due(self, unit: TelescopeUnit, now: float | None = None) -> bool:
+        return (
+            unit.active
+            and unit.sitting_out is not None
+            and unit.escalation is None
+            and unit.retry_at <= (time.monotonic() if now is None else now)
+        )
+
+    async def _sit_out_check(self, unit: TelescopeUnit, state: _Generation | None = None) -> bool:
+        """Check a telescope sitting out (module doc, "Sitting out"): the
+        plan first (nothing more tonight: it is finished), then -- unless
+        only a readmit lets it back -- its device's recovery-ladder verify
+        (robofast's own check, as after an agent's retry); failing that, at
+        most every ``sit_out_recheck`` s, its ladder again (within its
+        guards). True: it rejoined."""
+        cfg = self.config
+        now = time.monotonic()
+        unit.sit_out_checked_at = now
+        unit.retry_at = now + cfg.sit_out_recheck
+        if unit.sitting_out is None:
+            return True
+        answer = await self._peek(unit)
+        if answer is None or not unit.active:
+            return False  # nothing more for it tonight (or a plan error)
+        unit.sit_out_dark_only = isinstance(answer, Observation) and not answer.light
+        if unit.readmit_required or unit.sitting_out is None:
+            return unit.sitting_out is None
+        kind = unit.sit_out_device or "telescope"
+        gen = state.gen if state is not None else None
+        try:
+            await self._verify_device(unit, kind)
+        except Exception as exc:
+            error = str(exc)[:200] or repr(exc)
+        else:
+            self._event("sit_out_check", gen=gen, telescope=unit.name, device=kind, ok=True)
+            self._rejoin(unit, f"the {kind} passed robofast's check")
+            return True
+        ladder = unit.recovery
+        climb = ladder is not None and kind in ladder.policies and now >= unit.sit_out_climb_at
+        self._event(
+            "sit_out_check",
+            gen=gen,
+            telescope=unit.name,
+            device=kind,
+            ok=False,
+            error=error,
+            climb=climb,
+        )
+        if not climb:
+            return False
+        unit.sit_out_climb_at = now + cfg.sit_out_recheck
+        result = await self._sit_out_climb(unit, kind, state)
+        unit.retry_at = time.monotonic() + cfg.sit_out_recheck
+        if result is not None and result.recovered:
+            self._rejoin(unit, f"the {kind} recovered by {result.tried[-1][0]}")
+            return True
+        return False
+
+    async def _sit_out_climb(
+        self, unit: TelescopeUnit, kind: str, state: _Generation | None
+    ) -> RecoveryResult | None:
+        """``kind``'s ladder for a telescope sitting out, with grants of its
+        own (fenced with the generation's, inside one), as in a generation."""
+        holder = f"{self.name}/sit-out:{unit.name}"
+        scratch = _Generation(state.gen if state is not None else 0, None, set())
+        for owner, held in (
+            (unit.focuser, scratch.focusers),
+            (unit.rotator, scratch.rotators),
+            (unit.filterwheel, scratch.filterwheels),
+            (unit.calstage, scratch.calstages),
+        ):
+            if owner is not None:
+                held[unit.name] = owner.grant(holder)
+        tel, cam = unit.telescope.grant(holder), unit.camera.grant(holder)
+        mine = [
+            tel,
+            cam,
+            *scratch.focusers.values(),
+            *scratch.rotators.values(),
+            *scratch.filterwheels.values(),
+            *scratch.calstages.values(),
+        ]
+        if state is not None:
+            state.extra_grants.extend(mine)
+        try:
+            return await self._recover_device(
+                scratch, unit, tel, cam, unit.sitting_out or "", kind=kind
+            )
+        except Exception as exc:  # a check must never end the sequencer
+            log.exception("%s: %s: the %s ladder while sitting out", self.name, unit.name, kind)
+            self._event("sit_out_climb_failed", telescope=unit.name, device=kind, error=repr(exc))
+            return None
+        finally:
+            for g in mine:
+                g.revoke("sit-out check done")
+
+    def readmit(self, telescope: str, operator: str, reason: str) -> bool:
+        """An operator lets ``telescope`` back in (module doc, "Sitting
+        out"): it is checked at once (robofast's own check, then its ladder)
+        and rejoins when the check passes. Also clears a telescope that gave
+        up for the night (frames that could not be written ...: the
+        operator says it is fixed). Returns whether it was out."""
+        unit = self.units.get(telescope)
+        if unit is None:
+            raise ValueError(f"readmit({telescope!r})")
+        was = unit.sitting_out is not None or unit.gave_up
+        self._event(
+            "readmit",
+            telescope=telescope,
+            operator=operator,
+            reason=reason,
+            was_out=was,
+            level="warning",
+        )
+        log.warning("%s: readmit by %s: %s (was out: %s)", telescope, operator, reason, was)
+        if unit.gave_up:
+            unit.gave_up = False
+            unit.restored.pop("gave_up", None)
+            if unit.sitting_out is None:
+                self._rejoin(unit, f"readmitted by {operator}", let_in=True)
+                return True
+        if unit.sitting_out is not None:
+            unit.readmit_required = False
+            unit.no_errors()  # let back in: its errors in a row start again
+            unit.sit_out_climb_at = 0.0
+            unit.sit_out_checked_at = 0.0
+            unit.retry_at = time.monotonic()
+            self._night_changed(unit)
+            unit.rejoin.set()
+        return was
 
     async def _wait_out_backoff(self, state: _Generation, unit: TelescopeUnit) -> bool:
         """Wait out ``unit``'s error backoff, unless every other telescope
         stops working first (then return False: the generation is over, and
-        the enclosure should close while this one waits)."""
+        the enclosure should close while this one waits). A telescope
+        sitting out waits too, but holds nobody's enclosure open, and is
+        checked whenever it is due (module doc, "Sitting out")."""
         if not unit.active:
             return False
         delay = unit.retry_at - time.monotonic()
-        if delay <= 0:
+        if delay <= 0 and unit.sitting_out is None:
             return True
-        if self.config.backoff_keeps_open and not state.closed:
+        if self.config.backoff_keeps_open and not state.closed and unit.sitting_out is None:
             state.waiting.add(unit.name)  # before leaving: the generation goes on
         state.leave_working(unit.name)
         while True:
-            # An escalation ending (robofast/escalation.py) wakes it early.
-            await _wait_any([state.idle, unit.rejoin], delay)
             if state.idle.is_set():
                 state.waiting.discard(unit.name)
-                if unit.active:
+                if unit.usable:
                     state.backing_off.add(unit.name)
                 return False
+            if self._sit_out_due(unit) and not state.revoked:
+                try:
+                    back = await self._sit_out_check(unit, state)
+                except GrantRevoked:
+                    back = False
+                if back and not state.idle.is_set():
+                    state.waiting.discard(unit.name)
+                    state.working.add(unit.name)
+                    return True
+                if not unit.active:
+                    state.leave(unit.name)
+                    return False
+                continue
+            # An escalation ending (robofast/escalation.py), or a telescope
+            # sitting out falling due, wakes it early.
+            await _wait_any([state.idle, unit.rejoin], max(0.0, unit.retry_at - time.monotonic()))
+            if state.idle.is_set():
+                continue
             unit.rejoin.clear()
             if not unit.active:
                 state.leave(unit.name)
                 return False
+            if unit.sitting_out is not None:
+                # Sitting out (an agent's end, say): it holds nothing open.
+                if unit.name in state.waiting:
+                    state.leave(unit.name)
+                continue
             delay = unit.retry_at - time.monotonic()
             if delay <= 0:
                 state.waiting.discard(unit.name)
@@ -3222,34 +3504,111 @@ class Sequencer:
             await self._camera_cooling_failed(state, unit, tel, cam, error)
             return
         result = await self._recover_device(state, unit, tel, cam, error)
+        # Counted whether or not the ladder brought the device back: a fault
+        # that a rung "fixes" without fixing comes back, and the third time
+        # in a row it escalates (JDE 2026-12-18).
+        same = self._count_error(unit, error)
+        repeat = same >= cfg.max_consecutive_errors
         if result is not None and result.exhausted:
-            why = self._escalate(unit, result, error)
+            # The ladder's last step: escalate; the telescope sits out (module
+            # doc, "Sitting out").
+            why = self._escalate(unit, result.device, error, result.tried, repeat=repeat)
             if why is None:
                 return  # an agent is at work: the telescope is out of the plan meanwhile
-            unit.gave_up = True
-            self._event(
-                "giving_up",
-                telescope=unit.name,
-                errors=unit.consecutive_errors,
-                reason=f"recovery ladder exhausted ({result.device}); {why}",
-                level="critical",
+            self._sit_out(
+                unit,
+                f"recovery ladder exhausted ({result.device}); {why}",
+                result.device,
+                readmit_required=repeat,
             )
             return
-        if result is not None and result.recovered:
-            # The device is back: it gets another try (the ladder itself
-            # gives up once every rung has been used).
-            unit.consecutive_errors = min(unit.consecutive_errors, cfg.max_consecutive_errors - 1)
-        if unit.consecutive_errors >= cfg.max_consecutive_errors:
-            unit.gave_up = True
-            self._event(
-                "giving_up",
-                telescope=unit.name,
-                errors=unit.consecutive_errors,
-                level="critical",
-            )
+        if repeat:
+            kind = result.device if result is not None else "telescope"
+            self._repeated_error(unit, kind, error, result.tried if result is not None else [])
         else:
             unit.retry_at = time.monotonic() + cfg.error_backoff
             self._event("telescope_backoff", telescope=unit.name, seconds=cfg.error_backoff)
+
+    def _count_error(self, unit: TelescopeUnit, error: str) -> int:
+        """Count ``error`` towards ``unit``'s errors of the same kind in a row
+        (module doc, "Sitting out"); returns that count."""
+        # The same kind: the same device and error, whatever the member it
+        # came from ("t1.camera.ImageReady: ..." and "t1.camera.StartExposure:
+        # ..." are one dead camera) and whatever its numbers.
+        sig = fault_signature("", _MEMBER.sub(r"\1:", error))
+        if sig == unit.error_signature:
+            unit.same_errors += 1
+        else:
+            unit.error_signature, unit.same_errors = sig, 1
+        return unit.same_errors
+
+    def _repeated_error(
+        self, unit: TelescopeUnit, kind: str, error: str, tried: list[tuple[str, str]]
+    ) -> None:
+        """The same error ``max_consecutive_errors`` times in a row (JDE
+        2026-12-18): escalate (an agent, if configured, and a person), and
+        sit out until let back in: the agent's retry, verified, or an
+        operator's ``readmit`` (module doc, "Sitting out")."""
+        why = self._escalate(unit, kind, error, tried, repeat=True)
+        if why is None:
+            return  # an agent is at work; its end decides
+        self._sit_out(
+            unit,
+            f"the same error {unit.same_errors} times in a row ({_fault_text(error)}); {why}",
+            kind,
+            readmit_required=True,
+        )
+
+    def _sit_out(
+        self, unit: TelescopeUnit, why: str, device: str | None, *, readmit_required: bool
+    ) -> None:
+        """``unit`` sits out (module doc, "Sitting out"): out of the plan,
+        holding nobody's enclosure open, checked again at the next
+        observation boundary (unless ``readmit_required``)."""
+        cfg = self.config
+        now = time.monotonic()
+        unit.sitting_out = why[:500] or "sitting out"
+        unit.sit_out_device = device
+        unit.readmit_required = unit.readmit_required or readmit_required
+        unit.sit_out_checked_at = now
+        unit.sit_out_climb_at = now + cfg.sit_out_recheck
+        unit.retry_at = now + cfg.sit_out_recheck
+        self._event(
+            "sitting_out",
+            telescope=unit.name,
+            errors=unit.consecutive_errors,
+            device=device,
+            reason=unit.sitting_out,
+            readmit_required=unit.readmit_required,
+            level="critical",
+        )
+        until = (
+            "until let back in (the agent's retry or an operator's readmit)"
+            if unit.readmit_required
+            else "checked again at the next observation, and rejoins when the check passes"
+        )
+        self.alarm(unit.name, f"{unit.name} sitting out, {until}: {why[:300]}")
+        self._night_changed(unit)
+        unit.rejoin.set()  # wake the waits: it no longer holds a generation open
+
+    def _rejoin(self, unit: TelescopeUnit, how: str, *, let_in: bool = False) -> None:
+        """``unit`` is back in (module doc, "Sitting out"). ``let_in``: by
+        the agent's retry or an operator (its errors in a row start again);
+        else its own check passed, and the same error again still counts
+        towards ``max_consecutive_errors`` until an observation ends well."""
+        why, device = unit.sitting_out, unit.sit_out_device
+        unit.sitting_out = unit.sit_out_device = None
+        unit.readmit_required = False
+        unit.restored.pop("sitting_out", None)  # sitting out again is this run's
+        if let_in:
+            unit.no_errors()
+        unit.retry_at = time.monotonic()
+        if unit.recovery is not None and device in unit.recovery.policies:
+            unit.recovery.reset(device)
+        self._event("rejoined", telescope=unit.name, how=how, was=why, level="warning")
+        log.warning("%s: %s rejoins (%s); it sat out: %s", self.name, unit.name, how, why)
+        self._night_changed(unit)
+        unit.rejoin.set()
 
     # -- a camera that cannot reach its setpoint (module doc) ---------------------------
 
@@ -3275,21 +3634,17 @@ class Sequencer:
         result = await self._recover_device(state, unit, tel, cam, error, kind="camera")
         # None: fenced mid-ladder (the generation is ending); counted as any
         # error, and the next light frame finds the CCD warm again.
+        same = self._count_error(unit, error)
         if result is not None and result.exhausted:
-            why = self._escalate(unit, result, error)
+            why = self._escalate(unit, "camera", error, result.tried)
             if why is None:
                 return  # an agent is at work; its end disables the camera or not
             self._disable_camera(
                 unit, f"{_fault_text(error)}; recovery ladder exhausted ({_tried(result)}); {why}"
             )
             return
-        if result is not None and result.recovered:
-            unit.consecutive_errors = min(unit.consecutive_errors, cfg.max_consecutive_errors - 1)
-        if unit.consecutive_errors >= cfg.max_consecutive_errors:
-            unit.gave_up = True
-            self._event(
-                "giving_up", telescope=unit.name, errors=unit.consecutive_errors, level="critical"
-            )
+        if same >= cfg.max_consecutive_errors:
+            self._repeated_error(unit, "camera", error, result.tried if result is not None else [])
         else:
             unit.retry_at = time.monotonic() + cfg.error_backoff
             self._event("telescope_backoff", telescope=unit.name, seconds=cfg.error_backoff)
@@ -3300,7 +3655,7 @@ class Sequencer:
         if unit.camera_disabled is not None:
             return
         unit.camera_disabled = why
-        unit.consecutive_errors = 0  # handled: it does not count towards giving up
+        unit.no_errors()  # handled: it does not count towards sitting out
         unit.retry_at = time.monotonic()
         self._event("camera_disabled", telescope=unit.name, reason=why[:500], level="critical")
         self.alarm(
@@ -3356,11 +3711,22 @@ class Sequencer:
             if t.gave_up is not None:
                 unit.gave_up = True
                 unit.restored["gave_up"] = t.gave_up
+            if t.sitting_out is not None:
+                # Still sitting out: checked at once (a new run is an
+                # observation boundary), unless only a readmit lets it back.
+                unit.sitting_out = unit.restored["sitting_out"] = t.sitting_out
+                unit.sit_out_device = t.sit_out_device
+                unit.readmit_required = t.readmit_required
+                unit.retry_at = (
+                    time.monotonic() + self.config.sit_out_recheck if t.readmit_required else 0.0
+                )
             self._event(
                 "night_state_restored",
                 telescope=name,
                 night=ns.night,
                 gave_up=t.gave_up,
+                sitting_out=t.sitting_out,
+                readmit_required=t.readmit_required,
                 camera_disabled=t.camera_disabled,
                 powercycles={k: len(v) for k, v in t.powercycles.items()},
                 incidents=t.incidents,
@@ -3382,8 +3748,13 @@ class Sequencer:
         if ns is None:
             return
         t = ns.telescope(unit.name)
-        if unit.gave_up and t.gave_up is None:
+        if not unit.gave_up:
+            t.gave_up = None  # an operator's readmit
+        elif t.gave_up is None:
             t.gave_up = why[:500] or "gave up"
+        t.sitting_out = unit.sitting_out
+        t.sit_out_device = unit.sit_out_device
+        t.readmit_required = unit.readmit_required
         if unit.camera_disabled is not None:
             t.camera_disabled = unit.camera_disabled[:500]
         t.incidents = max(t.incidents, unit.incidents_before + len(unit.incidents))
@@ -3549,22 +3920,32 @@ class Sequencer:
 
     # -- escalation: the ladder's last step (robofast/escalation.py) ------------------------
 
-    def _escalate(self, unit: TelescopeUnit, result: RecoveryResult, error: str) -> str | None:
-        """``result``'s ladder is exhausted: open an incident. Start its agent
-        in the background (None: the telescope is out of the plan until the
-        agent ends) or, with no agent to run, end the incident at once and
-        return why (the telescope gives up for the night)."""
+    def _escalate(
+        self,
+        unit: TelescopeUnit,
+        kind: str,
+        error: str,
+        tried: list[tuple[str, str]],
+        *,
+        repeat: bool = False,
+    ) -> str | None:
+        """``kind``'s ladder is exhausted, or (``repeat``) the same error came
+        ``max_consecutive_errors`` times in a row: open an incident. Start
+        its agent in the background (None: the telescope is out of the plan
+        until the agent ends) or, with no agent to run, end the incident at
+        once and return why (the telescope sits out: module doc, "Sitting
+        out")."""
         ladder = unit.recovery
-        assert ladder is not None
-        kind = result.device
-        pol = ladder.escalation(kind)
+        pol = ladder.escalation(kind) if ladder is not None and kind in ladder.policies else None
         number = unit.incidents_before + len(unit.incidents) + 1
-        inc = Incident(unit.name, kind, number, error, list(result.tried))
+        inc = Incident(unit.name, kind, number, error, list(tried), repeat=repeat)
         unit.incidents.append(inc)
         key = (unit.name, kind)
         sig = (unit.name, fault_signature(kind, error))
         runs = self._agent_runs.get(key, 0)
-        if pol.skipped:
+        if pol is None:
+            inc.agent = f"no agent (no recovery ladder for the {kind})"
+        elif pol.skipped:
             inc.agent = "skipped by the config (escalate.agent: false)"
         elif pol.agent is None:
             inc.agent = "no agent configured"
@@ -3585,6 +3966,7 @@ class Sequencer:
             inc.agent = "running"
             unit.escalation = inc
             # Out of the plan until the agent ends (it wakes the waits sooner).
+            assert ladder is not None
             unit.retry_at = (
                 time.monotonic() + pol.timeout + ladder.policies[kind].verify_timeout + 60
             )
@@ -3603,7 +3985,10 @@ class Sequencer:
             self._escalations.add(task)
             task.add_done_callback(self._escalations.discard)
             return None
-        inc.finish("dropped", "the recovery ladder is exhausted")
+        inc.finish(
+            "dropped",
+            "the same error came again and again" if repeat else "the recovery ladder is exhausted",
+        )
         self._incident_done(unit, inc)
         return f"escalation: {inc.agent}"
 
@@ -3707,11 +4092,15 @@ class Sequencer:
             await unit.recovery.verify(kind, reconnect=reconnect, probe=probe)
             return
         owner = self._owner(unit, kind)
-        if owner is None or unit.recovery is None:
+        if owner is None:
             raise RuntimeError(f"no {kind} to verify")
         grant = owner.grant(f"{self.name}/escalation")
         try:
             owner.reconnect("escalation")
+            if unit.recovery is None or kind not in unit.recovery.policies:
+                # No ladder for it: it must answer (a read of its member).
+                await asyncio.wait_for(grant.get(VERIFY_MEMBER.get(kind, "Connected")), 70.0)
+                return
             await unit.recovery.verify(
                 kind,
                 reconnect=lambda: owner.reconnect("escalation"),
@@ -3740,11 +4129,14 @@ class Sequencer:
         or give up for the night; either way one summary for a person."""
         unit.escalation = None
         if why is None:
-            assert unit.recovery is not None
             inc.finish("recovered", "the device answered robofast's own check")
-            unit.recovery.reset(inc.device)
-            unit.consecutive_errors = 0
-            unit.retry_at = time.monotonic()
+            if unit.recovery is not None and inc.device in unit.recovery.policies:
+                unit.recovery.reset(inc.device)
+            if unit.sitting_out is not None:
+                self._rejoin(unit, f"escalation {inc.id}: the agent's retry, verified", let_in=True)
+            else:
+                unit.no_errors()
+                unit.retry_at = time.monotonic()
         elif inc.device == "camera" and is_cooling_fault(inc.error):
             # Not the telescope: only its camera is out (module doc).
             inc.finish("dropped", why)
@@ -3754,13 +4146,12 @@ class Sequencer:
             )
         else:
             inc.finish("dropped", why)
-            unit.gave_up = True
-            self._event(
-                "giving_up",
-                telescope=unit.name,
-                errors=unit.consecutive_errors,
-                reason=f"recovery ladder exhausted ({inc.device}); escalation: {inc.agent}",
-                level="critical",
+            what = "the same error again and again" if inc.repeat else "recovery ladder exhausted"
+            self._sit_out(
+                unit,
+                f"{what} ({inc.device}); escalation: {inc.agent}",
+                inc.device,
+                readmit_required=inc.repeat,
             )
         self._incident_done(unit, inc)
         unit.rejoin.set()

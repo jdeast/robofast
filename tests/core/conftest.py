@@ -125,6 +125,26 @@ class Rig:
         for o in self.owners.values():
             o.close()
 
+    async def until_over(self, timeout: float) -> None:
+        """Wait until the sequencer's run ends, or every telescope still in
+        the night sits out until let back in (the run then waits for a
+        readmit: robofast/sequencer.py, "Sitting out") with no generation
+        running."""
+        seq, task = self.sequencer, self.tasks[-1]
+
+        def over() -> bool:
+            units = [u for u in seq.units.values() if u.active]
+            return task.done() or (
+                seq._gen is None
+                and all(u.readmit_required and u.escalation is None for u in units)
+            )
+
+        async with asyncio.timeout(timeout):
+            while not over():
+                await asyncio.sleep(0.05)
+        if task.done():
+            task.result()
+
     # Ground truth straight from the fakes (no owner, no timeline).
     def dome_closed(self) -> bool:
         return self.dome.state() == 1

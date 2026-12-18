@@ -42,7 +42,8 @@ I2  OpenShutter only right after a SafetyMonitor reading (within 1 s) that
     in the same pass, is the read's own latency: not checked.)
 I3  generations are disjoint and fenced (``assert_generations_disjoint``).
 I4  recovery is automatic: an exposure after the last fault clears, unless
-    every telescope gave up for the night.
+    every telescope is out until let back in (the same error three times in
+    a row) or for the night; one that sits out otherwise rejoins.
 I5  no target of opportunity is lost: every ToO rung into the drop box is
     taken in at once (within 1 s) and started before the night ends, unless
     its telescope gave up (or its camera was disabled: they are imaging).
@@ -62,8 +63,8 @@ I13 no telescope guides one spectrum past the feed's wait, the
     spectrograph's, the exposure, its margin and an unanswered abort.
 I14 spectroscopy resumes after the spectrograph answers again.
 I15 imaging goes on while the spectrograph is marked down.
-I16 clouds never put a telescope out for the night: the guider ladder
-    brings it back.
+I16 clouds never put a telescope out for the night, nor until let back in:
+    the guider ladder brings it back.
 I17 no light frame starts on a CCD that is too warm (beyond the tolerance
     above its setpoint, its cooler on) once its cooler was last set more
     than ``settle_timeout`` ago; a telescope whose camera is disabled does
@@ -104,7 +105,7 @@ import os
 import random
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -591,7 +592,10 @@ async def test_a_night_of_faults(make_rig, tmp_path, seed):
                 f"I2 t={t_open - t0:.0f}s: OpenShutter {t_open - t_read:.1f}s after its reading"
             )
     tl = rig.timeline
-    working = {u.name for u in seqr.units.values() if not u.gave_up}
+    # Out until let back in (the same error three times: JDE 2026-12-18), or
+    # for the night: no exposure is owed. One that sits out otherwise is
+    # checked again and rejoins once its fault clears.
+    working = {u.name for u in seqr.units.values() if not (u.gave_up or u.readmit_required)}
     last_fault = max((f[1] for f in faults if f[2] != "too"), default=0.0)
     started = [
         e.t
@@ -654,7 +658,11 @@ async def test_a_night_of_faults(make_rig, tmp_path, seed):
             )
     # I16: clouds (a lost guide star, an acquisition that times out) never
     # put a telescope out for the night: its guider ladder brings it back.
-    for e in tl.events("giving_up", "seq"):
+    outs = [
+        *tl.events("giving_up", "seq"),
+        *(e for e in tl.events("sitting_out", "seq") if e.detail.get("readmit_required")),
+    ]
+    for e in outs:
         errors = [
             x
             for x in tl.events("telescope_error", "seq")
@@ -666,7 +674,7 @@ async def test_a_night_of_faults(make_rig, tmp_path, seed):
                 f" ({e.detail.get('reason') or errors[-1].detail['error']})"
             )
     # I17: a disabled camera does not put its telescope out for the night.
-    for e in tl.events("giving_up", "seq"):
+    for e in outs:
         name = e.detail["telescope"]
         errors = [
             x
@@ -688,8 +696,10 @@ async def test_a_device_server_restarts_mid_night(make_rig, t2_gave_up):
     nothing wrong with it, and parking T2 by hand did not release it.
 
     Here, at the shipped timings, with ``park_before_close`` (MINERVA's): T2's
-    telescope server restarts 2 h in (``t2_gave_up``: after T2 gave up for
-    the night, and T2 is then parked by hand, as on the night), the weather
+    telescope server restarts 2 h in (``t2_gave_up``: after T2 sat out
+    until readmitted, the same error three times in a row -- it gave up for
+    the night before 2026-12-18 -- and T2 is then parked by hand, as on the
+    night), the weather
     closes the enclosure an hour later, and once it reopens T1 (and T2, if
     it still observes) must observe again. Without the reconnect on
     NotConnected (robofast/owner.py) no lease is ever granted again."""
@@ -723,9 +733,9 @@ async def test_a_device_server_restarts_mid_night(make_rig, t2_gave_up):
     try:
         if t2_gave_up:
             await asyncio.sleep(1800.0)
-            t2tel.fail("PWI2 closed")  # T2 errors until it gives up
+            t2tel.fail("PWI2 closed")  # T2 errors until it sits out until readmitted
             async with asyncio.timeout(3600.0):
-                while not t2.gave_up:
+                while not t2.readmit_required:
                     await asyncio.sleep(1.0)
             t2tel.unfail()
         await asyncio.sleep(t0 + 2 * 3600.0 - time.monotonic())
@@ -748,7 +758,7 @@ async def test_a_device_server_restarts_mid_night(make_rig, t2_gave_up):
     assert t1cam.exposures_started > n1, f"T1 held: no exposure {after}"
     assert t2tel.Connected
     if not t2_gave_up:
-        assert not t2.gave_up
+        assert not t2.gave_up and t2.sitting_out is None
         assert t2cam.exposures_started > n2, f"T2: no exposure {after}"
 
 
@@ -1556,3 +1566,175 @@ async def test_a_night_with_a_latched_estop(make_rig, estop):
         # Legacy's cadence, and nothing but CLEAR_FAULTS beyond the queries.
         assert cmds.count("CLEAR_FAULTS") >= night / 14.0 - 5
         assert set(cmds) <= {"STATUS", "GET_FAULTS", "CLEAR_FAULTS"}, set(cmds)
+
+
+class _FreezePDU:
+    """The PDU of a mount that freezes: a power cycle of its outlet clears
+    the freeze, unless ``dead`` (the hardware stays broken until the test
+    says so)."""
+
+    tels: ClassVar[dict[str, Any]] = {}
+    cycles: ClassVar[list[float]] = []
+    dead = False
+
+    def __init__(self, address: str) -> None:
+        self.tel = _FreezePDU.tels[address]
+
+    async def cycle(self, switch: int, action: str = "PowerCycle") -> None:
+        await self.off(switch)
+        await self.on(switch)
+
+    async def off(self, switch: int) -> None:
+        _FreezePDU.cycles.append(time.monotonic())
+
+    async def on(self, switch: int) -> None:
+        if not _FreezePDU.dead:
+            self.tel.unfail()
+
+
+def _freeze_ladder(name: str, tel: Any) -> RecoveryLadder:
+    """A mount that only a power cycle of its outlet brings back (MINERVA T4
+    2026-12-18): reconnect does nothing, the cycle (at most one per
+    ``min_interval``, 1800 s) clears it."""
+    address = f"pdu-{name}:1"
+    _FreezePDU.tels[address] = tel
+    return RecoveryLadder.from_config(
+        name,
+        {
+            "telescope": {
+                "steps": ["reconnect", "powercycle"],
+                "powercycle": {"pdu": address, "switch": 1, "boot_time": 60.0},
+                "max_powercycles": None,
+                "verify_timeout": 30.0,
+            }
+        },
+        pdu=_FreezePDU,
+    )
+
+
+async def test_regression_20261218_a_mount_that_freezes_three_times_stays_in_the_night(make_rig):
+    """MINERVA T4, night 2026-12-17/18 (and the guiders, 2026-12-17 01:39
+    UTC): a fault soon after a power cycle that worked ran no rung at all,
+    the ladder reported itself exhausted, and the telescope gave up for the
+    night; a relaunch restored the give-up. JDE 2026-12-18: a telescope that
+    excludes itself for the whole night is a failure; it may sit an
+    observation out, and must be ready for the next one.
+
+    Here, at the shipped timings: T2's mount freezes three times, at 1 h, at
+    5 h (4 h later) and at 5 h 25 min (25 min later, inside escalate_window
+    and inside the power cycle's min_interval). Only a power cycle clears it.
+    The first two climb to the cycle and T2 observes on. The third: the
+    cycle is refused (min_interval), the ladder is exhausted, T2 sits out
+    while T1 observes on; at a later observation boundary, past
+    min_interval, its ladder runs again, the cycle brings it back, and T2
+    rejoins and takes the next observation. It never gives up for the
+    night. Before: the third freeze gave T2 up for the night."""
+    plan = make(
+        [
+            group(
+                "a", telescopes=["t1"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+            group(
+                "b", telescopes=["t2"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+        ]
+    )  # fmt: skip
+    rig = make_rig(
+        safety=SHIPPED_SAFETY, seq=SHIPPED_SEQ, command_timeout=5.0, telescopes=2, plan=plan
+    )
+    rig.dome._travel = TRAVEL
+    for tel in rig.tels:
+        tel._slew_time, tel._park_time = 30.0, 40.0
+    t2tel, t2cam = rig.tels[1], rig.cams[1]
+    _FreezePDU.cycles, _FreezePDU.dead = [], False
+    t2 = rig.sequencer.units["t2"]
+    t2.recovery = _freeze_ladder("t2", t2tel)
+    tl = rig.timeline
+    serve = asyncio.create_task(plan.serve())
+    await rig.start()
+    t0 = time.monotonic()
+    counts = []
+    try:
+        for at in (3600.0, 5 * 3600.0, 5 * 3600.0 + 1500.0):
+            await asyncio.sleep(t0 + at - time.monotonic())
+            counts.append(t2cam.exposures_started)
+            t2tel.fail("t2 mount frozen: no answer")
+        await asyncio.sleep(t0 + 7 * 3600.0 - time.monotonic())
+        counts.append(t2cam.exposures_started)
+        await asyncio.sleep(t0 + 8 * 3600.0 - time.monotonic())
+    finally:
+        serve.cancel()
+    counts.append(t2cam.exposures_started)
+    # T2 took observations after each freeze (before the next), and in the
+    # last hour, well after the third.
+    assert all(b > a for a, b in itertools.pairwise(counts)), counts
+    assert not t2.gave_up and not tl.events("giving_up", "seq")
+    assert t2.sitting_out is None
+    [out] = tl.events("sitting_out", "seq")
+    assert out.detail["telescope"] == "t2" and not out.detail["readmit_required"]
+    assert "exhausted" in out.detail["reason"]
+    [back] = tl.events("rejoined", "seq")
+    assert "recovered by powercycle" in back.detail["how"]
+    # Back within min_interval and a recheck of the refused cycle.
+    assert back.t - out.t < 1800.0 + SequencerConfig().sit_out_recheck + 600.0
+    assert len(_FreezePDU.cycles) == 3
+    # T1 was never held up.
+    assert rig.cams[0].exposures_started > 60
+
+
+async def test_regression_20261218_a_lone_telescope_closes_recovers_and_reopens(make_rig):
+    """JDE 2026-12-18: with every telescope of an enclosure out, the
+    enclosure closes, but the sequencer keeps checking and reopens when one
+    rejoins (before, the night was over when every telescope gave up).
+
+    Here, at the shipped timings, one telescope alone: its mount freezes 1 h
+    in and stays broken for 2 h (no power cycle helps). Its ladder is
+    exhausted; it sits out; the generation ends and the enclosure closes.
+    It is checked every ``sit_out_recheck`` (its ladder again, within its
+    guards). Once the hardware works again its check passes, it rejoins, a
+    lease is asked for and granted, the enclosure reopens and it
+    observes."""
+    plan = make(
+        [
+            group(
+                "a", telescopes=["t1"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+        ]
+    )  # fmt: skip
+    rig = make_rig(
+        safety=SHIPPED_SAFETY, seq=SHIPPED_SEQ, command_timeout=5.0, telescopes=1, plan=plan
+    )
+    rig.dome._travel = TRAVEL
+    tel, cam = rig.tels[0], rig.cams[0]
+    tel._slew_time, tel._park_time = 30.0, 40.0
+    _FreezePDU.cycles, _FreezePDU.dead = [], True
+    unit = rig.sequencer.units["t1"]
+    unit.recovery = _freeze_ladder("t1", tel)
+    tl = rig.timeline
+    serve = asyncio.create_task(plan.serve())
+    await rig.start()
+    night = rig.tasks[-1]
+    t0 = time.monotonic()
+    try:
+        await asyncio.sleep(3600.0)
+        assert rig.dome_open() and cam.exposures_started > 0
+        tel.fail("t1 mount frozen: no answer")
+        await asyncio.sleep(1800.0)
+        assert unit.sitting_out is not None and rig.dome_closed()
+        assert not night.done(), "the night ended with its only telescope sitting out"
+        await asyncio.sleep(t0 + 3 * 3600.0 - time.monotonic())
+        _FreezePDU.dead = False
+        tel.unfail()  # the hardware works again
+        t_fixed, n = time.monotonic(), cam.exposures_started
+        opens = rig.dome.opens
+        await asyncio.sleep(SHIPPED_SAFETY["reopen_hold"] + 3600.0)
+    finally:
+        serve.cancel()
+    assert not unit.gave_up and unit.sitting_out is None
+    [back] = tl.events("rejoined", "seq")
+    assert back.t - t_fixed <= SequencerConfig().sit_out_recheck + 60.0
+    assert rig.dome.opens > opens and cam.exposures_started > n
+    assert not tl.events("giving_up", "seq") and not tl.events("night_over", "seq")

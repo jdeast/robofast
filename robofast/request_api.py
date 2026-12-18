@@ -1187,7 +1187,7 @@ class RequestApi:
                     reasons.append(f"fault: {sup['fault']}")
                 if not enc["sequencer"].get("running"):
                     reasons.append("sequencer not running")
-                if t.get("state") in ("unknown", "gave_up", "error", None):
+                if t.get("state") in ("unknown", "gave_up", "sitting_out", "error", None):
                     reasons.append(f"telescope {t.get('state') or 'unknown'}")
                 out[f"{self.config.site_code}.{name}.{tel}"] = [
                     {

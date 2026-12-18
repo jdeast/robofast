@@ -140,13 +140,13 @@ async def test_an_unrecoverable_unparked_mount_is_escalated_once(make_rig):
         with m.lock:
             m.disconnect()
             m.controller_down = True
-        await wait_until(lambda: unit.gave_up, 1800, every=1.0, what="gave up")
+        await wait_until(lambda: unit.sitting_out, 1800, every=1.0, what="sits out")
         t = time.monotonic()
         await asyncio.sleep(600.0)
     finally:
         await rig.stop()
     assert len(tl.events("recovery_start")) == 1
-    [gave] = tl.events("giving_up")
+    [gave] = tl.events("sitting_out")
     assert "not parked while waiting for a lease" in gave.detail["reason"]
     assert not [e for e in tl.events("recovery_start") if e.t > t]
     assert not tl.events("lease_granted")

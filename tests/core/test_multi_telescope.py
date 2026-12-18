@@ -73,36 +73,59 @@ async def test_one_camera_hangs_the_other_keeps_observing(make_rig):
     assert rig.dome_open() and not rig.parked(1)
     assert len(tl.events("observe_start")) == 1  # the same generation, same lease
     assert rig.supervisor.lease.live
-    # t1 retries after its backoff, fails again, and gives up; t2 carries on.
-    await wait_until(lambda: rig.sequencer.units["t1"].gave_up, 5, what="t1 gives up")
+    # t1 retries after its backoff, fails again (the same error twice:
+    # max_consecutive_errors 2 here), and sits out; t2 carries on.
+    t1 = rig.sequencer.units["t1"]
+    await wait_until(lambda: t1.readmit_required, 5, what="t1 sits out")
     since = time.monotonic()
     await wait_until(lambda: _frames(rig, "t2", since=since) >= 2, 3, what="t2 still going")
     assert not rig.sequencer.gave_up and rig.dome_open()
     print(f"camera hang: t1 safed {t_safe - t_hang:.2f} s after the hang; t2 kept observing")
 
 
-async def test_one_telescope_errors_repeatedly_gives_up_the_other_continues(make_rig):
+async def test_one_telescope_errors_repeatedly_sits_out_the_other_continues(make_rig):
+    """The same error max_consecutive_errors times in a row (2 here): an
+    incident, and the telescope sits out until let back in (JDE
+    2026-12-18); the other observes on. An operator's readmit lets it back
+    in once its check passes."""
     rig = make_rig(telescopes=2, exptime=0.3, count=1000)
     await _both_observing(rig)
     rig.cams[0].fail("camera gone")
     seq, tl = rig.sequencer, rig.timeline
-    await wait_until(lambda: seq.units["t1"].gave_up, 5, what="t1 gives up")
+    t1 = seq.units["t1"]
+    await wait_until(lambda: t1.readmit_required, 5, what="t1 sits out")
     errors = [e for e in tl.events("telescope_error") if e.detail["telescope"] == "t1"]
     assert [e.detail["errors"] for e in errors] == [1, 2]  # max_consecutive_errors = 2
     assert errors[1].t - errors[0].t >= 0.5  # error_backoff
-    assert tl.events("giving_up")[0].detail["telescope"] == "t1"
+    [out] = tl.events("sitting_out")
+    assert out.detail["telescope"] == "t1" and out.detail["readmit_required"]
+    assert "the same error 2 times in a row" in out.detail["reason"]
+    [inc] = tl.events("incident")
+    assert inc.detail["telescope"] == "t1" and "until let back in" in inc.detail["summary"]
+    assert not tl.events("giving_up") and not t1.gave_up
     assert rig.parked(0)
     since = time.monotonic()
     await wait_until(lambda: _frames(rig, "t2", since=since) >= 3, 3, what="t2 frames")
     assert rig.dome_open() and len(tl.events("observe_start")) == 1
     assert not seq.gave_up and seq.needs_operator
     assert not any(e.detail["telescope"] == "t2" for e in tl.events("telescope_error"))
-    # Weather now closes the enclosure: the next generation leaves t1 out.
+    # Weather now closes the enclosure: in the next generation t1 still sits
+    # out (no automatic check: only a readmit lets it back).
     rig.weather.set_safe(False)
     await wait_until(lambda: rig.dome_closed() and rig.parked(), BOUND, what="closed, parked")
     rig.weather.set_safe(True)
     await wait_until(lambda: len(tl.events("observe_start")) == 2, 5, what="generation 2")
-    assert tl.events("observe_start")[1].detail["telescopes"] == ["t2"]
+    n = rig.cams[0].exposures_started
+    since = time.monotonic()
+    await wait_until(lambda: _frames(rig, "t2", since=since) >= 3, 3, what="t2 frames")
+    assert rig.cams[0].exposures_started == n and t1.sitting_out is not None
+    # Fixed; an operator lets it back in: checked, it rejoins and observes.
+    rig.cams[0].unfail()
+    assert seq.readmit("t1", "jde", "camera replugged")
+    await wait_until(lambda: rig.cams[0].exposures_started > n, 5, what="t1 observes again")
+    assert t1.sitting_out is None and not t1.readmit_required
+    [back] = tl.events("rejoined")
+    assert back.detail["telescope"] == "t1"
 
 
 async def test_both_fail_the_enclosure_closes_during_the_backoff(make_rig):
@@ -116,12 +139,15 @@ async def test_both_fail_the_enclosure_closes_during_the_backoff(make_rig):
     tl = rig.timeline
     await wait_until(lambda: tl.events("lease_released"), BOUND, what="lease released")
     await wait_until(rig.dome_closed, BOUND)
-    await wait_until(lambda: rig.sequencer.gave_up, 5, what="every telescope gave up")
+    units = rig.sequencer.units.values()
+    await wait_until(lambda: all(u.readmit_required for u in units), 5, what="both sit out")
     assert len(tl.events("observe_start")) == 2
     gap = tl.events("observe_start")[1].t - tl.events("lease_released")[0].t
     assert gap >= 0.5
-    assert tl.events("night_over")
+    # Not the end of the night: the sequencer waits, closed, for a readmit.
     await wait_until(lambda: rig.dome_closed() and rig.parked(), 2)
+    assert not tl.events("night_over") and not rig.tasks[-1].done()
+    assert tl.events("all_sitting_out")
     assert_generations_disjoint(tl, "seq")
 
 
@@ -130,7 +156,8 @@ async def test_regression_20261210_both_backing_off_keeps_the_enclosure_open(mak
     generation and closed Aqawan 1 under a clear sky; legacy kept the roof
     open between targets. By default a telescope waiting out its backoff
     keeps the generation open: one generation, the enclosure open through
-    the backoffs, closed only when every telescope has given up."""
+    the backoffs, closed only when every telescope sits out (it is not
+    usable: JDE 2026-12-18)."""
     rig = make_rig(telescopes=2, safety=dict(reopen_hold=0.1))
     await _both_observing(rig)
     for cam in rig.cams:
@@ -140,10 +167,11 @@ async def test_regression_20261210_both_backing_off_keeps_the_enclosure_open(mak
         lambda: len(tl.events("telescope_backoff")) >= 2, BOUND, what="both backing off"
     )
     assert rig.dome_open() and not tl.events("lease_released")
-    await wait_until(lambda: rig.sequencer.gave_up, BOUND, what="every telescope gave up")
+    units = rig.sequencer.units.values()
+    await wait_until(lambda: all(u.sitting_out for u in units), BOUND, what="both sit out")
     await wait_until(lambda: tl.events("lease_released"), BOUND, what="lease released")
     assert len(tl.events("observe_start")) == 1
-    assert tl.events("night_over")
+    assert not tl.events("night_over")
     await wait_until(lambda: rig.dome_closed() and rig.parked(), BOUND)
     assert_generations_disjoint(tl, "seq")
 
@@ -156,7 +184,7 @@ async def test_a_buggy_plan_for_one_telescope_does_not_stop_the_other(make_rig):
 
     rig = make_rig(telescopes=2, plan=CallablePlan(plan))
     await rig.start()
-    await wait_until(lambda: rig.sequencer.units["t1"].gave_up, 5, what="t1 gives up")
+    await wait_until(lambda: rig.sequencer.units["t1"].sitting_out, 5, what="t1 sits out")
     since = time.monotonic()
     await wait_until(lambda: _frames(rig, "t2", since=since) >= 2, 3, what="t2 frames")
     assert rig.dome_open() and rig.parked(0)
@@ -219,7 +247,7 @@ async def test_denied_slew_never_reaches_the_mount_and_cleanup_still_parks(make_
     rig = make_rig(telescopes=2, slew_guard=guard)
     await rig.start()
     tl, seq = rig.timeline, rig.sequencer
-    await wait_until(lambda: seq.units["t1"].gave_up, 5, what="t1 gives up")
+    await wait_until(lambda: seq.units["t1"].sitting_out, 5, what="t1 sits out")
     assert "would collide" in tl.events("telescope_error")[0].detail["error"]
     sent = tl.commands(device="t1.telescope", outcome="sent")
     assert not [e for e in sent if e.what == "SlewToCoordinatesAsync"]
@@ -231,10 +259,10 @@ async def test_denied_slew_never_reaches_the_mount_and_cleanup_still_parks(make_
     assert seq.cleanups[0].all_parked and not seq.cleanups[0].errors
 
 
-async def test_a_single_telescope_denied_closes_and_gives_up(make_rig):
+async def test_a_single_telescope_denied_closes_and_sits_out(make_rig):
     rig = make_rig(slew_guard=DenyFor("t1"), safety=dict(reopen_hold=0.1))
     await rig.start()
-    await wait_until(lambda: rig.sequencer.gave_up, 5, what="gives up")
+    await wait_until(lambda: rig.sequencer.units["t1"].readmit_required, 5, what="sits out")
     await wait_until(lambda: rig.dome_closed() and rig.parked(), BOUND)
     sent = rig.timeline.commands(device="t1.telescope", outcome="sent")
     assert not [e for e in sent if e.what == "SlewToCoordinatesAsync"]

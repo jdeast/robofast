@@ -19,8 +19,12 @@ person**: it goes into the sequencer's status snapshot (``incidents``), the
 observer console shows it as an alarm with the summary as its detail, and
 the alarm notifier (docs/notifier.md) sends it, once, like any alarm. Many
 hardware faults cannot be fixed remotely, by a person or an agent: a
-telescope the agent does not bring back stays dropped for the night and the
-others observe on.
+telescope the agent does not bring back **sits out** while the others
+observe on (robofast/sequencer.py, "Sitting out"): after an exhausted ladder
+robofast checks it again at the next observation and lets it back in when
+the check passes; after the same error ``max_consecutive_errors`` times in a
+row (``repeat``) only the agent's retry (verified) or an operator's
+``readmit`` lets it back in.
 
 This module is the policy, the agent's runner and the summary; the
 sequencer (robofast/sequencer.py) drives it.
@@ -262,6 +266,9 @@ class Incident:
     #: The outcome's reason (robofast's own verification, the limit, ...).
     reason: str = ""
     finished: str | None = None
+    #: Opened for the same error ``max_consecutive_errors`` times in a row
+    #: (not an exhausted ladder): dropped, it is out until let back in.
+    repeat: bool = False
 
     @property
     def id(self) -> str:
@@ -277,7 +284,11 @@ class Incident:
         so the notifier sends each incident once."""
         what = {
             "recovered": "recovered after escalation",
-            "dropped": "dropped for the night, the others observe on",
+            "dropped": (
+                "sitting out until let back in, the others observe on"
+                if self.repeat
+                else "sitting out, the others observe on"
+            ),
         }.get(self.outcome, "escalated")
         return f"{self.telescope} {self.device} incident {self.number} ({self.started}): {what}"
 
@@ -295,8 +306,14 @@ class Incident:
         outcome = {
             "recovered": "RECOVERED: the device answered robofast's own check; "
             f"{self.telescope} rejoins the night.",
-            "dropped": f"DROPPED: {self.telescope} is out for the night; the other "
-            "telescopes observe on.",
+            "dropped": (
+                f"SITTING OUT: {self.telescope} is out until let back in (an operator's"
+                " readmit); the other telescopes observe on."
+                if self.repeat
+                else f"SITTING OUT: {self.telescope} is out; robofast checks it again at"
+                " the next observation and lets it back in when the check passes; the"
+                " other telescopes observe on."
+            ),
         }.get(self.outcome, "escalated (the agent is working)")
         lines += ["", f"Outcome: {outcome}"]
         if self.reason:
@@ -314,6 +331,7 @@ class Incident:
             "started": self.started,
             "finished": self.finished,
             "outcome": self.outcome,
+            "repeat": self.repeat,
             "agent": self.agent,
             "level": self.level,
             "text": self.text,

@@ -313,8 +313,11 @@ FAU cameras) is a device of the ladder. Any guider failure -- an
 acquisition that times out (night1108: T2 gave up after three "not guiding
 after 10 s" in a row, without trying anything), a guide camera that stops
 answering, a guider that fails mid-observation and cannot be restarted on its
-target (`guide_restarts`, sequencer module doc "Guiding lost") -- is a
-`GuiderError`, and
+target (`guide_restarts`, sequencer module doc "Guiding lost"), or
+`max_acquisition_failures` different targets in a row whose acquisitions
+failed (each alone is the target's failure; in a row the guide camera may
+be at fault: night 2026-12-17, T2's camera kept a 192 px window for
+4.6 h) -- is the guider's, and
 with a `guider` policy it climbs the guider's ladder before it counts
 towards giving up, exactly as the other devices (a recovered guider gets
 another try; an exhausted ladder gives the telescope up). The rungs,

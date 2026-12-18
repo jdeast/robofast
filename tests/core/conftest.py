@@ -135,8 +135,7 @@ class Rig:
         def over() -> bool:
             units = [u for u in seq.units.values() if u.active]
             return task.done() or (
-                seq._gen is None
-                and all(u.readmit_required and u.escalation is None for u in units)
+                seq._gen is None and all(u.readmit_required and u.escalation is None for u in units)
             )
 
         async with asyncio.timeout(timeout):

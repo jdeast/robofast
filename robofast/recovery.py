@@ -58,8 +58,9 @@ camera that stops answering) climbs its ladder, as for any other device.
 ``reconnect`` asks the service to close and open its camera again
 (``POST /reconnect``); ``restart`` is the hook that restarts the camera's
 driver (e.g. the ASCOM Remote server of an Alpaca guide camera) or the
-guider service itself; ``powercycle`` the guide camera's outlet (often with ``requires_pwi_stop``). Its check is the
-service's ``GET /status``, answering and not ``failed``.
+guider service itself; ``powercycle`` the guide camera's outlet (often
+with ``requires_pwi_stop``). Its check is the service's ``GET /status``,
+answering and not ``failed``.
 
 Every reconnection runs the device owner's ``on_connect`` hook: a cooled
 camera's cooler is set again there (robofast/cooling.py; MINERVA T1's

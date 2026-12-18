@@ -87,30 +87,103 @@ class AlpacaCamera:
         w = int(await d.get("CameraXSize", timeout=self.timeout))
         h = int(await d.get("CameraYSize", timeout=self.timeout))
         self._sensor = (w, h)
+        # Whatever was set before (by us, another client, or the driver's
+        # own restart) is unknown now: the next exposure sets it all again.
+        self._roi = None
+        self._gain = None
         for member in ("BinX", "BinY"):
             with contextlib.suppress(Exception):
                 await d.set(member, 1, timeout=self.timeout)
 
     async def close(self) -> None:
+        self._roi = None
+        self._gain = None
         aclose = getattr(self.driver, "aclose", None)
         if aclose is not None:
             await aclose()
 
-    async def _apply(self, roi: ROI, gain: float | None) -> None:
+    async def _put_window(self, roi: ROI) -> None:
         d, t = self.driver, self.timeout
-        if roi != self._roi:
-            await d.set("NumX", roi.width, timeout=t)
-            await d.set("NumY", roi.height, timeout=t)
-            await d.set("StartX", roi.x, timeout=t)
-            await d.set("StartY", roi.y, timeout=t)
-            self._roi = roi
-        if gain is not None and gain != self._gain:
-            await d.set("Gain", int(gain), timeout=t)
+        for member in ("BinX", "BinY"):
+            with contextlib.suppress(Exception):
+                await d.set(member, 1, timeout=t)
+        await d.set("NumX", roi.width, timeout=t)
+        await d.set("NumY", roi.height, timeout=t)
+        await d.set("StartX", roi.x, timeout=t)
+        await d.set("StartY", roi.y, timeout=t)
+
+    async def _read_window(self) -> ROI:
+        d, t = self.driver, self.timeout
+        return ROI(
+            int(await d.get("StartX", timeout=t)),
+            int(await d.get("StartY", timeout=t)),
+            int(await d.get("NumX", timeout=t)),
+            int(await d.get("NumY", timeout=t)),
+        )
+
+    async def _set_window(self, roi: ROI) -> None:
+        """Set the window and read it back; a camera that kept another
+        window gets it once more, then the guider is told (night
+        2026-12-17: T2's ASI174 sat at NumX 192 for 4.6 h while robofast
+        believed its own cached window)."""
+        self._roi = None
+        await self._put_window(roi)
+        got = await self._read_window()
+        if got != roi:
+            log.warning("%s: window reads back %s, set %s: setting it again", self.name, got, roi)
+            await self._put_window(roi)
+            got = await self._read_window()
+            if got != roi:
+                raise GuiderError(f"{self.name}: window reads back {got}, set {roi}")
+        self._roi = roi
+
+    async def _apply(self, roi: ROI, gain: float | None, *, force: bool = False) -> None:
+        if force or roi != self._roi:
+            await self._set_window(roi)
+        if gain is not None and (force or gain != self._gain):
+            await self.driver.set("Gain", int(gain), timeout=self.timeout)
             self._gain = gain
 
     async def expose(self, exposure: float, roi: ROI | None, gain: float | None) -> Frame:
         roi = roi or ROI(0, 0, *self._sensor)
         await self._apply(roi, gain)
+        arr, t_start, t_ready = await self._exposure(exposure)
+        if arr.shape != (roi.height, roi.width):
+            # The camera changed its window behind our back (another
+            # client, a driver reset): set it again and take the frame
+            # once more, never guide on a frame of the wrong window.
+            log.warning(
+                "%s: frame of %dx%d, window %s: setting the window again",
+                self.name,
+                arr.shape[1],
+                arr.shape[0],
+                roi,
+            )
+            await self._apply(roi, gain, force=True)
+            arr, t_start, t_ready = await self._exposure(exposure)
+            if arr.shape != (roi.height, roi.width):
+                self._roi = None
+                raise GuiderError(
+                    f"{self.name}: frame of {arr.shape[1]}x{arr.shape[0]} px"
+                    f" for window {roi} after setting it again"
+                )
+        self._index += 1
+        return Frame(
+            arr,
+            roi,
+            exposure,
+            t_start,
+            # The exposure ended no later than ImageReady and no earlier than
+            # start + exposure; take the earlier (readout is not latency the
+            # loop can remove).
+            min(t_start + exposure, t_ready),
+            index=self._index,
+            utc_end=datetime.now(UTC),
+            t_ready=self.clock.now(),
+        )
+
+    async def _exposure(self, exposure: float) -> tuple[np.ndarray, float, float]:
+        """One exposure: its frame ([row = y][column = x]), start and ready times."""
         d = self.driver
         t_start = self.clock.now()
         await d.call("StartExposure", exposure, True, timeout=self.timeout)
@@ -126,21 +199,7 @@ class AlpacaCamera:
         if arr.ndim != 2:
             raise GuiderError(f"{self.name}: image of shape {arr.shape}")
         # Alpaca images are [x][y]; frames are [row = y][column = x].
-        arr = arr.T
-        self._index += 1
-        return Frame(
-            arr,
-            ROI(roi.x, roi.y, arr.shape[1], arr.shape[0]),
-            exposure,
-            t_start,
-            # The exposure ended no later than ImageReady and no earlier than
-            # start + exposure; take the earlier (readout is not latency the
-            # loop can remove).
-            min(t_start + exposure, t_ready),
-            index=self._index,
-            utc_end=datetime.now(UTC),
-            t_ready=self.clock.now(),
-        )
+        return arr.T, t_start, t_ready
 
 
 class ZWOCamera:
@@ -190,6 +249,7 @@ class ZWOCamera:
             return cam, (int(info["MaxWidth"]), int(info["MaxHeight"]))
 
         self._cam, self._sensor = await asyncio.to_thread(_open)
+        self._mode = None  # a reopened camera has its window set again
 
     async def close(self) -> None:
         if self._cam is not None:

@@ -96,7 +96,9 @@ fails the rung at once, so ``home`` comes next), and no ``clock_error``
 worked is remembered: if the same device fails again within
 ``escalate_window`` the ladder starts one rung higher, and once every rung
 has been tried and it still fails, the telescope **gives up for the night**.
-A quiet ``escalate_window`` resets it.
+A quiet ``escalate_window`` resets it -- unless the same fault came back
+before the telescope next completed an observation: that rung did not help
+(:meth:`RecoveryLadder._unproven_rung`).
 
 Power cycling is guarded: only outlets the policy names (and the PDU
 server marks ``cycle``: never the enclosure controller, the weather
@@ -144,7 +146,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from robofast.cancel import isolated
-from robofast.escalation import EscalationPolicy
+from robofast.escalation import EscalationPolicy, fault_signature
 from robofast.owner import GrantRevoked
 
 log = logging.getLogger(__name__)
@@ -505,6 +507,9 @@ class RecoveryLadder:
         #: Per device: did the current powercycle attempt's PDU cycle happen.
         self._cycled: dict[str, bool] = {}
         self.history: list[RecoveryResult] = []
+        #: Per device: the rung that last recovered it and the fault it
+        #: recovered (:meth:`_unproven`), until the device is used again.
+        self._unproven: dict[str, tuple[int, str]] = {}
         #: Devices whose ladder the config skips on purpose (a ``_``-prefixed
         #: entry named after the device, e.g. ``_camera_skipped_dead_cooler``)
         #: -> that entry's key: reported as skipped, not as missing.
@@ -553,6 +558,7 @@ class RecoveryLadder:
         escalation brought it back)."""
         self.level.pop(kind, None)
         self.last_failure.pop(kind, None)
+        self._unproven.pop(kind, None)
 
     def restore_cycles(self, kind: str, ages: list[float]) -> None:
         """Tonight's earlier power cycles of ``kind``, ``ages`` s ago (an
@@ -596,6 +602,30 @@ class RecoveryLadder:
             return str(exc)
         return None
 
+    def worked(self) -> None:
+        """The telescope's devices were used and worked (an observation
+        completed): the rungs that last recovered them are proven."""
+        self._unproven.clear()
+
+    def _unproven_rung(self, kind: str, error: str | None, start: int) -> int:
+        """The rung to start ``kind``'s climb at: a rung that recovered the
+        device and the same fault came back at its next use did not help
+        (night 2026-12-16: the guider's rungs verified while every mount
+        call still answered NotConnected 0x407): a failed rung, whatever
+        ``escalate_window`` says, reported as such."""
+        prev = self._unproven.pop(kind, None)
+        if prev is None or error is None:
+            return start
+        i, sig = prev
+        if fault_signature(kind, error) != sig:
+            return start
+        rung = self.policies[kind].steps[i]
+        why = "the same fault came back at its next use"
+        log.warning("%s %s: recovery %s did not help: %s", self.telescope, kind, rung, why)
+        self.event("recovery_step", device=kind, step=rung, ok=False, error=why)
+        self.alarm(f"{self.telescope} {kind}: recovery {rung} did not help: {why}")
+        return max(start, i + 1)
+
     def device_for(self, error: str, names: dict[str, str]) -> str | None:
         """Which device an error came from: ``names`` maps device kind to
         its owner name (DeviceError messages start with it). A guider's
@@ -619,6 +649,7 @@ class RecoveryLadder:
         mount: MountAccess | None = None,
         check: Callable[[], Awaitable[Any]] | None = None,
         check_time: float = 0.0,
+        error: str | None = None,
     ) -> RecoveryResult:
         """Climb ``kind``'s ladder (module doc). ``reconnect()`` drops its
         client (it may return an awaitable: the guider's asks its service);
@@ -630,13 +661,14 @@ class RecoveryLadder:
         with ``requires_pwi_stop``. ``check()``, if given, runs after each
         rung's verify and must pass too (a camera's cooling fault: the CCD
         back at its setpoint, robofast/cooling.py), bounded by a further
-        ``check_time`` s."""
+        ``check_time`` s. ``error``: the failure that started the climb
+        (:meth:`_unproven_rung`)."""
         pol = self.policies[kind]
         now = self.clock()
         if now - self.last_failure.get(kind, -1e18) > pol.escalate_window:
             self.level[kind] = 0
         self.last_failure[kind] = now
-        start = self.level.get(kind, 0)
+        start = self.level[kind] = self._unproven_rung(kind, error, self.level.get(kind, 0))
         tried: list[tuple[str, str]] = []
         who = f"{self.telescope} {kind}"
         for i in range(start, len(pol.steps)):
@@ -678,6 +710,8 @@ class RecoveryLadder:
             tried.append((rung, "ok"))
             self.event("recovery_step", device=kind, step=rung, ok=True)
             self.alarm(f"{who}: recovered by {rung}")
+            if error is not None:
+                self._unproven[kind] = (i, fault_signature(kind, error))
             res = RecoveryResult(kind, tried, True, False)
             self.history.append(res)
             return res

@@ -745,6 +745,51 @@ def test_guider_errors_are_the_guiders():
     assert RecoveryLadder("t2", {}).device_for("GuiderError('guider t2: x')", names) is None
 
 
+async def test_regression_20261216_a_rung_whose_fault_comes_back_did_not_help():
+    """Night 2026-12-16: the guider's rungs verified (its status answered)
+    while every mount call still answered NotConnected 0x407; each was
+    reported as a recovery. Now a rung followed by the same fault at the
+    device's next use counts as failed: the climb goes on above it, even
+    after a quiet ``escalate_window``."""
+    events: list[tuple[str, dict]] = []
+    alarms: list[str] = []
+    lad = RecoveryLadder.from_config(
+        "t2",
+        {"guider": {**GUIDER_POLICY, "escalate_window": 0.0}},
+        sleep=no_sleep,
+        alarm=alarms.append,
+        event=lambda what, **kw: events.append((what, kw)),
+    )
+
+    async def probe(member):
+        return {"state": "idle"}
+
+    def recover(error):
+        return lad.recover("guider", reconnect=lambda: None, probe=probe, error=error)
+
+    fault = "GuiderError('guider t2: Action: not connected (0x407) at 01:32:10')"
+    again = "GuiderError('guider t2: Action: not connected (0x407) at 02:10:55')"
+    r = await recover(fault)
+    assert r.recovered and r.tried == [("reconnect", "ok")]
+    r = await recover(again)  # the same fault, its numbers aside
+    assert r.tried == [("restart", "ok")]
+    assert ("recovery_step", {"device": "guider", "step": "reconnect", "ok": False,
+            "error": "the same fault came back at its next use"}) in events  # fmt: skip
+    assert any("recovery reconnect did not help" in a for a in alarms)
+    r = await recover(again)  # the last rung did not help either: escalate
+    assert r.exhausted and r.tried == []
+
+    # Another fault, or the device used and working in between: the
+    # recovery stands (a quiet window starts the ladder again).
+    lad.reset("guider")
+    await recover(fault)
+    r = await recover("GuiderError('guider t2: camera did not reopen')")
+    assert r.tried == [("reconnect", "ok")]
+    lad.worked()
+    r = await recover("GuiderError('guider t2: camera did not reopen')")
+    assert r.tried == [("reconnect", "ok")]
+
+
 async def test_guider_ladder_on_the_guider_service(tmp_path):
     """The guider's rungs against the real service on its simulator:
     ``reconnect`` closes and opens the guide camera (POST /reconnect);

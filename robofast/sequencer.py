@@ -1131,6 +1131,11 @@ class SequencerConfig:
 PWI_BACKOFF_MAX = 120.0
 
 
+#: In the error of ``max_acquisition_failures`` failed acquisitions in a
+#: row: the guider's recovery ladder takes it (:meth:`Sequencer._recover_device`).
+ACQUISITIONS_FAILED = "targets in a row failed"
+
+
 def pwi_backoff(delay: float, outcome: str, interval: float) -> float:
     """The wait before a telescope's next PWI status read: ``interval``
     after a read that worked or was skipped; after a failure, the last wait
@@ -2461,6 +2466,8 @@ class Sequencer:
                 else:
                     self._report(unit, obs, "complete", taken)
                     unit.consecutive_errors = 0
+                    if unit.recovery is not None:
+                        unit.recovery.worked()
                 unit.last_unsupported = None
         finally:
             unit.idle = unit.exposing = False
@@ -3477,6 +3484,12 @@ class Sequencer:
         devices = self._devices(state, unit, tel, cam)
         if kind is None:
             kind = ladder.device_for(error, {k: o.name for k, (o, _) in devices.items()})
+        if kind is None and ACQUISITIONS_FAILED in error and "guider" in ladder.policies:
+            # The guider found nothing on target after target: its camera
+            # may be what is wrong (night 2026-12-17: T2's guide camera kept
+            # a 192 px window for 4.6 h); its ladder reconnects it, and the
+            # reopened camera has its window set again.
+            kind = "guider"
         if kind is None or (kind == "guider" and unit.guider is None):
             return None
         self._event("recovery_start", gen=state.gen, telescope=unit.name, device=kind)
@@ -3515,6 +3528,7 @@ class Sequencer:
                 mount=None if kind == "telescope" else mount,
                 check=check,
                 check_time=check_time,
+                error=error,
             )
         except GrantRevoked:
             return None  # fenced: the generation's cleanup takes over
@@ -4787,8 +4801,9 @@ class Sequencer:
         the target fails (counted towards its ``max_attempts``), not the
         telescope, so no device recovery and no give-up count. Only
         ``max_acquisition_failures`` different targets in a row make it the
-        telescope's error (its pointing, a blocked view): then the recovery
-        ladder (a home re-establishes the pointing) and the give-up count."""
+        telescope's error (its pointing, a blocked view, the guide camera):
+        then the guider's recovery ladder (it reconnects the guide camera,
+        which sets its window again) and the give-up count."""
         unit.acquisition_failed_targets.add(obs.name)
         n, most = len(unit.acquisition_failed_targets), self.config.max_acquisition_failures
         self._event(
@@ -4803,7 +4818,7 @@ class Sequencer:
         if n >= most:
             unit.acquisition_failed_targets.clear()
             raise DeviceError(
-                f"{unit.name}: acquisitions of {n} targets in a row failed"
+                f"{unit.name}: acquisitions of {n} {ACQUISITIONS_FAILED}"
                 f" (last {obs.name}: {exc}); the telescope's pointing or view?"
             ) from exc
         raise ObservationFailed(f"{obs.name}: {exc}") from exc

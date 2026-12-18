@@ -167,8 +167,15 @@ PWI restart the `restart` rung fails with "the mount is not homed" and
 With no such rung the ladder is exhausted and escalated. Every rung is
 bounded (`step_timeout` + `verify_timeout`) and raises an alarm (status
 snapshot, console, notifier) saying what was tried and how it went. A
-device that fails again within `escalate_window` (1 h) starts one rung above
-the last that worked; when no rung is left the ladder is **escalated**
+device that fails again within `escalate_window` (1 h) starts one rung
+above the last that worked (that rung did not hold), but never past the
+top rung: a repeat fault after a power cycle that worked, or after a climb
+that failed, goes to the power cycle again, and its guards (`min_interval`, `max_powercycles`,
+`max_failed_powercycles`) are the brake. The ladder is exhausted only when
+a rung ran in that climb and every rung from there up failed or was
+refused (MINERVA T4 2026-12-18 and the guiders 2026-12-17: a fault soon
+after a power cycle that worked used to be "exhausted" with no rung tried
+at all). An exhausted ladder is **escalated**
 (below): an agent hook, if configured, may try to fix it, and a person is
 always told. A telescope that is not brought back **gives up for the
 night** (`giving_up`, reason "recovery ladder exhausted (...); escalation:

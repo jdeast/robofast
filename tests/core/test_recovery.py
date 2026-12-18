@@ -140,18 +140,96 @@ async def test_power_cycle_then_exhausted_then_reset():
     r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=read)
     assert [o.split(":")[0] for _, o in r.tried] == ["failed", "failed", "ok"] and r.recovered
     assert pdu.cycled == [0] and pdu.actions == ["PowerCycle"]  # robofast's PDU server's
-    # It fails again soon after: the ladder starts above the rung that worked,
-    # finds none left, and gives up for the night.
+    # It fails again soon after: the ladder starts at the top rung again (the
+    # power cycle), whose nightly cap now refuses it: exhausted, by a rung
+    # that ran (test_regression_20261217_*).
     dev.broken = True
     t[0] = 100.0
-    r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe)
-    assert r.exhausted and not r.recovered and r.tried == []
+    r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=read)
+    assert r.exhausted and not r.recovered and [s for s, _ in r.tried] == ["powercycle"]
+    assert "already power-cycled 1 time(s) tonight" in r.tried[0][1] and pdu.cycled == [0]
     # After a quiet escalate_window it starts again from the bottom (but the
     # night's one power cycle is used up).
     t[0] = 100.0 + 3601.0
     r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=read)
     assert [s for s, _ in r.tried] == ["reconnect", "restart", "powercycle"]
     assert "already power-cycled 1 time(s) tonight" in r.tried[-1][1] and r.exhausted
+
+
+async def test_regression_20261217_repeat_fault_after_top_rung_climbs_to_it_again():
+    """MINERVA T4 2026-12-18 07:38 UTC and the guiders 2026-12-17 01:39 UTC: a
+    device fails again within escalate_window after its top rung (the power
+    cycle) brought it back. The ladder used to start above the top rung, run
+    nothing and report itself exhausted with no rung tried, and the telescope
+    gave up for the night. Now it starts at the rung that worked, and the
+    power-cycle guards are the brake."""
+    dev = Device(fixed_by="powercycle")
+    pdu = FakePDU(dev)
+    t = [0.0]
+    policy = {**FULL, "max_powercycles": None, "min_interval": 600}
+    lad = ladder(policy, pdu=pdu, clock=lambda: t[0])
+
+    async def failing_hook(h, timeout):
+        raise RuntimeError("the vendor software would not start")
+
+    lad.hook = failing_hook
+    r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=_parked)
+    assert r.recovered and r.tried[-1] == ("powercycle", "ok")
+    # Again 20 min later (inside escalate_window, past min_interval): the power
+    # cycle runs again, without the rungs below it.
+    dev.broken = True
+    t[0] = 1200.0
+    r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=_parked)
+    assert r.recovered and not r.exhausted and r.tried == [("powercycle", "ok")]
+    assert pdu.cycled == [0, 0]
+    # Again 5 min later: min_interval refuses the cycle. Exhausted, but by a
+    # rung that ran and said why (never tried=[]).
+    dev.broken = True
+    t[0] = 1500.0
+    r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=_parked)
+    assert r.exhausted and [s for s, _ in r.tried] == ["powercycle"]
+    assert "power-cycled 300 s ago" in r.tried[0][1] and pdu.cycled == [0, 0]
+    # A failed climb does not move the start: the next fault (past
+    # min_interval) is the power cycle again, which brings it back.
+    t[0] = 2500.0
+    r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=_parked)
+    assert r.recovered and r.tried == [("powercycle", "ok")]
+
+
+async def test_regression_20261217_a_failed_climb_still_runs_the_top_rung_next_time():
+    """After an exhausted climb, a repeat fault within escalate_window runs
+    the top rung again (the old ladder ran nothing and was exhausted at once);
+    a lower rung that worked but did not hold is still climbed past."""
+    dev = Device()
+    clock = Ticking()  # failing verifies run out their deadlines
+    hook_ok = [False]
+
+    async def hook(h, timeout):
+        if not hook_ok[0]:
+            raise RuntimeError("the vendor software would not start")
+        dev.broken = False
+        return "ok"
+
+    policy = {**FULL, "max_powercycles": None, "min_interval": 600}
+    pdu = FakePDU()
+    lad = ladder(policy, pdu=pdu, hook=hook, clock=clock)
+    r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=_parked)
+    assert r.exhausted and [s for s, _ in r.tried] == ["reconnect", "restart", "powercycle"]
+    clock.t += 700  # within escalate_window, past min_interval
+    hook_ok[0] = True
+    r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=_parked)
+    assert [s for s, _ in r.tried] == ["powercycle"] and r.exhausted
+    assert r.tried[0][1].startswith("failed")
+    assert pdu.cycled == [0, 0]
+    # A quiet escalate_window: from the bottom again, and the restart helps.
+    clock.t += 3700  # a quiet escalate_window
+    r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=_parked)
+    assert [s for s, _ in r.tried] == ["reconnect", "restart"] and r.recovered
+    # It did not hold: the next fault starts one rung higher.
+    dev.broken = True
+    clock.t += 700
+    r = await lad.recover("camera", reconnect=dev.reconnect, probe=dev.probe, others=_parked)
+    assert [s for s, _ in r.tried] == ["powercycle"]
 
 
 # -- power cycles in a row (JDE 2026-12-05) ---------------------------------------------

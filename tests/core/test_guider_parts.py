@@ -13,6 +13,7 @@ import pytest
 from robofast.guider.base import (
     ROI,
     Frame,
+    GuiderError,
     HardwareNotAllowed,
     MoveResult,
     TipTiltError,
@@ -488,6 +489,76 @@ async def test_alpaca_camera_backend_on_a_fake_camera():
     assert frame.data.shape == (16, 32) and frame.roi == ROI(8, 4, 32, 16)
     assert (cam.StartX, cam.StartY, cam.NumX, cam.NumY, cam.Gain) == (8, 4, 32, 16, 5)
     assert frame.t_end - frame.t_start == pytest.approx(0.01, abs=0.01)
+
+
+class StickyWindowCamera(FakeCamera):
+    """A camera that silently ignores the next ``ignore_numx`` PUTs of
+    ``NumX`` (night 2026-12-17: T2's ASI174 kept NumX 192 for 4.6 h)."""
+
+    def __init__(self, *a, **kw) -> None:
+        super().__init__(*a, **kw)
+        self.ignore_numx = 0
+        self.puts: list[tuple[str, object]] = []
+
+    async def set(self, member, value, *, timeout=None):
+        self.puts.append((member, value))
+        if member == "NumX" and self.ignore_numx > 0:
+            self.ignore_numx -= 1
+            await self._gate()
+            return
+        await super().set(member, value, timeout=timeout)
+
+
+async def test_regression_20261217_window_read_back_and_set_again():
+    cam = StickyWindowCamera(numx=64, numy=48)
+    ac = AlpacaCamera(cam, poll=0.001)
+    await ac.open()
+    cam.ignore_numx = 1  # the first NumX PUT is lost
+    frame = await ac.expose(0.01, ROI(8, 4, 32, 16), gain=None)
+    assert frame.data.shape == (16, 32) and frame.roi == ROI(8, 4, 32, 16)
+    assert (cam.StartX, cam.StartY, cam.NumX, cam.NumY) == (8, 4, 32, 16)
+    assert [v for m, v in cam.puts if m == "NumX"] == [32, 32]
+    # A camera that never takes it: the guider is told, it does not guide
+    # on another window.
+    cam.ignore_numx = 10
+    with pytest.raises(GuiderError, match="window reads back"):
+        await ac.expose(0.01, ROI(0, 0, 16, 16), gain=None)
+
+
+async def test_regression_20261217_window_changed_behind_the_cache():
+    cam = StickyWindowCamera(numx=256, numy=48)
+    ac = AlpacaCamera(cam, poll=0.001)
+    await ac.open()
+    roi = ROI(8, 4, 32, 16)
+    assert (await ac.expose(0.01, roi, gain=None)).data.shape == (16, 32)
+    cam.NumX = 192  # someone else (a driver reset, another client) set it
+    frame = await ac.expose(0.01, roi, gain=None)
+    assert frame.data.shape == (16, 32) and frame.roi == roi
+    assert cam.NumX == 32
+    # Still wrong after setting it again: an error, never a wrong frame.
+    cam.NumX = 192
+    cam.ignore_numx = 10
+    real_get = cam.get
+
+    async def lying_get(member, *, timeout=None):  # reads back what was asked
+        return 32 if member == "NumX" else await real_get(member, timeout=timeout)
+
+    cam.get = lying_get
+    with pytest.raises(GuiderError, match="frame of 192x16"):
+        await ac.expose(0.01, roi, gain=None)
+
+
+async def test_regression_20261217_reopen_sets_the_window_again():
+    cam = StickyWindowCamera(numx=64, numy=48)
+    ac = AlpacaCamera(cam, poll=0.001)
+    await ac.open()
+    roi = ROI(8, 4, 32, 16)
+    await ac.expose(0.01, roi, gain=3)
+    await ac.close()
+    await ac.open()  # the ladder's reconnect
+    cam.puts.clear()
+    await ac.expose(0.01, roi, gain=3)
+    assert {m for m, _ in cam.puts} >= {"NumX", "NumY", "StartX", "StartY", "Gain"}
 
 
 # -- the hardware gate -------------------------------------------------------------------

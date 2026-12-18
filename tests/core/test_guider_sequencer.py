@@ -331,6 +331,53 @@ async def test_acquisitions_failing_in_a_row_become_the_telescopes_error(make_ri
     assert len(errors) == 1 and "of 2 targets in a row" in errors[0].detail["error"]
 
 
+async def test_regression_20261217_acquisitions_failing_in_a_row_climb_the_guiders_ladder(
+    make_rig,
+):
+    # Night 2026-12-17: T2's guide camera kept a 192 px window for 4.6 h;
+    # every acquisition found no star, the error matched no device, and
+    # the telescope only backed off. Now the guider's ladder takes it: its
+    # reconnect reopens the camera (which sets its window again).
+    from robofast.recovery import RecoveryLadder
+
+    async def no_sleep(s):
+        await asyncio.sleep(0)
+
+    class SkipFailed(StaticPlan):
+        def report(self, telescope, obs, outcome, frames, files=None):
+            super().report(telescope, obs, outcome, frames, files)
+            if outcome == "failed":
+                self.queues[telescope].popleft()
+
+    obs = [{"name": f"x{i}", "exptime": 0.1, "count": 1, "guide": True} for i in range(3)]
+    plan = SkipFailed(obs, ["t1"])
+    rig = make_rig(
+        plan=plan,
+        seq=dict(max_consecutive_errors=3, max_acquisition_failures=2, error_backoff=0.1),
+    )
+    unit = rig.sequencer.units["t1"]
+    g = unit.guider = FakeGuider(
+        rig.timeline, fail_start="no star found", fail_cls=AcquisitionFailed
+    )
+    reconnects = []
+
+    async def reconnect():
+        reconnects.append(1)
+        g.fail_start = None  # the camera's window is right again
+
+    async def status():
+        return {"state": "idle"}
+
+    g.reconnect, g.status = reconnect, status
+    unit.recovery = RecoveryLadder.from_config(
+        "t1", {"guider": {"steps": ["reconnect"], "verify_timeout": 0.05}}, sleep=no_sleep
+    )
+    await _run(rig)
+    [done] = _events(rig, "recovery_done")
+    assert done.detail["device"] == "guider" and done.detail["recovered"]
+    assert reconnects == [1] and plan.history[-1] == ("t1", "x2", "complete", 1)
+
+
 async def test_the_guider_client_tells_a_failed_acquisition_from_a_broken_guider():
     from robofast.guider.service import acquisition_reason
 

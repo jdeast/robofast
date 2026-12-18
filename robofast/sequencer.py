@@ -2466,8 +2466,6 @@ class Sequencer:
                 else:
                     self._report(unit, obs, "complete", taken)
                     unit.consecutive_errors = 0
-                    if unit.recovery is not None:
-                        unit.recovery.worked()
                 unit.last_unsupported = None
         finally:
             unit.idle = unit.exposing = False
@@ -3528,7 +3526,6 @@ class Sequencer:
                 mount=None if kind == "telescope" else mount,
                 check=check,
                 check_time=check_time,
-                error=error,
             )
         except GrantRevoked:
             return None  # fenced: the generation's cleanup takes over

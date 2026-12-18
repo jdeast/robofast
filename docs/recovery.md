@@ -168,12 +168,7 @@ With no such rung the ladder is exhausted and escalated. Every rung is
 bounded (`step_timeout` + `verify_timeout`) and raises an alarm (status
 snapshot, console, notifier) saying what was tried and how it went. A
 device that fails again within `escalate_window` (1 h) starts one rung above
-the last that worked. A rung that "worked" but whose fault comes back,
-the same (numbers aside), before the telescope next completes an
-observation did not help (night 2026-12-16: the guider's rungs verified
-while every mount call still answered NotConnected): it is reported as
-failed and the climb goes on above it even after a quiet
-`escalate_window`. When no rung is left the ladder is **escalated**
+the last that worked; when no rung is left the ladder is **escalated**
 (below): an agent hook, if configured, may try to fix it, and a person is
 always told. A telescope that is not brought back **gives up for the
 night** (`giving_up`, reason "recovery ladder exhausted (...); escalation:

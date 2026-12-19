@@ -47,7 +47,10 @@ def config(server, sim, **tel) -> dict:
                 **tel,
             },
             # No restart hook: not touched.
-            "t9": {"telescope": "127.0.0.1:9/0", "recovery": {"telescope": {"steps": ["reconnect"]}}},
+            "t9": {
+                "telescope": "127.0.0.1:9/0",
+                "recovery": {"telescope": {"steps": ["reconnect"]}},
+            },
         },
     }
 
@@ -64,7 +67,7 @@ async def _parked(server) -> None:
     owner.close()
 
 
-async def test_restart_rehomes_parks_and_checks_the_clock(pwi2):
+async def test_restart_rehomes_parks_and_checks_the_clock(pwi2):  # noqa: F811 (test_pwi_recovery fixture)
     sim, server = pwi2()
     await _parked(server)
     events: list = []
@@ -87,24 +90,20 @@ async def test_restart_rehomes_parks_and_checks_the_clock(pwi2):
     assert ("pwi_daily_done", r) in events
 
 
-async def test_a_telescope_that_is_not_parked_is_not_touched(pwi2):
+async def test_a_telescope_that_is_not_parked_is_not_touched(pwi2):  # noqa: F811 (test_pwi_recovery fixture)
     sim, server = pwi2()
     before = len(sim.model.commands)
-    status, reports = await pwi_daily.run(
-        config(server, sim), now=_when(up=True), sleep=no_sleep
-    )
+    status, reports = await pwi_daily.run(config(server, sim), now=_when(up=True), sleep=no_sleep)
     assert status == 2
     assert reports == [{"telescope": "t1", "refused": "t1 is not parked"}]
     assert not any("connect" in c or "findhome" in c for c in sim.model.commands[before:])
 
 
-async def test_refused_at_night(pwi2):
+async def test_refused_at_night(pwi2):  # noqa: F811 (test_pwi_recovery fixture)
     sim, server = pwi2()
     await _parked(server)
     before = len(sim.model.commands)
-    status, reports = await pwi_daily.run(
-        config(server, sim), now=_when(up=False), sleep=no_sleep
-    )
+    status, reports = await pwi_daily.run(config(server, sim), now=_when(up=False), sleep=no_sleep)
     assert status == 2 and "the Sun is at" in reports[0]["refused"]
     assert sim.model.commands[before:] == [] or all(
         c.startswith(("system", "mount:status")) for c in sim.model.commands[before:]
@@ -143,7 +142,7 @@ def test_only_telescopes_with_a_restart_hook():
     assert list(pol.steps) == ["restart", "home"]
 
 
-async def test_check_only_touches_nothing(pwi2):
+async def test_check_only_touches_nothing(pwi2):  # noqa: F811 (test_pwi_recovery fixture)
     sim, server = pwi2()
     await _parked(server)
     before = len(sim.model.commands)

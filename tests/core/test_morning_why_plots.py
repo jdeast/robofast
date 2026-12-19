@@ -347,6 +347,7 @@ def _at(spans, h, m, s=0, day=16):
 
 
 def test_regression_20261215_hold_lines_are_events():
+    pytest.importorskip("matplotlib")  # _n1215 renders the plots
     inp, _ = _n1215()
     holds = [e for e in inp.events if e["what"] == "operator_hold"]
     first = next(e for e in holds if e["detail"]["telescopes"] == ["t1", "t2"])

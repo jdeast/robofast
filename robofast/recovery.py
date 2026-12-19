@@ -1,5 +1,7 @@
 """The recovery ladder: what the sequencer tries when a device fails, before
-it gives up on a telescope for the night (docs/recovery.md).
+the telescope escalates and sits out (docs/recovery.md; a telescope that
+sits out is checked again at the next observation and rejoins when its
+check passes: robofast/sequencer.py, "Sitting out").
 
 Legacy MINERVA had ``recover()``, ``killPWI``/``restartPWI`` and
 ``powercycle`` in ``cdk700.py``, called ad hoc. Here each device of a
@@ -52,13 +54,13 @@ rungs to climb, in order:
 The ``guider`` is a device too (the guider service of
 :mod:`robofast.guider.service` and its camera, the FAU camera on MINERVA):
 any guider failure (``GuiderError``: an acquisition that times out, a
-camera that stops answering) climbs its ladder before it counts towards
-giving up, as for any other device. ``reconnect`` asks the service to close
-and open its camera again (``POST /reconnect``); ``restart`` is the hook
-that restarts the camera's driver (e.g. the ASCOM Remote server of an
-Alpaca guide camera) or the guider service itself; ``powercycle`` the guide
-camera's outlet (often with ``requires_pwi_stop``). Its check is the
-service's ``GET /status``, answering and not ``failed``.
+camera that stops answering) climbs its ladder, as for any other device.
+``reconnect`` asks the service to close and open its camera again
+(``POST /reconnect``); ``restart`` is the hook that restarts the camera's
+driver (e.g. the ASCOM Remote server of an Alpaca guide camera) or the
+guider service itself; ``powercycle`` the guide camera's outlet (often
+with ``requires_pwi_stop``). Its check is the service's ``GET /status``,
+answering and not ``failed``.
 
 Every reconnection runs the device owner's ``on_connect`` hook: a cooled
 camera's cooler is set again there (robofast/cooling.py; MINERVA T1's
@@ -404,7 +406,8 @@ class RecoveryResult:
     #: The rungs tried and how each went.
     tried: list[tuple[str, str]]
     recovered: bool
-    #: A rung ran in this climb and every rung from there up failed.
+    #: A rung ran in this climb and every rung from there up failed: escalate
+    #: (the telescope then sits out: robofast/sequencer.py).
     exhausted: bool
 
 

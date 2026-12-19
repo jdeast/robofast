@@ -206,8 +206,9 @@ async def test_regression_20261130_the_power_cycle_count_is_per_night_not_per_ru
 ):
     """max_powercycles 1 a night: the evening run's power cycle brings t1's
     camera back; when it fails again in the morning run, the ladder may not
-    cycle it a second time (exhausted: t1 gives up). A restart later that
-    night keeps t1 out without touching it. The next night may cycle again."""
+    cycle it a second time (exhausted: t1 sits out, and the run ends when
+    only dark work is left for it). A restart later that night checks t1
+    again (still out: no second cycle). The next night may cycle again."""
     rig = make_rig(telescopes=2)
     await rig.start(sequencer=False)
     cam = rig.cams[0]
@@ -222,23 +223,39 @@ async def test_regression_20261130_the_power_cycle_count_is_per_night_not_per_ru
 
     cam.fail("Camera Init error")
     morning = await run(build_run(rig, MORNING, path, pdu, cooling=False))
-    [done] = ev(morning, "recovery_done", "t1")
+    done = ev(morning, "recovery_done", "t1")[0]
     assert not done.detail["recovered"]
     assert any("already power-cycled 1 time(s) tonight" in t for t in done.detail["tried"])
     assert pdu.cycles == [2]  # not a second time tonight
-    assert morning.units["t1"].gave_up and morning.needs_operator
+    m = morning.units["t1"]
+    assert m.sitting_out is not None and not m.gave_up and morning.needs_operator
+    assert ev(morning, "sitting_out_dark_only")
     [inc] = ev(morning, "incident", "t1")
     assert inc.detail["incident"] == "t1-camera-1"  # the evening's recovered: no incident
 
-    # A restart the same night: t1 stays given up, nothing is tried on it.
+    # A restart the same night: t1 is checked again, still out; no second
+    # power cycle, no error, no new incident.
     restart = await run(build_run(rig, MORNING + timedelta(minutes=30), path, pdu, cooling=False))
-    assert restart.units["t1"].gave_up
-    assert not ev(restart, "telescope_error", "t1") and not ev(restart, "recovery_start")
+    r = restart.units["t1"]
+    assert r.sitting_out is not None and not r.gave_up
+    assert ev(restart, "sit_out_check", "t1") and not ev(restart, "telescope_error", "t1")
+    assert pdu.cycles == [2] and not ev(restart, "incident", "t1")
     assert not restart.needs_operator
     saved = json.loads(path.read_text())["telescopes"]["t1"]
-    assert "recovery ladder exhausted (camera)" in saved["gave_up"]
+    assert "recovery ladder exhausted (camera)" in saved["sitting_out"]
+    assert saved["gave_up"] is None
 
-    # The next night: a new allowance.
+    # It is fixed before the next run of the night: that run's check lets it
+    # back in, and it takes its frames.
+    cam.unfail()
+    n = cam.exposures_started
+    later = await run(build_run(rig, MORNING + timedelta(minutes=60), path, pdu, cooling=False))
+    assert later.units["t1"].sitting_out is None and ev(later, "rejoined", "t1")
+    assert cam.exposures_started > n and pdu.cycles == [2]
+    assert json.loads(path.read_text())["telescopes"]["t1"]["sitting_out"] is None
+
+    # The next night (failing again): a new allowance.
+    cam.fail("Camera Init error")
     nxt = await run(build_run(rig, NEXT_EVENING, path, pdu, cooling=False))
     [done] = ev(nxt, "recovery_done", "t1")
     assert done.detail["recovered"] and pdu.cycles == [2, 2]

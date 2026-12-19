@@ -99,6 +99,7 @@ ACTIONS = (
     "clear_faults",
     "emergency_close",
     "clear_spectrograph",
+    "readmit",
     "manual",
     "duty",
     "mode",
@@ -110,6 +111,7 @@ CONFIRM = (
     "clear_faults",
     "emergency_close",
     "clear_spectrograph",
+    "readmit",
     "mode",
 )
 #: Actions that the per-token action rate limit never blocks (closing is the
@@ -857,6 +859,23 @@ class Console:
         enc = self._enclosure(body)
         if action in ("pause", "resume", "stop", "park"):
             return await self._hold(enc, action, operator, reason, body.get("telescope"))
+        if action == "readmit":
+            # Let a telescope that sits out back in (docs/recovery.md, "When
+            # recovery fails"): the sequencer checks it first.
+            tel = body.get("telescope")
+            if tel not in enc.telescopes:
+                raise ApiError(400, f"telescope: one of {enc.telescopes}")
+            if enc.control_dir is None:
+                raise ApiError(409, f"{enc.name} has no operator_control: readmit needs it")
+            cid = send_command(
+                enc.control_dir, "readmit", [str(tel)], operator=operator, reason=reason
+            )
+            return {
+                "enclosure": enc.name,
+                "telescope": tel,
+                "command": cid,
+                "applied": await self._applied(enc, cid),
+            }
         if action == "clear_spectrograph":
             # The sequencer's own clear (docs/rv_night.md), through the
             # command box: the console never talks to the spectrograph.

@@ -545,7 +545,7 @@ async def test_the_lamp_goes_off_when_the_camera_fails(serve, make_rig):
     await rig.start()
     await wait_until(lambda: rig.cams[0].exposures_started >= 1, 5.0)
     rig.cams[0].fail("camera gone")
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 15)
+    await rig.until_over(15)
     assert plan.history[0][2] == "failed"
     assert s.sim.lit() == [3, 5]
     assert _events(rig, "lamp_off")
@@ -573,7 +573,7 @@ async def test_a_lamp_switched_off_under_the_frames_fails_the_observation(serve,
     await wait_until(lambda: rig.cams[0].exposures_started >= 1, 5.0)
     other = Client(s, client_id=99).connect()
     await asyncio.to_thread(other.put, "setswitch", Id=0, State=False)
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 15)
+    await rig.until_over(15)
     errors = _events(rig, "telescope_error")
     assert errors and "went off" in errors[0].detail["error"]
     assert plan.history[0][2] == "failed" and s.sim.lit() == [3, 5]

@@ -57,8 +57,15 @@ class TelescopeNight:
 
     def __init__(self, d: dict[str, Any] | None = None) -> None:
         d = d or {}
-        #: Why it gave up for the night (None: it did not).
+        #: Why it is out for the rest of the night (None: it is not): only
+        #: what no check can clear (robofast/sequencer.py, "Sitting out").
         self.gave_up: str | None = _str_or_none(d.get("gave_up"))
+        #: Why it is sitting out now (None: it is not), the device whose
+        #: check lets it back, and whether only an agent's retry or an
+        #: operator's readmit may (robofast/sequencer.py, "Sitting out").
+        self.sitting_out: str | None = _str_or_none(d.get("sitting_out"))
+        self.sit_out_device: str | None = _str_or_none(d.get("sit_out_device"))
+        self.readmit_required = bool(d.get("readmit_required", False))
         #: Why its camera is disabled for the night (None: it is not).
         self.camera_disabled: str | None = _str_or_none(d.get("camera_disabled"))
         #: Power cycles by device kind: when (the sequencer's clock, UTC).
@@ -88,6 +95,9 @@ class TelescopeNight:
     def to_dict(self) -> dict[str, Any]:
         return {
             "gave_up": self.gave_up,
+            "sitting_out": self.sitting_out,
+            "sit_out_device": self.sit_out_device,
+            "readmit_required": self.readmit_required,
             "camera_disabled": self.camera_disabled,
             "powercycles": {k: [t.isoformat() for t in v] for k, v in self.powercycles.items()},
             "failed_powercycles": dict(self.failed_powercycles),

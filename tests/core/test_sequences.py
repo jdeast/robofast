@@ -391,7 +391,7 @@ async def test_a_failure_mid_sequence_still_cleans_up(servers, make_rig):
     await rig.start()
     await wait_until(lambda: rig.cams[0].exposures_started >= 1, 30.0, what="exposing")
     rig.cams[0].fail("camera gone")
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 60)
+    await rig.until_over(60)
     assert plan.history[0][2] == "failed"
     assert lamps.sim.lit() == [3, 5] and stage_at(stage, 0.0)
 

@@ -562,7 +562,7 @@ function render(doc) {
     const st = x.state;
     return h("div", {class: "card"},
       h("h3", {}, (multi ? name + " / " : "") + t, " ",
-        badge(fmt(st), st === "observing" ? "ok" : (st === "gave_up" || st === "backoff") ? "bad" : "warn"),
+        badge(fmt(st), st === "observing" ? "ok" : (st === "gave_up" || st === "sitting_out" || st === "backoff") ? "bad" : "warn"),
         x.exposing ? badge("exposing", "ok") : null,
         x.hold ? badge("held: " + x.hold.action, "warn") : null),
       kv([
@@ -574,8 +574,11 @@ function render(doc) {
         ["last frame", v.last_frame_start ? fmt(v.last_frame_start.value) + " (" + val("last_frame_exptime", 1) + ")" : "—"],
         x.hold ? ["hold", x.hold.action + " by " + x.hold.operator + ", " + ago(x.hold.since) + ": " + x.hold.reason] : null,
         x.consecutive_errors ? ["errors", fmt(x.consecutive_errors)] : null,
+        x.sitting_out ? ["sitting out", (x.readmit_required ? "until readmitted: " : "") + x.sitting_out] : null,
       ]),
       h("div", {class: "actions"},
+        (x.sitting_out || x.state === "gave_up") ? opButton("readmit", "readmit", {enclosure: name, telescope: t}, "Readmit " + t,
+          "Let " + t + " back in: robofast checks it at once (its own check, then its recovery ladder) and it rejoins when the check passes.", true) : null,
         x.hold ? opButton("resume", "resume", {enclosure: name, telescope: t}, "Resume " + t, "Lift the hold on " + t + ".", false)
           : opButton("pause", "pause", {enclosure: name, telescope: t}, "Pause " + t,
               t + " finishes its current exposure, then holds. The roof is not touched.", false),

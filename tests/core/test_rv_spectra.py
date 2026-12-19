@@ -396,7 +396,7 @@ def rv_rig(make_rig, tmp_path, plan, *, seq=None, **kw):
 
 async def run_to_end(rig, timeout=20.0):
     await rig.start()
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), timeout)
+    await rig.until_over(timeout)
 
 
 def events(rig, what):
@@ -618,7 +618,7 @@ async def test_a_member_failing_mid_exposure_does_not_kill_the_spectrum(make_rig
     leader = events(rig, "spectrum_session")[0].detail["telescope"]
     member = "t2" if leader == "t1" else "t1"
     rig.guiders[int(member[1]) - 1].fail = "star lost 4 times"
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    await rig.until_over(20)
     [rec] = rig.sequencer.spectrum_records
     assert rec["telescopes"] == ["t1", "t2"] and rec["telescopes_end"] == [leader]
     assert "star lost" in rec["dropped"][member]
@@ -648,7 +648,7 @@ async def test_regression_20261215_a_guider_failing_mid_spectrum_is_restarted(ma
 
     g.start = start
     g.fail = "star lost 4 times"
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    await rig.until_over(20)
     [rec] = rig.sequencer.spectrum_records
     assert rec["telescopes"] == rec["telescopes_end"] == ["t1", "t2"]
     assert not rec["dropped"] and rec["guide_restarts"] == {member: 1}
@@ -689,12 +689,12 @@ async def test_the_leader_failing_mid_exposure_keeps_the_spectrum(make_rig, tmp_
     # The dropped leader is made safe at once, while the spectrum goes on.
     await wait_until(lambda: rig.parked(i), 5, what="leader parked")
     assert rig.spec.jobs[1]["state"] == "running"
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    await rig.until_over(20)
     [rec] = rig.sequencer.spectrum_records
     assert rec["telescopes_end"] == [member] and leader in rec["dropped"]
-    # Reported complete, then the leader's error handled (it gave up).
+    # Reported complete, then the leader's error handled (it sits out).
     assert (leader, "rv1", "complete", 1) in plan.history
-    assert rig.sequencer.units[leader].gave_up
+    assert rig.sequencer.units[leader].sitting_out
 
 
 async def test_every_telescope_failing_aborts_the_spectrum(make_rig, tmp_path):
@@ -704,12 +704,12 @@ async def test_every_telescope_failing_aborts_the_spectrum(make_rig, tmp_path):
     await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
     for g in rig.guiders:
         g.fail = "clouds"
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    await rig.until_over(20)
     assert rig.spec.jobs[1]["state"] == "aborted"
     aborts = [d for w, d in rig.spec.calls if w == "abort"]
     assert aborts and "dropped out" in aborts[0]["reason"]
     assert not rig.sequencer.spectrum_records
-    assert all(u.gave_up for u in rig.sequencer.units.values())
+    assert all(u.sitting_out for u in rig.sequencer.units.values())
 
 
 async def test_regression_20261213_a_lost_feed_stops_and_keeps_the_exposure(make_rig, tmp_path):
@@ -725,7 +725,7 @@ async def test_regression_20261213_a_lost_feed_stops_and_keeps_the_exposure(make
     await asyncio.sleep(1.0)
     for g in rig.guiders:
         g.fail = "wind"
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    await rig.until_over(20)
     job = rig.spec.jobs[1]
     assert job["state"] == "done" and job["results"][0]["ended_by"] == "stop"
     assert 0.5 < job["results"][0]["exptime"] < 6.0
@@ -748,7 +748,7 @@ async def test_a_feed_lost_early_still_aborts_the_exposure(make_rig, tmp_path):
     await wait_until(lambda: rig.spec.science(), 10, what="spectrum started")
     for g in rig.guiders:
         g.fail = "clouds"
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), 20)
+    await rig.until_over(20)
     assert rig.spec.jobs[1]["state"] == "aborted"
     assert not [d for w, d in rig.spec.calls if w == "stop"]
     assert not events(rig, "spectrum_feed_lost_stop")

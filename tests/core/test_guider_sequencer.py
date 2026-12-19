@@ -53,8 +53,10 @@ def _events(rig, what, source="seq"):
 
 
 async def _run(rig, timeout=10):
+    """The night, until it ends or its telescope sits out until let back in
+    (max_consecutive_errors 1 here: the first error)."""
     await rig.start()
-    await asyncio.wait_for(asyncio.shield(rig.tasks[-1]), timeout)
+    await rig.until_over(timeout)
 
 
 async def test_guided_observation_starts_checks_and_stops_the_guider(make_rig):

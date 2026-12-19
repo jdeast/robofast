@@ -186,7 +186,12 @@ class LogStream:
         for t, (st, g) in b["telescopes"].items():
             st0, g0 = a["telescopes"].get(t, (None, None))
             if st0 is not None and st0 != st:
-                add(name, t, "alarm" if st == "gave_up" else "info", f"{t}: {st0} → {st}")
+                add(
+                    name,
+                    t,
+                    "alarm" if st in ("gave_up", "sitting_out") else "info",
+                    f"{t}: {st0} → {st}",
+                )
             if g0 is not None and g0 != g and g is not None:
                 level = "alarm" if g == "failed" else "warning" if g == "lost" else "info"
                 add(name, f"{t}-guider", level, f"{t} guider: {g0} → {g}")

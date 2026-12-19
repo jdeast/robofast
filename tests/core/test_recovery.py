@@ -626,7 +626,7 @@ async def test_sequencer_climbs_the_ladder_and_observes_on(make_rig):
     )
 
 
-async def test_sequencer_gives_up_when_the_ladder_is_exhausted(make_rig):
+async def test_sequencer_sits_out_when_the_ladder_is_exhausted(make_rig):
     rig = make_rig(exptime=0.05, count=3, telescopes=2, seq={"error_backoff": 0.1})
     cam = FlakyCamera()
     unit = rig.sequencer.units["t1"]
@@ -639,10 +639,11 @@ async def test_sequencer_gives_up_when_the_ladder_is_exhausted(make_rig):
     await rig.start()
     await wait_until(lambda: cam.exposures_started >= 1, timeout=10)
     cam.broken = True
-    await wait_until(lambda: unit.gave_up, timeout=20)
-    [give] = rig.timeline.events("giving_up")
+    await wait_until(lambda: unit.sitting_out is not None, timeout=20)
+    [give] = rig.timeline.events("sitting_out")
     assert "recovery ladder exhausted" in give.detail["reason"]
-    assert give.detail["errors"] == 1  # the ladder, not the error count, gave up
+    assert give.detail["errors"] == 1  # the ladder, not the error count
+    assert not give.detail["readmit_required"] and not unit.gave_up
     assert any("recovery ladder exhausted" in a for a in unit.alarms)
     [inc] = rig.timeline.events("incident")
     assert "no agent configured" in inc.detail["summary"]
@@ -941,7 +942,7 @@ async def test_sequencer_climbs_the_guiders_ladder_before_giving_up(make_rig):
     assert "t1 guider: recovered by reconnect" in unit.alarms
 
 
-async def test_a_guider_that_never_recovers_gives_the_telescope_up(make_rig):
+async def test_a_guider_that_never_recovers_sits_the_telescope_out(make_rig):
     from robofast.plan import StaticPlan
 
     plan = StaticPlan([{"name": "x", "exptime": 0.05, "count": 2, "guide": True}], ["t1"])
@@ -959,8 +960,8 @@ async def test_a_guider_that_never_recovers_gives_the_telescope_up(make_rig):
         hook=failing_hook,
     )
     await rig.start()
-    await wait_until(lambda: unit.gave_up, timeout=30)
-    [give] = rig.timeline.events("giving_up")
+    await wait_until(lambda: unit.sitting_out is not None, timeout=30)
+    [give] = rig.timeline.events("sitting_out")
     assert give.detail["reason"].startswith("recovery ladder exhausted (guider)")
     tried = [e.detail["tried"] for e in rig.timeline.events("recovery_done")]
     assert [t.split(":")[0] for r in tried for t in r] == ["reconnect", "restart"]

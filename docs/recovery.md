@@ -177,10 +177,13 @@ refused (MINERVA T4 2026-12-18 and the guiders 2026-12-17: a fault soon
 after a power cycle that worked used to be "exhausted" with no rung tried
 at all). An exhausted ladder is **escalated**
 (below): an agent hook, if configured, may try to fix it, and a person is
-always told. A telescope that is not brought back **gives up for the
-night** (`giving_up`, reason "recovery ladder exhausted (...); escalation:
-..."); the other telescopes observe on. A recovered device gets another try regardless of
-the consecutive-error count.
+always told. A telescope that is not brought back **sits out** (below,
+"When recovery fails": `sitting_out`, reason "recovery ladder exhausted
+(...); escalation: ..."): the other telescopes observe on, and robofast
+checks it again at the next observation and lets it back in when the
+check passes. A recovered device gets another try; the same error three
+times in a row, recovered or not (except the guider's, below), escalates
+and the telescope sits out until let back in.
 
 Power cycling is guarded: at most `max_powercycles` (1) a night per device
 (`null`: no nightly cap) and one per `min_interval` (1800 s) between ladder
@@ -241,9 +244,12 @@ of every run of the same night:
 * the power cycles per device (`max_powercycles` and `min_interval` count
   them all, whichever run made them), and the count of those in a row that
   did not bring the device back (`max_failed_powercycles`);
-* a telescope that **gave up** for the night stays out (it is still parked
-  by the startup cleanup, and its state stays `gave_up` in the status
-  snapshot);
+* a telescope that **sits out** still does (state `sitting_out`), and is
+  checked at once in the new run (a relaunch is an observation boundary),
+  unless only a readmit lets it back in (the same-kind rule: that holds
+  across the runs); a telescope out for the rest of the night (`gave_up`:
+  frames that could not be written, below) stays out until an operator's
+  readmit;
 * a camera **disabled** for the night stays disabled: the plan is told at
   the start, its cooler is not touched, and its cleanup does not fail the
   telescope when it does not answer;
@@ -422,6 +428,107 @@ no `requires_pwi_stop`, the mount is not touched.
 `tests/core/test_powercycle_recovery.py` replays T2's 2026-11-09 failure
 (the mount controller dropped off the network) on simulators.
 
+## When recovery fails: sitting out, and letting a telescope back in
+
+JDE's rules (2026-12-18):
+
+* A telescope that excludes itself for the whole night is a failure: if it
+  is not the hardware, it is a bug in robofast. While the ladder may take a
+  while, a telescope may sit a spectrum out rather than hold the others
+  out, but it must be ready to come back with the next observation.
+* **Three consecutive errors of the same kind escalate** to the agent or a
+  person, and the telescope **sits out until let back in**.
+
+So no ladder, escalation or error count drops a telescope for the night.
+What happens instead:
+
+**Sitting out.** A telescope sits out (event `sitting_out`, an alarm; the
+status snapshot's state `sitting_out`, with `sitting_out` saying why) when
+its device's ladder is exhausted and the escalation did not bring it back
+(no agent, the agent declined, timed out, or robofast's own check after it
+failed), or after the same error three times in a row (below). It leaves
+its observation (a spectrum is taken with the telescopes that are left:
+the leader's spectrum sit-out path), it is out of the plan, and it holds
+nobody's enclosure open: when no telescope is left usable the generation
+ends and the enclosure closes, but the sequencer keeps running until the
+plan has nothing more (dawn), checking the telescopes that sit out, and
+asks for a lease again as soon as one rejoins. (A run whose telescopes all
+sit out with only dark work left for them -- a calibration run -- ends,
+`sitting_out_dark_only`; the next run of the night checks them again.)
+
+**Checked again at each observation.** Unless only a readmit may let it
+back (below), a telescope that sits out is checked whenever another
+telescope ends an observation (at most every `sit_out_min_gap`, 60 s) and
+at least every `sit_out_recheck` (900 s) while nothing happens (the
+enclosure closed, every other telescope idle or out): the plan first
+(nothing more for it tonight: it is finished), then the cheap check --
+the failed device's ladder **verify** (a fresh connection, a read; a PWI
+mount connected, enabled, homed, its clock right), robofast's own check as
+after an agent's retry. Pass: it **rejoins** (event `rejoined`), its
+error counts and its ladder start again from the first rung, and it takes
+the next observation the plan gives it. Fail: its ladder is climbed again
+(at most every `sit_out_recheck`), within all the ladder's own guards
+(`min_interval`, `max_powercycles`, `max_failed_powercycles`): the guards
+are the brake, never a decision for the night. A climb that works lets it
+rejoin; one that does not opens no new incident (the person was told
+already) and the telescope sits on until the next check.
+
+**Three of the same kind: until let back in.** `max_consecutive_errors`
+(3) counts errors **of the same kind** in a row: the same fault signature
+(`robofast.escalation.fault_signature`: the error text with its numbers
+blanked; e.g. "the mount froze", whatever its coordinates). An
+observation that ends well clears the count, and errors of different kinds
+only back off (`error_backoff`) one after another. The third error of the
+same kind in a row opens an incident (even with the ladder working each
+time, or with no ladder for that device) and escalates: the agent, if one
+is configured and its limits allow, and always one summary for a person
+(the incident's `repeat` is true). The telescope then sits out **until let
+back in**, and there is no automatic check: this is a fault that a rung
+"fixes" without fixing (a mount that answers again after a power cycle and
+freezes again), and robofast's own check would let it straight back.
+
+The one exception is a **guider error that its ladder recovered**: it
+never makes the third. Clouds look like a guider that stops guiding
+("not guiding after 60 s"), the guider ladder brings it back each time,
+and nobody could let the telescope back in from under clouds (the fault
+nights' invariant I16: clouds never put a telescope out). A guider error
+the ladder could not recover counts as any other.
+
+It is let back in by:
+
+1. the agent's **retry** (it exits 0) and robofast's own check of the
+   device passing; or
+2. an operator's **readmit**: the console's *readmit* button on the
+   telescope (`POST /console/api/readmit` with `telescope` and a reason),
+   or `python -m robofast.console.hold DIR readmit T1 --operator NAME
+   --reason TEXT`. The telescope is then checked at once (the verify,
+   then its ladder) and rejoins when the check passes: an operator's word
+   lets it be checked, it does not skip the check.
+
+`escalate.max_per_night` and the "same fault came back" rule limit **agent
+runs** only, never the telescope's return: with no agent run, only an
+operator's readmit lets a telescope out on the same-kind rule back in.
+This is the conservative reading of "until let back in": a person (or the
+agent, by asking for a retry) decides. After an exhausted ladder without
+the same-kind rule (say a mount that froze once, its ladder used up) the
+automatic check at the next observation applies.
+
+**Out for the rest of the night** (`gave_up`, event `giving_up`) is kept
+only for what no check can clear: frames that cannot be written
+(`FrameWriteFailed`: never observe on while frames are lost) and a
+telescope task that would not stop on a preemption (`_PreemptStuck`). An
+operator's readmit clears those too, once they are fixed. A camera
+disabled for the night after a cooling fault (`camera_disabled`) is not
+the telescope: it observes on with what needs no camera (spectra).
+
+Before 2026-12-18 an exhausted ladder, an escalation that did not help, or
+any three errors in a row dropped the telescope for the night, and a
+relaunch of the sequencer restored that: MINERVA T4 (2026-12-18 07:38 UTC)
+and the guiders (2026-12-17) sat out the rest of a night after one
+exhausted climb (one with no rung tried at all: fixed in the ladder, above).
+`tests/core/test_fault_nights.py` (seeded nights) and
+`tests/core/test_sitting_out.py` hold the regressions.
+
 ## Escalation: an agent, then a person
 
 The ladder's last step (`robofast/escalation.py`). When every rung has
@@ -437,12 +544,12 @@ failed, the sequencer opens an **incident** for the device:
    (a fresh connection; the rung's own check: the device answers and a PWI
    mount is usable) -- the agent's word is never taken. Verified: the
    telescope rejoins the night (its ladder starts from the first rung
-   again); anything else: it gives up for the night.
+   again); anything else: it **sits out** ("When recovery fails", below).
 2. **Always**, the incident ends with **one summary for a person**: the
    error, every rung tried and how it went, the agent's own summary (or
    "no agent configured", "timed out after ... s", "not run: ..."), and
-   the outcome -- *recovered* (the telescope rejoins) or *dropped for the
-   night, the others observe on*. It is in the sequencer's status snapshot
+   the outcome -- *recovered* (the telescope rejoins) or *sitting out, the
+   others observe on* (*until let back in* for the same-kind rule). It is in the sequencer's status snapshot
    (`telescopes.<t>.incidents`), which the observer console shows as an
    alarm (the summary as its detail; level `critical` when dropped,
    `alarm` when recovered) and the alarm notifier sends like any other
@@ -452,13 +559,14 @@ failed, the sequencer opens an **incident** for the device:
    console, not a page.
 
 Many hardware faults cannot be fixed remotely, by an agent or a person
-(a dead power supply, a cable, a seized motor): dropping the telescope
-and observing on with the others stays the fallback.
+(a dead power supply, a cable, a seized motor): the telescope sitting out
+while the others observe on stays the fallback.
 
 **Rate limits.** At most `max_per_night` (2) agent runs per device per
 night (every run of the night: the night state file, above). A fault that comes back
 after the agent "fixed" it (the same device and error, numbers ignored)
-is not escalated again: the telescope is dropped and the summary says so.
+is not given to the agent again: the telescope sits out and the summary
+says so. These limit agent runs only, never the telescope's return.
 Each incident gets one summary; the notifier deduplicates by alarm id and
 its own per-sink rate limits still apply.
 
@@ -484,7 +592,7 @@ no `escalate` at all) there is none; `"agent": false` -- or the shorthand
 of its `recovery`) or for one device of a telescope that has a hook (in
 that device's entry). A site that wants no agent anywhere simply
 configures none. Either way an exhausted ladder goes straight to the
-person: the telescope is dropped for the night and the summary says
+person: the telescope sits out and the summary says
 "Agent: no agent configured" or "Agent: skipped by the config
 (escalate.agent: false)".
 

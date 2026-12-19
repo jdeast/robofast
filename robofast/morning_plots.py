@@ -602,6 +602,7 @@ STATES: dict[str, tuple[str, str]] = {
 #: Why a telescope did nothing, most binding first.
 IDLE_WHY = (
     "gave up",
+    "sitting out",
     "shutter lockout",
     "operator hold",
     "error backoff",
@@ -610,7 +611,7 @@ IDLE_WHY = (
     "enclosure closed",
 )
 #: How each reason is drawn.
-_WHY_STATE = {"gave up": "dropped", "camera disabled": "dropped"}
+_WHY_STATE = {"gave up": "dropped", "sitting out": "dropped", "camera disabled": "dropped"}
 #: The states a telescope is busy in (they win over every idle reason).
 BUSY = frozenset({"slewing", "acquiring", "guiding", "exposing", "calibration", "manual"})
 #: The enclosure strip over each telescope's row.
@@ -670,13 +671,15 @@ def idle_reasons(
     operator holds (the hold console's lines, or a ``preempt_requested``
     naming one), a supervisor's "no reopen for N s" alarm (until then or its
     enclosure opens), ``telescope_backoff``, ``lease_waiting``,
-    ``giving_up`` and ``camera_disabled`` (for the rest of the night), and
-    the telescope's enclosure closed (the supervisor's events)."""
+    ``giving_up`` and ``camera_disabled`` (for the rest of the night),
+    ``sitting_out`` (until ``rejoined``), and the telescope's enclosure
+    closed (the supervisor's events)."""
     seq_of, tels_of = _seq_events(events)
     out: dict[str, dict[str, list[tuple[datetime, datetime]]]] = defaultdict(
         lambda: defaultdict(list)
     )
     held: dict[str, datetime] = {}
+    sitting: dict[str, datetime] = {}
     for e in events:
         d = e["detail"] if isinstance(e["detail"], dict) else {}
         w, t, src = e["what"], _to_utc(e["t"]), e["source"].split("/")[0]
@@ -699,11 +702,17 @@ def idle_reasons(
                 out[tel]["error backoff"].append((t, t + timedelta(seconds=float(s))))
         elif w == "giving_up" and isinstance(tel, str):
             out[tel]["gave up"].append((t, t1))
+        elif w == "sitting_out" and isinstance(tel, str):
+            sitting.setdefault(tel, t)
+        elif w == "rejoined" and isinstance(tel, str) and tel in sitting:
+            out[tel]["sitting out"].append((sitting.pop(tel), t))
         elif w == "camera_disabled" and isinstance(tel, str):
             out[tel]["camera disabled"].append((t, t1))
         elif w == "night_state_restored" and isinstance(tel, str):
             if d.get("gave_up"):
                 out[tel]["gave up"].append((t, t1))
+            if d.get("sitting_out"):
+                sitting.setdefault(tel, t)
             if d.get("camera_disabled"):
                 out[tel]["camera disabled"].append((t, t1))
         elif w == "lease_waiting" and src.endswith("-sequencer"):
@@ -735,6 +744,8 @@ def idle_reasons(
                     spans[-1] = (spans[-1][0], t)
     for tel, a in held.items():
         out[tel]["operator hold"].append((a, t1))
+    for tel, a in sitting.items():
+        out[tel]["sitting out"].append((a, t1))
     for tel, seq in seq_of.items():
         out[tel]["enclosure closed"] += closed_spans(events, enclosure_of(seq), t0, t1)
     return {tel: {k: _union(v) for k, v in r.items()} for tel, r in out.items()}

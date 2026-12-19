@@ -429,15 +429,22 @@ async def test_sequencer_service_calibration_plan_finishes(site):
     assert site.closed() and site.dome.opens == 0
 
 
-async def test_sequencer_service_gives_up_needs_operator(site):
-    """Every telescope gave up: exit 3, which systemd does not restart."""
+async def test_sequencer_service_sits_out_and_needs_operator(site):
+    """Its only telescope sits out until let back in (the same error three
+    times): the enclosure closes but the service keeps running, re-checking
+    until dawn; stopped while it still sits out, it exits 3, which systemd
+    does not restart."""
     site.cam.fail("camera gone")
     sup = site.supervisor()
     seq = site.sequencer_process(sup.url)
-    assert await asyncio.to_thread(seq.proc.wait, 20) == 3
-    assert seq.log_line("night_over") and seq.log_line("needs an operator")
+    await wait_until(lambda: seq.log_line("sitting_out"), 20, what="sitting out")
+    await wait_until(site.closed, 10, what="closed")
     assert site.tel.AtPark
-    await wait_until(site.closed, 2, what="closed")
+    assert seq.proc.poll() is None  # still running, waiting to be let back in
+    assert not seq.log_line("night_over")
+    seq.signal(signal.SIGTERM)
+    assert await asyncio.to_thread(seq.proc.wait, 20) == 3
+    assert seq.log_line("needs an operator")
 
 
 def test_sequencer_service_bad_config_exits_2(tmp_path):

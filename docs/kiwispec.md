@@ -396,6 +396,36 @@ The service keeps a small rendezvous board (`robofast/spectrum_sessions.py`):
   ends as `owner_lost`, so a dead leader never blocks the other enclosure;
   a leader keeps heartbeating through a long exposure.
 
+**The sequencers' side** (`sequencer.shared_spectra`: `"lead"` or
+`"follow"`; MINERVA: Aqawan 1 leads, Aqawan 2 follows; JDE 2026-12-19:
+every spectroscopic telescope observes the same star in the same
+exposure, and one that cannot join does photometry or sits out, never
+competing for the spectrograph):
+
+- Each sequencer posts its heartbeat every `shared_spectra_poll` s (its
+  telescopes listed as working only while it holds a lease) and hands the
+  board's view to its dispatcher; another enclosure's forming session wakes
+  its idle telescopes.
+- The leader opens its spectrum on the board before it slews, waits for
+  the other enclosure's announced telescopes as for its own members
+  (`spectrum_ready_timeout`, then `spectrum_partner_wait` for those still
+  preparing), and exposes with `"session"`.
+- A follower's dispatcher never starts a spectrum while a lead enclosure
+  is working (or the board is unreadable); it joins each forming session
+  once (if the telescope passes the request's hard constraints), announced
+  and kept fresh while it slews, focuses and acquires, then `ready` with
+  its header snapshot, and watches its guider and mount until the session
+  ends. Joining is not a visit of its own: the leader's plan counts it.
+  Between sessions it waits with the enclosure open (`Idle.hold_open`: no
+  `idle_release`; closed, it asks for a lease), up to `shared_hold_open` s
+  after the last one. With the lead enclosure not working (closed, or no
+  heartbeat for 120 s) a follower leads its own spectra.
+- No enclosure starts a spectrum over another's live session, and a
+  restarted sequencer does not abort a running job that is another
+  client's (its telescopes may feed it).
+- MINERVA n20261218, before: T4 planned its own spectra and waited 200 min
+  on target in the spectrograph's queue behind Aqawan 1's.
+
 ### The flux record: FAU guide frames, not the exposure meter
 
 **The legacy exposure meter (a PMT) is not used.** `flux_source` (default

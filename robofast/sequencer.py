@@ -1530,6 +1530,7 @@ class Sequencer:
         #: each spectrum's id on the session board.
         self._site_open = False
         self._board_ids: dict[str, str] = {}
+        self._board_announcing: dict[tuple[str, str], asyncio.Task] = {}
         self.spectrograph_names = dict(spectrograph_names or {})
         #: The enclosure config's sequences, by name (docs/sequences.md;
         #: robofast.sequences.sequences_from_config), and their
@@ -4260,14 +4261,22 @@ class Sequencer:
         assert obs.spectrum is not None
         remote = bool(obs.spectrum.get("remote"))
         leads = not remote and (obs.spectrum.get("leader") or unit.name) == unit.name
+        announcing: asyncio.Task | None = None
         try:
             if remote:
-                await self._board_feed(sid, unit.name, "announced")
+                # Announced (and kept fresh) while it slews, focuses and
+                # acquires, so the leader waits for it as for its own.
+                announcing = asyncio.create_task(
+                    self._board_announce(sid, unit.name), name=f"{self.name}-{unit.name}-announce"
+                )
+                self._board_announcing[(sid, unit.name)] = announcing
             elif leads and self._shared():
                 await self._board_open(state, unit, obs, sid)
             await self._observe_body(state, unit, tel, cam, obs, taken)
         finally:
             if remote:
+                self._board_announcing.pop((sid, unit.name), None)
+                await stop_task(announcing, self.config.cancel_ack_timeout)
                 await self._board_feed(sid, unit.name, "left")
             elif leads:
                 await self._board_end(sid, "left")
@@ -6191,6 +6200,11 @@ class Sequencer:
                 session=opened["id"],
             )
 
+    async def _board_announce(self, sid: str, telescope: str) -> None:
+        while True:
+            await self._board_feed(sid, telescope, "announced")
+            await asyncio.sleep(self.config.shared_spectra_poll)
+
     async def _board_end(self, sid: str, outcome: str) -> None:
         bid = self._board_ids.pop(sid, None)
         if bid is not None:
@@ -6222,6 +6236,9 @@ class Sequencer:
         target's astrometry, then watch the guider and the mount until the
         leader's session ends."""
         spec = obs.spectrum or {}
+        await stop_task(
+            self._board_announcing.pop((bid, unit.name), None), self.config.cancel_ack_timeout
+        )
         name = _spec_object(obs.object or obs.name)
         local = _Spectrum(bid, obs, str(spec.get("leader")), set(), board=bid)
         local.grants[unit.name] = tel

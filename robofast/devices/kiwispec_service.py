@@ -68,6 +68,15 @@ All bodies are JSON; errors are ``{"error": ...}`` with 400 (bad request),
 * ``POST /restart_camera`` ``{"reason"?}`` -- kill SI Image and start it
   again at once (its CCD cooler stops while it is down); also done by the
   service itself after ``camera_restart_after`` camera failures in a row.
+* The session board (:mod:`robofast.spectrum_sessions`; docs/kiwispec.md,
+  "Shared sessions"): ``POST /session/heartbeat`` ``{"client", "role",
+  "working"}``; ``POST /session`` ``{"client", "info", "join_until"}``
+  opens one (409 ``"busy": true`` while another client's is live);
+  ``POST /session/{id}/feed`` ``{"telescope", "client", "state",
+  "header"?, "targets"?, "why"?}`` (404 unknown, 409 closed);
+  ``POST /session/{id}/end`` ``{"outcome"}``; ``GET /session`` the board
+  (also ``/status`` ``session``). ``/expose`` takes ``"session": id``: the
+  session's fresh ready telescopes feed that frame too (``remote_feed``).
 
 Test frames
 -----------
@@ -240,6 +249,7 @@ from robofast.devices.thermal_enclosure import (
     append_night_log,
     night_log_path,
 )
+from robofast.spectrum_sessions import SessionBusy, SessionClosed, SpectrumSessions
 
 log = logging.getLogger(__name__)
 
@@ -670,6 +680,9 @@ class Frame:
     header: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: The object as it goes into the raw file's name (:func:`file_object`).
     file_object: str = ""
+    #: Telescopes of other enclosures fed in through a shared session
+    #: (``[{"telescope", "client"}]``; also in ``telescopes``).
+    remote_feed: list[dict[str, str]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.file_object:
@@ -703,6 +716,7 @@ class Job:
             "frames": [dataclasses.asdict(f) for f in self.frames],
             "results": self.results,
             "abort_reason": self.abort_reason,
+            "remote_feed": [r for f in self.frames for r in f.remote_feed],
             "created": self.created,
             "ended": self.ended,
         }
@@ -841,6 +855,8 @@ class KiwiSpec:
         self._status_task: asyncio.Task | None = None
         #: FAU guide-frame flux, per telescope (``POST /flux``).
         self.flux = FluxLog(max_age=config.fau_max_age)
+        #: The shared-session board (docs/kiwispec.md, "Shared sessions").
+        self.sessions = SpectrumSessions()
         self.chiller: Chiller | None = build_chiller(config.chiller)
         #: The thermal enclosure's log (None: not configured), and the time
         #: of the last row written to the night's log.
@@ -1063,6 +1079,7 @@ class KiwiSpec:
             "flux_source": self.config.flux_source,
             "flux_reports": self.flux.status(),
             "camera_restarts": self.camera_restarts[-5:],
+            "session": self.sessions.view(),
             "server_unreachable": self.server_unreachable,
             "server_unreachable_since": self.server_unreachable_since,
             "alarms": alarms,
@@ -1512,6 +1529,63 @@ class KiwiSpec:
         await self.acquire(f"job {job_id}", wait, client)
         return self._start(job_id, kind, frames, client)
 
+    async def expose_request(
+        self, frame: Frame, wait: float = 0.0, client: str = "", session: str | None = None
+    ) -> Job:
+        """``/expose``: :meth:`submit_wait` for one frame; with ``session``,
+        once the spectrograph is ours, the session's fresh ready feeders
+        join the frame (:meth:`join_session`)."""
+        job_id = next(self._ids)
+        await self.acquire(f"job {job_id}", wait, client)
+        if session:
+            self.join_session(frame, str(session))
+        return self._start(job_id, "expose", [frame], client)
+
+    def parse_feed(
+        self, telescope: str, header: Any, targets: Any
+    ) -> tuple[dict[str, Any] | None, dict[str, float] | None]:
+        """A session feed's ``header`` (that telescope's snapshot, ``{field:
+        value}``) and ``targets`` (``{"ra", "dec", ...}``), checked as
+        ``/expose`` checks its own (ValueError)."""
+        if telescope not in self.config.telescopes:
+            raise ValueError(f"unknown telescope {telescope!r}; known: {self.config.telescopes}")
+        h = None
+        if header is not None:
+            h = parse_request({"telescopes": {telescope: header}}, self.config.telescopes)[
+                telescope
+            ]
+        t = None
+        if targets is not None:
+            t = parse_targets({telescope: targets}, [telescope])[telescope]
+        return h, t
+
+    def join_session(self, frame: Frame, session_id: str) -> None:
+        """Add a shared session's fresh ready telescopes to ``frame``: its
+        ``telescopes`` (FIBFEED, the FAU flux record), ``header`` and
+        ``targets``, and ``remote_feed``. Never raises: the board never
+        fails the leader's spectrum."""
+        try:
+            feeders = self.sessions.for_expose(session_id)
+        except (KeyError, SessionClosed) as exc:
+            log.warning("expose: session %s: %s; exposing without remote feeders", session_id, exc)
+            return
+        if not KINDS[frame.kind][4]:
+            log.warning("expose: a %s frame takes no telescopes; session ignored", frame.kind)
+            return
+        for fd in feeders:
+            tel = fd["telescope"]
+            if tel in frame.telescopes or tel not in self.config.telescopes:
+                log.warning("expose: session %s: feeder %s left out", session_id, tel)
+                continue
+            frame.telescopes.append(tel)
+            if fd.get("header"):
+                frame.header[tel] = dict(fd["header"])
+            if fd.get("targets"):
+                frame.targets[tel] = dict(fd["targets"])
+            frame.remote_feed.append({"telescope": tel, "client": fd["client"]})
+        if frame.remote_feed:
+            log.info("expose: session %s adds %s", session_id, frame.remote_feed)
+
     def _start(self, job_id: int, kind: str, frames: list[Frame], client: str) -> Job:
         job = Job(job_id, kind, frames, client=client)
         self.jobs[job.id] = job
@@ -1842,6 +1916,7 @@ class KiwiSpec:
             "object": f.object,
             "file_object": f.file_object,
             "telescopes": f.telescopes,
+            "remote_feed": f.remote_feed,
             "dark": dark,
             "exptime_requested": f.exptime,
             "exptime": end,
@@ -2196,6 +2271,46 @@ class KiwiSpecServer:
                     t.cancel()
             await asyncio.gather(respond, peek, return_exceptions=True)
 
+    def _session(self, method: str, rest: list[str], args: dict[str, Any]) -> tuple[int, Any]:
+        """The session board's endpoints (``/session...``)."""
+        board = self.kiwispec.sessions
+        client = str(args.get("client") or "")
+        if method == "GET" and not rest:
+            return 200, board.view()
+        if method == "POST" and rest == ["heartbeat"]:
+            working = args.get("working") or []
+            if not isinstance(working, list):
+                raise ValueError("working must be a list of telescopes")
+            board.heartbeat(client, str(args.get("role") or ""), [str(t) for t in working])
+            return 200, board.view()
+        if method == "POST" and not rest:
+            info = args.get("info") or {}
+            if not isinstance(info, dict):
+                raise ValueError("info must be an object")
+            return 200, board.open(client, info, _num(args.get("join_until"), "join_until"))
+        if method == "POST" and len(rest) == 2 and rest[1] in ("feed", "end"):
+            try:
+                if rest[1] == "end":
+                    board.end(rest[0], str(args.get("outcome") or "ended"))
+                    return 200, board.view()
+                tel = str(args.get("telescope") or "")
+                header, targets = self.kiwispec.parse_feed(
+                    tel, args.get("header"), args.get("targets")
+                )
+                why = args.get("why")
+                return 200, board.feed(
+                    rest[0],
+                    tel,
+                    client,
+                    str(args.get("state") or ""),
+                    header,
+                    targets,
+                    None if why is None else str(why),
+                )
+            except KeyError as exc:
+                raise _HTTPError(404, str(exc.args[0] if exc.args else exc)) from None
+        raise _HTTPError(404, f"no {method} /session/{'/'.join(rest)}")
+
     async def _respond(self, method: str, target: str, body: bytes) -> tuple[int, Any]:
         k = self.kiwispec
         url = urlparse(target)
@@ -2214,7 +2329,10 @@ class KiwiSpecServer:
             if method == "POST" and parts == ["expose"]:
                 frame = k.parse_frame(args)
                 wait, client = queue_args(args)
-                return 202, (await k.submit_wait("expose", [frame], wait, client)).view()
+                session = args.get("session")
+                return 202, (await k.expose_request(frame, wait, client, session)).view()
+            if parts[:1] == ["session"]:
+                return self._session(method, parts[1:], args)
             if method == "POST" and parts == ["calibrate"]:
                 frames = []
                 for spec in args.get("frames") or []:
@@ -2263,6 +2381,10 @@ class KiwiSpecServer:
             raise _HTTPError(404, f"no {method} {url.path}")
         except _HTTPError as exc:
             return exc.status, {"error": str(exc)}
+        except SessionBusy as exc:
+            return 409, {"error": str(exc), "busy": True, "session": exc.session}
+        except SessionClosed as exc:
+            return 409, {"error": str(exc), "closed": True}
         except Busy as exc:
             return 409, {"error": str(exc), "busy": True}
         except Refused as exc:
@@ -2339,11 +2461,52 @@ class KiwiSpecRemote:
         body.setdefault("wait", self.queue_wait)
         return body, float(body["wait"]) + self.timeout
 
-    async def expose(self, **frame: Any) -> dict[str, Any]:
+    async def expose(self, session: str | None = None, **frame: Any) -> dict[str, Any]:
         """Start one frame (raises :class:`KiwiSpecBusy` if another client
-        still holds the spectrograph after ``wait``)."""
+        still holds the spectrograph after ``wait``). ``session``: a shared
+        session whose ready telescopes feed this frame too."""
+        if session is not None:
+            frame["session"] = session
         body, timeout = self._queue(frame)
         return await self._call("POST", "/expose", body, timeout=timeout)
+
+    async def heartbeat(self, role: str, working: list[str]) -> dict[str, Any]:
+        """Tell the session board this client is alive (``role``: leader or
+        joiner; ``working``: its telescopes in use). Returns the board."""
+        body = {"client": self.client, "role": role, "working": list(working)}
+        return await self._call("POST", "/session/heartbeat", body)
+
+    async def open_session(self, info: dict[str, Any], join_until: float) -> dict[str, Any]:
+        """Open a shared session; raises :class:`KiwiSpecBusy` while another
+        client's session is live."""
+        body = {"client": self.client, "info": info, "join_until": join_until}
+        return await self._call("POST", "/session", body)
+
+    async def session_feed(
+        self,
+        session_id: str,
+        telescope: str,
+        state: str,
+        header: dict[str, Any] | None = None,
+        targets: dict[str, Any] | None = None,
+        why: str | None = None,
+    ) -> dict[str, Any]:
+        """Report a telescope's state in a session (announced, ready,
+        dropped, left); returns the session's view. A closed session raises
+        :class:`KiwiSpecError` (409)."""
+        body: dict[str, Any] = {"client": self.client, "telescope": telescope, "state": state}
+        for key, value in (("header", header), ("targets", targets), ("why", why)):
+            if value is not None:
+                body[key] = value
+        return await self._call("POST", f"/session/{session_id}/feed", body)
+
+    async def end_session(self, session_id: str, outcome: str) -> dict[str, Any]:
+        return await self._call(
+            "POST", f"/session/{session_id}/end", {"client": self.client, "outcome": outcome}
+        )
+
+    async def session_view(self) -> dict[str, Any]:
+        return await self._call("GET", "/session")
 
     async def calibrate(
         self, frames: list[dict[str, Any]], night: str | None = None

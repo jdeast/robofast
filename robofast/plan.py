@@ -277,6 +277,10 @@ class Idle:
 
     seconds: float
     reason: str = ""
+    #: The telescope waits for the next spectrum another enclosure shares
+    #: (docs/kiwispec.md, "Shared sessions"): the enclosure stays open (no
+    #: ``idle_release``) and, closed, asks for a lease.
+    hold_open: bool = False
 
 
 class PlanProvider(Protocol):

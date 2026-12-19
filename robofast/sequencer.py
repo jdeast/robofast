@@ -6144,10 +6144,13 @@ class Sequencer:
         while True:
             working = []
             if self._site_open:
+                # Not a telescope sitting out or under an operator hold: with
+                # none left, another enclosure leads (docs/kiwispec.md).
+                held = self._held()
                 working = [
                     self._spec_name(u.name)
                     for u in self.units.values()
-                    if u.usable and u.guider is not None
+                    if u.usable and u.guider is not None and u.name not in held
                 ]
             await self._board_call("heartbeat", cfg.shared_spectra, working)
             view = await self._board_call("session_view")

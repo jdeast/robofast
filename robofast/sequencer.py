@@ -1146,6 +1146,18 @@ class SequencerConfig:
     #: (module doc, "Spectra"). MINERVA n20261213: a 6-13 min autofocus on
     #: one telescope made the other give up after 5 min, four times.
     spectrum_partner_wait: float = 1200.0
+    #: Spectra shared across enclosures (docs/kiwispec.md, "Shared
+    #: sessions"; JDE 2026-12-19: every spectroscopic telescope observes the
+    #: same star in the same exposure): "lead" (this enclosure opens the
+    #: site's spectra on the spectrograph's session board) or "follow" (its
+    #: telescopes join them, and never start one while a lead enclosure is
+    #: working); None: not shared. ``shared_spectra_poll``: how often (s) the
+    #: board is read and this sequencer's heartbeat posted;
+    #: ``shared_hold_open``: how long (s) after the last shared spectrum a
+    #: follower's enclosure stays open for the next.
+    shared_spectra: str | None = None
+    shared_spectra_poll: float = 10.0
+    shared_hold_open: float = 1200.0
     #: When every telescope of the feed drops out of a spectrum that has
     #: exposed at least this long (s), the exposure is stopped -- read out
     #: and kept, ``ended_by`` ``stop`` -- rather than aborted; the
@@ -1399,6 +1411,10 @@ class _Spectrum:
     leader: str
     #: Telescopes the leader waits for (the feed, less those not working).
     expected: set[str]
+    #: Its id on the spectrograph's session board (shared spectra), or None,
+    #: and the other enclosures' telescopes ready on it.
+    board: str | None = None
+    remote_ready: list[str] = field(default_factory=list)
     #: Guiding, ready to feed: telescope -> time.monotonic().
     ready: dict[str, float] = field(default_factory=dict)
     #: Dropped out: telescope -> why.
@@ -1509,6 +1525,11 @@ class Sequencer:
         #: spectrum sidecar writer (None: records are kept only in
         #: :attr:`spectrum_records`).
         self.spectrograph = spectrograph
+        #: Shared spectra (docs/kiwispec.md, "Shared sessions"): a lease is
+        #: held now (the heartbeat lists working telescopes only then), and
+        #: each spectrum's id on the session board.
+        self._site_open = False
+        self._board_ids: dict[str, str] = {}
         self.spectrograph_names = dict(spectrograph_names or {})
         #: The enclosure config's sequences, by name (docs/sequences.md;
         #: robofast.sequences.sequences_from_config), and their
@@ -1983,9 +2004,13 @@ class Sequencer:
     async def run(self) -> None:
         self._wire_pointing()
         self._restore_night()
+        board = None
+        if self._shared():
+            board = asyncio.create_task(self._site_board(), name=f"{self.name}-site-board")
         try:
             await self._run()
         finally:
+            await stop_task(board, self.config.cancel_ack_timeout)
             task, self._spec_recovery = self._spec_recovery, None
             await stop_task(task, self.config.cancel_ack_timeout)
             await stop_tasks(list(self._side_parks.values()), self.config.cancel_ack_timeout)
@@ -2006,9 +2031,11 @@ class Sequencer:
                 continue  # withdrawn: no light work left (the closed phase decides)
             self.generation += 1
             gen = None
+            self._site_open = True
             try:
                 gen = await self._run_generation(self.generation, lease)
             finally:
+                self._site_open = False
                 if self.quarantined:
                     lease.quarantine()
                     self._event("lease_held_quarantined", lease=lease.id)
@@ -2160,6 +2187,10 @@ class Sequencer:
             if answer is not None:
                 answers[u.name] = answer
         if any(isinstance(a, Observation) and a.light for a in answers.values()):
+            return True
+        if any(isinstance(a, Idle) and a.hold_open for a in answers.values()):
+            # The next shared spectrum is near: open and wait for it there
+            # (docs/kiwispec.md, "Shared sessions").
             return True
         darks = [self.units[n] for n, a in answers.items() if isinstance(a, Observation)]
         if darks:
@@ -2903,16 +2934,26 @@ class Sequencer:
         cannot track into a limit), stay put, until woken or timed out.
         True if every telescope has now been idle for ``idle_release_after``
         (module doc): the telescope leaves the generation."""
-        if unit.idle_since is None:
+        if idle.hold_open:
+            # Waiting for the next shared spectrum: the enclosure stays open
+            # (docs/kiwispec.md, "Shared sessions").
+            unit.idle_since = None
+        elif unit.idle_since is None:
             unit.idle_since = time.monotonic()
         if unit.park_requested is not None:
             await self._operator_park(state, unit, tel)
-        self._event("telescope_idle", gen=state.gen, telescope=unit.name, seconds=idle.seconds)
+        self._event(
+            "telescope_idle",
+            gen=state.gen,
+            telescope=unit.name,
+            seconds=idle.seconds,
+            **({"hold_open": True} if idle.hold_open else {}),
+        )
         if not await tel.get("AtPark") and await tel.get("Tracking"):
             await tel.set("Tracking", False)
         wait = max(0.0, idle.seconds)
         after = self.config.idle_release_after
-        if after is not None:
+        if after is not None and unit.idle_since is not None:
             release_in = unit.idle_since + after - time.monotonic()
             if release_in > 0:
                 wait = min(wait, release_in)
@@ -4216,9 +4257,20 @@ class Sequencer:
         # doc, "Spectra": spectrum_partner_wait).
         self._spectrum_left.get(sid, set()).discard(unit.name)
         self._spectrum_preparing.setdefault(sid, set()).add(unit.name)
+        assert obs.spectrum is not None
+        remote = bool(obs.spectrum.get("remote"))
+        leads = not remote and (obs.spectrum.get("leader") or unit.name) == unit.name
         try:
+            if remote:
+                await self._board_feed(sid, unit.name, "announced")
+            elif leads and self._shared():
+                await self._board_open(state, unit, obs, sid)
             await self._observe_body(state, unit, tel, cam, obs, taken)
         finally:
+            if remote:
+                await self._board_feed(sid, unit.name, "left")
+            elif leads:
+                await self._board_end(sid, "left")
             self._spectrum_preparing.get(sid, set()).discard(unit.name)
             self._spectrum_left.setdefault(sid, set()).add(unit.name)
             session = state.spectra.get(sid)
@@ -6054,6 +6106,196 @@ class Sequencer:
         rule the frames and the spectrum sidecars use; None without one."""
         return None if self.night_rule is None else self.night_rule.name(when)
 
+    # -- spectra shared across enclosures (docs/kiwispec.md, "Shared sessions") --
+
+    def _shared(self) -> bool:
+        return self.config.shared_spectra in ("lead", "follow") and hasattr(
+            self.spectrograph, "session_view"
+        )
+
+    async def _board_call(self, what: str, *args: Any, **kw: Any) -> Any:
+        """One session-board call, bounded; errors are logged, None returned.
+        The board never fails a spectrum: without it, a leader exposes with
+        its own telescopes and a follower waits."""
+        try:
+            async with asyncio.timeout(15.0):
+                return await getattr(self.spectrograph, what)(*args, **kw)
+        except SpectrographBusy:
+            raise
+        except Exception as exc:
+            log.warning("%s: session board %s: %r", self.name, what, exc)
+            return None
+
+    async def _site_board(self) -> None:
+        """Post this sequencer's heartbeat and hand the board's view to the
+        plan, every ``shared_spectra_poll`` s; wake idle telescopes when
+        another enclosure's spectrum forms, so they join it at once."""
+        cfg = self.config
+        seen: str | None = None
+        while True:
+            working = []
+            if self._site_open:
+                working = [
+                    self._spec_name(u.name)
+                    for u in self.units.values()
+                    if u.usable and u.guider is not None
+                ]
+            await self._board_call("heartbeat", cfg.shared_spectra, working)
+            view = await self._board_call("session_view")
+            hook = getattr(self.plan, "set_site_session", None)
+            if hook is not None:
+                hook(
+                    getattr(self.spectrograph, "client", self.name),
+                    cfg.shared_spectra,
+                    view,
+                    cfg.shared_hold_open,
+                )
+            sess = (view or {}).get("session") or {}
+            if (
+                sess.get("state") == "forming"
+                and sess.get("client") != getattr(self.spectrograph, "client", self.name)
+                and sess.get("id") != seen
+            ):
+                seen = sess.get("id")
+                self._event("shared_session_seen", session=seen, leader=sess.get("client"))
+                for u in self.units.values():
+                    u.wake.set()
+            await asyncio.sleep(cfg.shared_spectra_poll)
+
+    async def _board_open(
+        self, state: _Generation, unit: TelescopeUnit, obs: Observation, sid: str
+    ) -> None:
+        """The leader opens its spectrum on the board before it slews, so the
+        other enclosure's telescopes prepare in parallel. Another enclosure's
+        live session: SpectrographBusy (the observation is interrupted)."""
+        spec = obs.spectrum or {}
+        info = {
+            "request_id": None,
+            "config_id": sid.split("#")[0],
+            "spectrum": sid,
+            "object": obs.object or obs.name,
+            "target": spec.get("target"),
+            "exptime": obs.exptime,
+            "count": obs.count,
+            "feed": [self._spec_name(t) for t in spec.get("feed") or [unit.name]],
+        }
+        join_until = time.time() + self.config.spectrum_ready_timeout
+        opened = await self._board_call("open_session", info, join_until)
+        if isinstance(opened, dict) and opened.get("id"):
+            self._board_ids[sid] = str(opened["id"])
+            self._event(
+                "shared_session_open",
+                gen=state.gen,
+                telescope=unit.name,
+                spectrum=sid,
+                session=opened["id"],
+            )
+
+    async def _board_end(self, sid: str, outcome: str) -> None:
+        bid = self._board_ids.pop(sid, None)
+        if bid is not None:
+            await self._board_call("end_session", bid, outcome)
+
+    async def _board_feed(self, sid: str, telescope: str, state: str, **kw: Any) -> Any:
+        return await self._board_call("session_feed", sid, self._spec_name(telescope), state, **kw)
+
+    async def _board_pending(self, session: _Spectrum) -> set[str]:
+        """Other enclosures' telescopes announced for ``session`` and not
+        ready yet (as ``board:NAME``)."""
+        if session.board is None:
+            return set()
+        view = await self._board_call("session_view")
+        s = (view or {}).get("session") or {}
+        if s.get("id") != session.board:
+            return set()
+        ready = set(s.get("fresh_ready") or [])
+        if ready != set(session.remote_ready):
+            session.remote_ready = sorted(ready)
+            self._event("shared_session_ready", spectrum=session.id, remote=sorted(ready))
+        return {f"board:{t}" for t in s.get("fresh_announced") or [] if t not in ready}
+
+    async def _spectrum_remote(
+        self, state: _Generation, unit: TelescopeUnit, tel: Grant, obs: Observation, bid: str
+    ) -> None:
+        """Feed another enclosure's spectrum (shared spectra): on target and
+        guiding, report ready with this telescope's header snapshot and the
+        target's astrometry, then watch the guider and the mount until the
+        leader's session ends."""
+        spec = obs.spectrum or {}
+        name = _spec_object(obs.object or obs.name)
+        local = _Spectrum(bid, obs, str(spec.get("leader")), set(), board=bid)
+        local.grants[unit.name] = tel
+        local.mark_ready(unit.name)
+        header = await self._spectrum_header(local, [unit.name], name)
+        me = self._spec_name(unit.name)
+        snap = header["telescopes"].get(me)
+        targets = _spec_astrometry(spec.get("target"), obs) or None
+
+        async def ready() -> bool:
+            out = await self._board_feed(bid, unit.name, "ready", header=snap, targets=targets)
+            return out is not None
+
+        if not await ready():
+            self._event(
+                "spectrum_missed", gen=state.gen, telescope=unit.name, spectrum=bid, why="started"
+            )
+            return
+        self._event(
+            "spectrum_joined",
+            gen=state.gen,
+            telescope=unit.name,
+            spectrum=bid,
+            leader=local.leader,
+            remote=True,
+        )
+        unit.spectrum = bid
+        watch = asyncio.create_task(
+            self._spectrum_watch(state, unit, tel, local),
+            name=f"{self.name}-{unit.name}-remote-watch",
+        )
+        try:
+            misses = 0
+            while not watch.done():
+                await asyncio.wait({watch}, timeout=self.config.shared_spectra_poll)
+                if watch.done():
+                    break
+                view = await self._board_call("session_view")
+                s = (view or {}).get("session") if view is not None else None
+                if view is None:
+                    misses += 1
+                    if misses * self.config.shared_spectra_poll < 300.0:
+                        continue
+                    why = "session board unreadable"
+                elif not s or s.get("id") != bid or s.get("state") == "ended":
+                    why = None
+                else:
+                    misses = 0
+                    if s.get("state") == "forming":
+                        await ready()  # keep this feeder fresh until it exposes
+                    continue
+                if why is not None:
+                    self._event(
+                        "spectrum_remote_lost",
+                        gen=state.gen,
+                        telescope=unit.name,
+                        spectrum=bid,
+                        why=why,
+                        level="warning",
+                    )
+                local.done.set()
+                local.pulse()
+                break
+            try:
+                await watch
+            except Exception as exc:
+                await self._board_feed(bid, unit.name, "dropped", why=repr(exc)[:200])
+                raise
+        finally:
+            if not watch.done():
+                watch.cancel()
+                await asyncio.gather(watch, return_exceptions=True)
+            unit.spectrum = None
+
     def _spec_name(self, telescope: str) -> str:
         return self.spectrograph_names.get(telescope, telescope)
 
@@ -6095,6 +6337,9 @@ class Sequencer:
         assert obs.spectrum is not None
         sid = str(obs.spectrum["id"])
         leader = obs.spectrum.get("leader") or unit.name
+        if obs.spectrum.get("remote"):
+            await self._spectrum_remote(state, unit, tel, obs, sid)
+            return
         if leader != unit.name or sid in state.spectra:
             await self._spectrum_member(state, unit, tel, obs, sid)
             return
@@ -6113,7 +6358,7 @@ class Sequencer:
             and t not in held
             and self.units[t].guider is not None
         }
-        session = _Spectrum(sid, obs, unit.name, expected)
+        session = _Spectrum(sid, obs, unit.name, expected, board=self._board_ids.get(sid))
         state.spectra[sid] = session
         unit.spectrum = sid
         session.grants[unit.name] = tel
@@ -6331,11 +6576,18 @@ class Sequencer:
             held = self._held() - set(session.ready)
             gone = {t for t in session.expected if self._partner_left(session.id, t)}
             pending = session.expected - set(session.ready) - set(session.dropped) - held - gone
+            # Another enclosure's telescopes announced on the session board
+            # and not ready yet count as members still preparing.
+            pending |= await self._board_pending(session)
             # Past the ready timeout, wait on only for members still
             # preparing it (spectrum_partner_wait).
             waited = time.monotonic() - t0
             if waited >= cfg.spectrum_ready_timeout:
-                pending = {t for t in pending if self._partner_preparing(session.id, t)}
+                pending = {
+                    t
+                    for t in pending
+                    if t.startswith("board:") or self._partner_preparing(session.id, t)
+                }
                 remaining = partner_wait - waited
             else:
                 remaining = cfg.spectrum_ready_timeout - waited
@@ -6409,6 +6661,8 @@ class Sequencer:
         if night is not None:
             frame["night"] = night
         frame["header"] = header
+        if session.board is not None:
+            frame["session"] = session.board
         session.started = True
         exposing = [self.units[t] for t in feeding]
         for u in exposing:
@@ -7065,6 +7319,11 @@ class Sequencer:
             return
         ours = {self._spec_name(t) for t in self.units}
         theirs = {t for f in job.get("frames") or [] for t in f.get("telescopes") or []}
+        client = getattr(self.spectrograph, "client", None)
+        if job.get("client") and client and job.get("client") != client:
+            # Another enclosure's shared spectrum that our telescopes fed
+            # (docs/kiwispec.md, "Shared sessions"): not ours to abort.
+            return
         if theirs & ours:
             self._spec_job, self._spec_job_owner = int(job["id"]), None
             await self._abort_spectrograph("startup: left running by a predecessor", report)

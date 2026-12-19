@@ -134,8 +134,12 @@ class Rig:
 
         def over() -> bool:
             units = [u for u in seq.units.values() if u.active]
+            # Not when no telescope is active (all([]) is true): the run's
+            # last cleanup may be under way.
             return task.done() or (
-                seq._gen is None and all(u.readmit_required and u.escalation is None for u in units)
+                bool(units)
+                and seq._gen is None
+                and all(u.readmit_required and u.escalation is None for u in units)
             )
 
         async with asyncio.timeout(timeout):

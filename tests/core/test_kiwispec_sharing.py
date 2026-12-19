@@ -190,3 +190,85 @@ async def test_flipped_positions_follow_the_server_not_a_hard_coded_table(sim): 
         assert any("authoritative" in a and "'in'" in a for a in st["alarms"]), st["alarms"]
     finally:
         await server.stop()
+
+
+# -- shared sessions (robofast.spectrum_sessions) --------------------------------------
+
+
+async def test_session_round_trip_and_busy(service):  # noqa: F811
+    lead = KiwiSpecRemote(service.url, client="aqawan1")
+    join = KiwiSpecRemote(service.url, client="aqawan2")
+    board = await lead.heartbeat("leader", ["T1", "T2"])
+    assert board["heartbeats"]["aqawan1"]["working"] == ["T1", "T2"]
+    s = await lead.open_session({"request_id": "r1", "object": "HD1234"}, time.time() + 60)
+    assert s["state"] == "forming" and s["object"] == "HD1234"
+    with pytest.raises(KiwiSpecBusy):
+        await join.open_session({"request_id": "r2"}, time.time() + 60)
+    v = await join.session_feed(s["id"], "T4", "announced")
+    assert v["fresh_announced"] == ["T4"]
+    v = await join.session_feed(s["id"], "T4", "ready", header={"alt": 50.0}, targets={"ra": 10})
+    assert v["fresh_ready"] == ["T4"] and v["feeders"]["T4"]["client"] == "aqawan2"
+    assert (await join.session_view())["session"]["id"] == s["id"]
+    st = await lead.status()
+    assert st["session"]["session"]["fresh_ready"] == ["T4"]
+    async with httpx.AsyncClient(base_url=service.url, timeout=5) as c:
+        r = await c.post("/session/nope/feed", json={"telescope": "T4", "state": "ready"})
+        assert r.status_code == 404
+        r = await c.post(f"/session/{s['id']}/feed", json={"telescope": "T9", "state": "ready"})
+        assert r.status_code == 400
+    await lead.end_session(s["id"], "done")
+    async with httpx.AsyncClient(base_url=service.url, timeout=5) as c:
+        r = await c.post(
+            f"/session/{s['id']}/feed",
+            json={"client": "aqawan2", "telescope": "T4", "state": "ready"},
+        )
+        assert r.status_code == 409 and r.json()["closed"] is True
+    assert (await join.session_view())["session"]["outcome"] == "done"
+
+
+async def test_expose_with_a_session_feeds_the_remote_telescopes(service, sim):  # noqa: F811
+    lead = KiwiSpecRemote(service.url, client="aqawan1")
+    join = KiwiSpecRemote(service.url, client="aqawan2")
+    s = await lead.open_session({"request_id": "r1", "object": "HD1234"}, time.time() + 60)
+    await join.session_feed(
+        s["id"],
+        "T4",
+        "ready",
+        header={"alt": 50.0, "guide_state": "guiding"},
+        targets={"ra": 10.5, "dec": -20.0},
+    )
+    job = await lead.expose(
+        session=s["id"],
+        kind="science",
+        exptime=0.3,
+        object="HD1234",
+        telescopes=["T1"],
+        targets={"T1": {"ra": 10.5, "dec": -20.0}},
+    )
+    assert job["remote_feed"] == [{"telescope": "T4", "client": "aqawan2"}]
+    job = await lead.job(job["id"], wait=10)
+    assert job["state"] == "done", job
+    f = job["frames"][0]
+    assert f["telescopes"] == ["T1", "T4"]
+    assert f["header"]["T4"] == {"alt": 50.0, "guide_state": "guiding"}
+    assert f["targets"]["T4"] == {"ra": 10.5, "dec": -20.0}
+    r = job["results"][0]
+    assert r["telescopes"] == ["T1", "T4"] and r["remote_feed"] == job["remote_feed"]
+    assert r["targets"]["T4"]["ra"] == 10.5 and r["targets"]["T4"]["n"] == 4
+    saved = sim.files[r["file"]]["header"]
+    assert saved["FIBFEED"][0] == "T1,T4"
+    assert saved["TARGRA4"][0] == pytest.approx(10.5)
+    assert (await lead.session_view())["session"]["state"] == "exposing"
+    with pytest.raises(Exception, match="409"):
+        await join.session_feed(s["id"], "T4", "ready")
+    await lead.end_session(s["id"], "done")
+
+
+async def test_expose_with_an_unknown_session_still_exposes(service):  # noqa: F811
+    lead = KiwiSpecRemote(service.url, client="aqawan1")
+    job = await lead.expose(
+        session="nope", kind="science", exptime=0.2, object="HD1234", telescopes=["T1"]
+    )
+    job = await lead.job(job["id"], wait=10)
+    assert job["state"] == "done", job
+    assert job["frames"][0]["telescopes"] == ["T1"] and job["remote_feed"] == []

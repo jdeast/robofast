@@ -360,9 +360,41 @@ owner of the spectrograph, and it arbitrates:
 
 Not done: the fiber backlight (`POST /backlight` from the guider) does not
 yet send `wait` -- while the other enclosure exposes it is refused at once
-and the guider guides on the configured fiber position (as legacy did);
-and the two enclosures' dispatch schedulers do not see each other's
-spectra in advance (each finds out from the queue).
+and the guider guides on the configured fiber position (as legacy did).
+
+### Shared sessions
+
+All spectroscopic telescopes observe the same star in the same exposure.
+The service keeps a small rendezvous board (`robofast/spectrum_sessions.py`):
+
+- **Heartbeats.** Each sequencer posts `POST /session/heartbeat`
+  `{"client", "role", "working"}` (leader or joiner, its telescopes in
+  use); `GET /session` and `/status` `session` show them with their age.
+- **The leader opens a session** (`POST /session` `{"client", "info",
+  "join_until"}`; `info` carries `request_id`, `object`, `target`,
+  `exptime`, `feed`, ...) for the spectrum it is about to take. Only one
+  client's session is live (`forming` or `exposing`) at a time: another
+  client gets 409 `"busy": true` (`KiwiSpecBusy`); the same client's new
+  session replaces its old one (outcome `replaced`).
+- **Joiners feed it.** A joiner slews its telescope to the session's
+  target and posts `POST /session/{id}/feed` `{"client", "telescope",
+  "state", "header"?, "targets"?, "why"?}` with `state` `announced`,
+  `ready` (on target and guiding; `header` is that telescope's snapshot,
+  `targets` its astrometry, both checked as `/expose` checks its own),
+  `dropped` or `left`, re-posting about every 10 s. A feeder not heard for
+  30 s is stale. Once the session is exposing or ended, `announced` and
+  `ready` get 409 `"closed": true`.
+- **The leader exposes with it.** `/expose` with `"session": id` takes the
+  session's fresh `ready` telescopes into the frame once the spectrograph
+  is the leader's: they join its `telescopes` (`FIBFEED`, the FAU flux
+  record from their guiders' `/flux`), `header` and `targets`, and the job
+  and result list them in `remote_feed`. The session is then `exposing`.
+  An unknown or ended session is logged and the frame exposes without
+  them: the board never fails the leader's spectrum.
+- **The leader ends it** (`POST /session/{id}/end` `{"outcome"}`). A
+  session whose owner has neither heartbeated nor touched it for 120 s
+  ends as `owner_lost`, so a dead leader never blocks the other enclosure;
+  a leader keeps heartbeating through a long exposure.
 
 ### The flux record: FAU guide frames, not the exposure meter
 

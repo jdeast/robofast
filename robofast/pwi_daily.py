@@ -183,18 +183,26 @@ async def run(
     if not todo:
         return 0, []
     dome_spec = (config.get("devices") or {}).get("dome")
-    dome = None
+    dome_owner = None
     if dome_spec:
         addr, num = _address(dome_spec)
-        dome = AlpacaDevice(addr, "dome", num)
+        # Connecting the dome (an owner connects before its first read)
+        # only reads the enclosure's status.
+        dome_owner = DeviceOwner(
+            "dome",
+            lambda: AlpacaDevice(addr, "dome", num),
+            Timeline(),
+            default_timeout=10.0,
+        )
     try:
+        dome = dome_owner.grant("pwi-daily") if dome_owner is not None else None
         await sun_and_shutter(config, min_sun_alt, now or datetime.now(UTC), dome)
     except Refused as exc:
         event("pwi_daily_refused", why=str(exc))
         return 2, [{"refused": str(exc)}]
     finally:
-        if dome is not None:
-            await dome.aclose()
+        if dome_owner is not None:
+            dome_owner.close()
     reports, status = [], 0
     for name, entry in todo.items():
         try:

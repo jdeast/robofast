@@ -516,6 +516,22 @@ it. PWI2 `setmodel` replaces the
 loaded model (`--model-file` at start; reported as `mount.pointing_model`).
 Loopback only, registered with `hwgate` while serving.
 
+## The daily PWI restart
+
+`robofast-pwi-daily --config ENCLOSURE.json` (`robofast/pwi_daily.py`)
+restarts PWI once a day, by day, on every telescope of the enclosure whose
+telescope ladder has a `restart` hook. PWI2 keeps its clock from the PC's
+millisecond tick counter, which wraps every 2^32 ms (49.7 days): MINERVA
+T1's PWI2 fell exactly 2^32 ms behind on 2026-12-15 and slewed to the wrong
+sky. It refuses, touching nothing, unless the Sun is above `--min-sun-alt`
+(default 0), the dome reports its shutter closed and the telescope is
+parked. It then climbs the ladder's `restart` and `home` rungs (the home
+only if the restarted PWI lost it; it parks again after), parks the mount
+if it is not parked, and checks PWI's clock against the host
+(`clock_offset_s`, at most 5 s). `--check` runs the guards only. Exit 0
+done, 1 a telescope failed, 2 refused. Run it from a daily timer a few
+hours before the night.
+
 ## The jog tool
 
 `robofast-pwi-jog --config CONFIG [--hardware] [--yes] COMMAND`

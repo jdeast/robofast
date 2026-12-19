@@ -456,6 +456,12 @@ class DispatchConfig:
 
 #: The ways a request's priority combines with its time terms.
 SCORE_MODES = ("multiply", "add")
+#: How often (s) a follower waiting for the next shared spectrum asks again
+#: (docs/kiwispec.md, "Shared sessions").
+SITE_POLL = 15.0
+#: Another enclosure's heartbeat older than this (s) no longer counts it as
+#: working: a follower may then lead.
+SITE_STALE = 120.0
 
 
 def combine_score(mode: str, terms: dict[str, float]) -> tuple[float, dict[str, float]]:
@@ -651,6 +657,17 @@ class DispatchScheduler:
         #: Why the spectrograph is down (:meth:`set_spectrograph_available`),
         #: or None: while it is down no SPECTRUM configuration is scheduled.
         self.spectrograph_down: str | None = None
+        #: Spectra shared across enclosures (:meth:`set_site_session`;
+        #: docs/kiwispec.md, "Shared sessions"): this sequencer's name on the
+        #: spectrograph's session board, its role ("lead" or "follow"; None:
+        #: not shared), the board's last view, and the session each telescope
+        #: joined last (never joined twice).
+        self.site_client: str | None = None
+        self.site_role: str | None = None
+        self.site_view: dict[str, Any] | None = None
+        self.site_hold_open: float = 1200.0
+        self._site_joined: dict[str, str] = {}
+        self._site_last_live: datetime | None = None
         #: Telescopes whose camera the sequencer disabled tonight, and why
         #: (:meth:`set_camera_available`): nothing that needs the camera is
         #: scheduled on them.
@@ -699,6 +716,150 @@ class DispatchScheduler:
             return
         self.mode = mode
         self._record(self.clock(), "mode", observe=(policy or {}).get("observe"))
+
+    def set_site_session(
+        self, client: str, role: str | None, view: dict[str, Any] | None, hold_open: float = 1200.0
+    ) -> None:
+        """The spectrograph's session board as the sequencer last read it
+        (docs/kiwispec.md, "Shared sessions"); ``view`` None: unreadable.
+        ``role`` "lead": this enclosure leads the site's spectra; "follow":
+        its telescopes join the leader's spectra and never start one while
+        a lead enclosure is working (JDE 2026-12-19: a telescope that cannot
+        join does photometry or sits out, it never competes for the
+        spectrograph); None: spectra are not shared."""
+        self.site_client, self.site_role, self.site_view = client, role, view
+        self.site_hold_open = hold_open
+        if self._foreign_session() is not None:
+            self._site_last_live = self.clock()
+
+    def _foreign_session(self, forming: bool = False) -> dict[str, Any] | None:
+        """Another enclosure's live session on the board (forming only, if
+        ``forming``), or None."""
+        if self.site_role is None or not self.site_view:
+            return None
+        s = self.site_view.get("session")
+        if not isinstance(s, dict) or s.get("client") == self.site_client:
+            return None
+        states = ("forming",) if forming else ("forming", "exposing")
+        return s if s.get("state") in states else None
+
+    def _working_lead(self) -> str | None:
+        """Another enclosure in the lead role whose heartbeat is fresh and
+        that has a working spectroscopic telescope, or None."""
+        for client, hb in ((self.site_view or {}).get("heartbeats") or {}).items():
+            if client == self.site_client or not isinstance(hb, dict):
+                continue
+            fresh = float(hb.get("age", math.inf)) < SITE_STALE
+            if hb.get("role") == "lead" and hb.get("working") and fresh:
+                return str(client)
+        return None
+
+    def _site_refusal(self) -> str | None:
+        """Why this enclosure may not start a spectrum of its own now
+        (shared spectra), or None."""
+        if self.site_role is None:
+            return None
+        s = self._foreign_session()
+        if s is not None:
+            return f"spectrograph session of {s.get('client')}"
+        if self.site_role == "follow":
+            if self.site_view is None:
+                return "session board unreadable: a follower waits"
+            lead = self._working_lead()
+            if lead is not None:
+                return f"follows {lead}'s spectra"
+        return None
+
+    def _site_hold_open(self, now: datetime) -> bool:
+        """Wait with the enclosure open for the next shared spectrum: a
+        follower while a lead enclosure works, bounded by ``site_hold_open``
+        s since a foreign session was last live."""
+        if self.site_role is None:
+            return False
+        if self._foreign_session() is not None:
+            return True  # its spectrum ends, then this enclosure may join or lead
+        if self.site_role != "follow" or self._site_refusal() is None:
+            return False
+        last = self._site_last_live
+        return last is not None and (now - last).total_seconds() < self.site_hold_open
+
+    def _remote_member(self, telescope: str, now: datetime, record: bool) -> Observation | None:
+        """Another enclosure's forming spectrum for ``telescope`` to join
+        (shared spectra), if it is free and passes the hard constraints."""
+        s = self._foreign_session(forming=True)
+        if s is None or telescope in self.held:
+            return None
+        if telescope in self._current or telescope in self._members:
+            return None
+        sid = str(s.get("id"))
+        if self._site_joined.get(telescope) == sid:
+            return None
+        cid = s.get("config_id")
+        req = self.requests.get(str(s.get("request_id")))
+        if req is None and cid is not None:
+            req = next(
+                (r for r in self.requests.values() if any(c.id == cid for c in r.configurations)),
+                None,
+            )
+        if req is None or not req.configurations:
+            if record:
+                self._site_joined[telescope] = sid
+                self._record(
+                    now,
+                    "join_refused",
+                    telescope=telescope,
+                    leader=s.get("client"),
+                    request=s.get("request_id"),
+                    why="request not in this plan",
+                )
+                log.warning(
+                    "%s: cannot join %s's spectrum: request %s is not in this plan",
+                    telescope,
+                    s.get("client"),
+                    s.get("request_id"),
+                )
+            return None
+        configs = list(req.configurations)
+        if cid is not None:
+            configs = [c for c in configs if c.id == cid] or configs
+        visit = _Visit(req, configs, now, priority_class=req.group.priority_class, score=0.0)
+        self._enter_config(visit)
+        sky_now = sky.sky_now(self.site, now)
+        if not self._evaluate_for_feed(telescope, req, visit, now, sky_now, str(s.get("client"))):
+            if record:
+                self._site_joined[telescope] = sid
+                self._record(
+                    now,
+                    "join_refused",
+                    telescope=telescope,
+                    leader=s.get("client"),
+                    request=req.id,
+                    session=sid,
+                )
+            return None
+        obs = self._make_observation(visit)
+        if obs.spectrum is None:
+            return None
+        obs.spectrum = {
+            **obs.spectrum,
+            "id": sid,
+            "session": sid,
+            "leader": str(s.get("client")),
+            "remote": True,
+            "feed": [telescope],
+        }
+        if record:
+            self._site_joined[telescope] = sid
+            self._record(
+                now,
+                "join_site",
+                telescope=telescope,
+                leader=s.get("client"),
+                request=req.id,
+                observation=obs.name,
+                session=sid,
+            )
+        return obs
 
     def set_spectrograph_available(self, available: bool, reason: str = "") -> None:
         """The sequencer's verdict on the spectrograph (module doc): while it
@@ -840,6 +1001,10 @@ class DispatchScheduler:
                 spectrum=member.spectrum["id"],
             )
             return member
+        remote = self._remote_member(telescope, now, record=True)
+        if remote is not None:
+            self._idle.discard(telescope)
+            return remote
         sky_now = sky.sky_now(self.site, now)
         visit = self._current.get(telescope)
         if visit is not None:
@@ -876,7 +1041,7 @@ class DispatchScheduler:
                 **self._seeing_record(now),
                 **self._summary(None, cands),
             )
-            return self._idle_answer(now)
+            return self._idle_answer(now, telescope)
         self._idle.discard(telescope)
         req = best.request
         visit = self._new_visit(req, now, best.score)
@@ -911,7 +1076,7 @@ class DispatchScheduler:
         self._wake_feed(obs)
         return obs
 
-    def _idle_answer(self, now: datetime) -> Idle:
+    def _idle_answer(self, now: datetime, telescope: str | None = None) -> Idle:
         """Nothing is observable: wait ``idle_poll``, or less if a pending
         request's window opens (or a cadence gap ends) sooner. Polling alone
         wasted up to ``idle_poll`` whenever a window opened (night1124:
@@ -933,6 +1098,9 @@ class DispatchScheduler:
         if soonest is not None:
             # A second past the opening, so the request fits when asked.
             wait = min(wait, max(1.0, (soonest - now).total_seconds() + 1.0))
+        if self._site_hold_open(now):
+            # Ask again soon: the next shared spectrum is joined while it forms.
+            return Idle(min(wait, SITE_POLL), "waiting for the next shared spectrum", True)
         return Idle(wait, "nothing observable")
 
     async def peek(self, telescope: str) -> Observation | Idle | None:
@@ -942,6 +1110,9 @@ class DispatchScheduler:
         member = self._member_observation(telescope)
         if member is not None:
             return member
+        remote = self._remote_member(telescope, now, record=False)
+        if remote is not None:
+            return remote
         sky_now = sky.sky_now(self.site, now)
         visit = self._current.get(telescope)
         if visit is not None and self._continue_check(telescope, visit, now, sky_now) is None:
@@ -950,7 +1121,7 @@ class DispatchScheduler:
             return None
         best, _ = self._best(telescope, now, sky_now)
         if best is None:
-            return self._idle_answer(now)
+            return self._idle_answer(now, telescope)
         return self._make_observation(self._new_visit(best.request, now, best.score))
 
     def report(
@@ -1618,6 +1789,10 @@ class DispatchScheduler:
         if any(c.kind.spectrograph for c in configs):
             if self.spectrograph_down is not None:
                 reasons.append(f"spectrograph down ({self.spectrograph_down})")
+            if lead is None:
+                why = self._site_refusal()
+                if why is not None:
+                    reasons.append(why)
             for tel, v in self._current.items():
                 if tel not in (telescope, lead) and v.cfg < len(v.configs):
                     if v.config.kind.spectrograph:

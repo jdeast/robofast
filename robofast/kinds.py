@@ -390,7 +390,12 @@ class SkyFlat(ObservationKind):
 #: Keys of an observation's ``spectrum`` entry (``params``: the
 #: instrument's parameters for each frame, sent to the spectrograph as they
 #: are; docs/rv_night.md).
-SPECTRUM_KEYS = frozenset({"id", "feed", "leader", "target", "acquisition", "params"})
+#: ``remote``: true for a telescope joining another enclosure's spectrum
+#: (``session``: its id on the spectrograph's session board; docs/kiwispec.md,
+#: "Shared sessions").
+SPECTRUM_KEYS = frozenset(
+    {"id", "feed", "leader", "target", "acquisition", "params", "remote", "session"}
+)
 
 
 class Spectrum(ObservationKind):

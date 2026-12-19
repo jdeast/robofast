@@ -17,8 +17,10 @@ this host (the PWI server's ``clock_offset_s``).
 
 It refuses, touching nothing, unless the Sun is above ``--min-sun-alt``
 (default 0), the enclosure's dome reports its shutter closed, and the
-telescope reports itself parked: a telescope that is observing, or a roof
-that is open, is never disturbed.
+telescope reports itself parked (or, its PWI server restarted since it
+parked, stands still at its park position: the server's ``Status``
+``at_park_position`` with ``park_state`` "unknown"): a telescope that is
+observing, or a roof that is open, is never disturbed.
 
 ::
 
@@ -57,6 +59,8 @@ STEPS = ("restart", "home")
 SHUTTER_CLOSED = 1
 #: PWI's clock further than this from this host's (s) counts as wrong.
 CLOCK_TOLERANCE = 5.0
+#: How long (s, polled each second) a park may take to complete.
+PARK_POLLS = 300
 
 
 class Refused(Exception):
@@ -123,7 +127,12 @@ async def restart_one(
     grant = owner.grant("pwi-daily")
     try:
         if await grant.get("AtPark") is not True:
-            raise Refused(f"{name} is not parked")
+            # A PWI server restarted by day (a deploy) reads park_state
+            # "unknown" for a mount still standing at its park position.
+            rep = json.loads(await grant.call("Action", "Status", ""))
+            if not (rep.get("park_state") == "unknown" and rep.get("at_park_position") is True):
+                raise Refused(f"{name} is not parked")
+            event("pwi_daily_at_park_position", telescope=name)
         if check_only:
             return {"telescope": name, "checked": True}
         ladder = RecoveryLadder(
@@ -149,6 +158,10 @@ async def restart_one(
         if await grant.get("AtPark") is not True:
             event("pwi_daily_park", telescope=name)
             await grant.call("Park", timeout=300.0)
+            for _ in range(PARK_POLLS):
+                if await grant.get("AtPark") is True:
+                    break
+                await sleep(1.0)
         report["parked"] = await grant.get("AtPark") is True
         status = json.loads(await grant.call("Action", "Status", ""))
         off = status.get("clock_offset_s")

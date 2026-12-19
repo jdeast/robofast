@@ -1925,9 +1925,19 @@ class PWIMount:
 
     async def report(self) -> dict[str, Any]:
         st = await self.status(0)
+        cfg = self.config
         return {
             "pwi": st.as_dict(),
             "park_state": self.park_state,
+            # Where the mount parks, and whether it is standing there now
+            # (not slewing, not tracking): a server restarted by day reads
+            # park_state "unknown" for a mount still parked (pwi_daily).
+            "park": {"alt": cfg.park_alt, "az": cfg.park_az, "tolerance": cfg.park_tolerance},
+            "at_park_position": bool(
+                _sep_deg(st.alt_deg, st.az_deg, cfg.park_alt, cfg.park_az) <= cfg.park_tolerance
+                and not st.slewing
+                and not st.tracking
+            ),
             "speed_deg_s": self.speed,
             "limits": [self.config.min_alt, self.config.max_alt],
             "watch_stops": self.watch_stops,

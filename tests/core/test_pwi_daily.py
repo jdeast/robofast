@@ -6,6 +6,7 @@ this process (the fixtures of test_pwi_recovery.py)."""
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -67,6 +68,23 @@ async def _parked(server) -> None:
     owner.close()
 
 
+async def _away(server) -> None:
+    """Slew the mount off its park position and leave park_state unknown."""
+    await _parked(server)
+    owner, grant = telescope(server)
+    await grant.call("Unpark")
+    await grant.call("SlewToAltAzAsync", 120.0, 45.0)
+    for _ in range(1000):
+        rep = json.loads(await grant.call("Action", "Status", ""))
+        if not rep["at_park_position"] and not await grant.get("Slewing"):
+            break
+        await asyncio.sleep(0.02)
+    else:
+        raise AssertionError("never left the park position")
+    owner.close()
+    server.mount.park_state = "unknown"
+
+
 async def test_restart_rehomes_parks_and_checks_the_clock(pwi2):  # noqa: F811 (test_pwi_recovery fixture)
     sim, server = pwi2()
     await _parked(server)
@@ -92,6 +110,7 @@ async def test_restart_rehomes_parks_and_checks_the_clock(pwi2):  # noqa: F811 (
 
 async def test_a_telescope_that_is_not_parked_is_not_touched(pwi2):  # noqa: F811 (test_pwi_recovery fixture)
     sim, server = pwi2()
+    await _away(server)
     before = len(sim.model.commands)
     status, reports = await pwi_daily.run(config(server, sim), now=_when(up=True), sleep=no_sleep)
     assert status == 2
@@ -151,3 +170,23 @@ async def test_check_only_touches_nothing(pwi2):  # noqa: F811 (test_pwi_recover
     )
     assert status == 0 and reports == [{"telescope": "t1", "checked": True}]
     assert not any("connect" in c or "findhome" in c for c in sim.model.commands[before:])
+
+
+async def test_regression_20261219_a_restarted_pwi_server_still_at_park_is_restarted(pwi2):  # noqa: F811 (test_pwi_recovery fixture)
+    """The 20:00 UTC deploy restarts the PWI servers: a server that has not
+    parked the mount itself reads park_state "unknown" (AtPark false) for a
+    mount still standing at its park position, and the daily restart
+    refused all three telescopes on 2026-12-19."""
+    sim, server = pwi2()
+    await _parked(server)
+    server.mount.park_state = "unknown"  # as a freshly restarted server
+    status, reports = await pwi_daily.run(config(server, sim), now=_when(up=True), sleep=no_sleep)
+    assert status == 0, reports
+    assert reports[0]["parked"] is True
+
+
+async def test_unknown_park_state_away_from_the_park_position_is_refused(pwi2):  # noqa: F811 (test_pwi_recovery fixture)
+    sim, server = pwi2()
+    await _away(server)
+    status, reports = await pwi_daily.run(config(server, sim), now=_when(up=True), sleep=no_sleep)
+    assert status == 2 and reports[0]["refused"] == "t1 is not parked"

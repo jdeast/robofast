@@ -136,7 +136,8 @@ unreachable), or data older than ``stale_after``. A failed read is not:
 it waits out ``stale_after`` (60 s) from the last good read, and any good
 read in between resets it (JDE 2026-12-19: reads are flaky; the 20-min
 reopen hold also keeps the roof from cycling). Each run of failed reads is
-a ``weather_read_failed`` event, its end ``weather_read_recovered``. A supervisor just started counts the same ``stale_after`` from its
+a ``weather_read_failed`` event, its end ``weather_read_recovered``. A
+supervisor just started counts the same ``stale_after`` from its
 start (the startup grace), so a restart does not close what another system
 has open merely because it has not read anything yet. An unreadable fault
 channel and an expired duty are still not risks.

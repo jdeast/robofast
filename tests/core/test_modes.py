@@ -360,9 +360,7 @@ async def test_shadow_closes_when_reads_keep_failing_for_the_staleness_bound(mak
 async def test_shadow_rides_out_a_transient_weather_read_failure(make_rig):
     rig = await _shadow_open_and_safe(make_rig)
     rig.sm.fail("one bad read")
-    await wait_until(
-        lambda: rig.timeline.events("weather_read_failed"), 3, what="the failed read"
-    )
+    await wait_until(lambda: rig.timeline.events("weather_read_failed"), 3, what="the failed read")
     await asyncio.sleep(0.2)
     rig.sm.unfail()  # a good read again well inside stale_after
     await asyncio.sleep(1.5)

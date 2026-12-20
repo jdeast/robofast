@@ -391,7 +391,9 @@ The service keeps a small rendezvous board (`robofast/spectrum_sessions.py`):
   and result list them in `remote_feed`. The session is then `exposing`.
   An unknown or ended session is logged and the frame exposes without
   them: the board never fails the leader's spectrum.
-- **The leader ends it** (`POST /session/{id}/end` `{"outcome"}`). A
+- **The leader ends it** (`POST /session/{id}/end` `{"outcome"}`: the
+  frame's, `complete` or `failed`, else `left`; only the telescope that
+  opened the session ends it, not a partner that finished first). A
   session whose owner has neither heartbeated nor touched it for 120 s
   ends as `owner_lost`, so a dead leader never blocks the other enclosure;
   a leader keeps heartbeating through a long exposure.
@@ -415,7 +417,13 @@ competing for the spectrograph):
   once (if the telescope passes the request's hard constraints), announced
   and kept fresh while it slews, focuses and acquires, then `ready` with
   its header snapshot, and watches its guider and mount until the session
-  ends. Joining is not a visit of its own: the leader's plan counts it.
+  ends. A session that ended `complete` (or, replaced before the joiner
+  saw it end, was seen exposing) counts for the request in the joiner's
+  plan too, once however many of its telescopes fed it (a
+  `shared_credit` entry in the plan record); otherwise the joiner reports
+  `interrupted` (`spectrum_remote_lost`). MINERVA n20261219: Aqawan 1's
+  plan did not count Aqawan 2's spectrum of HIP117712 that T1 and T2 fed,
+  and took the star again at once.
   Between sessions it waits with the enclosure open (`Idle.hold_open`: no
   `idle_release`; closed, it asks for a lease), up to `shared_hold_open` s
   after the last one. With the lead enclosure not working (closed, or no

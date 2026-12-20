@@ -78,8 +78,42 @@ async def test_it_joins_the_lead_enclosures_forming_spectrum_once():
     # Not joined again; it waits for the next one with the enclosure open.
     again = await d.next_observation("t4")
     assert isinstance(again, Idle) and again.hold_open
-    # Joining is not a visit of its own: the leader's enclosure counts it.
-    assert "a-r" not in d.visits
+    # The shared frame counts for the request here too.
+    assert "a-r" in d.visits
+
+
+async def test_regression_20261219_a_joined_spectrum_counts_for_the_joiners_request_once():
+    """n20261219: T1 and T2 fed Aqawan 2's 30-min spectrum of HIP117712;
+    Aqawan 1's plan did not count it and took HIP117712 again at once."""
+    d = make(
+        [rv("a"), rv("b", ha=0.5)],
+        limits={t: tlimits(instruments=["spectrograph"]) for t in ("t1", "t2")},
+        instruments=SPEC,
+    )
+    s = forming("a-c")
+    s["client"] = "aqawan2-sequencer"
+    share(d, view(s, working=()), role="lead")
+    o1 = await d.next_observation("t1")
+    o2 = await d.next_observation("t2")
+    assert o1.spectrum["remote"] and o2.spectrum["remote"]
+    d.report("t1", o1, "complete", 0)
+    d.report("t2", o2, "complete", 0)
+    assert [e["session"] for e in d.observed["a-c"]] == ["s1"]  # once, not per feeder
+    assert len(d.visits["a-r"]) == 1
+    share(d, view(None, working=()), role="lead")
+    nxt = await d.next_observation("t1")
+    assert isinstance(nxt, Observation) and nxt.object == "b"
+
+
+async def test_a_joined_spectrum_that_was_not_taken_does_not_count():
+    d = follower([rv("a")])
+    share(d, view(forming("a-c")))
+    obs = await d.next_observation("t4")
+    d.report("t4", obs, "interrupted", 0)
+    assert "a-c" not in d.observed and "a-r" not in d.visits
+    share(d, view(None, working=()))
+    again = await d.next_observation("t4")
+    assert isinstance(again, Observation) and again.object == "a"
 
 
 async def test_peek_offers_the_join_so_a_closed_follower_asks_for_a_lease():

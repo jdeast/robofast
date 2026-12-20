@@ -174,9 +174,12 @@ async def test_regression_20261218_t4_joins_aqawan1s_spectrum_instead_of_queuein
     assert len(spec.science()) == 1
     joined = a2.timeline.events("spectrum_joined", "seq")
     assert joined and joined[0].detail.get("remote") is True
-    # The board session ended with the spectrum.
+    # The board session ended with the spectrum, saying it was taken, and
+    # T4's plan was told so (n20261219: it counts there too).
     await asyncio.sleep(0.5)
-    assert spec.board.view()["session"]["state"] == "ended"
+    ended = spec.board.view()["session"]
+    assert (ended["state"], ended["outcome"]) == ("ended", "complete")
+    assert [h[2] for h in a2.sequencer.plan.history] == ["complete"]
     # Aqawan 2 never released its enclosure for being idle while waiting.
     assert not a2.timeline.events("idle_release", "seq")
     await a2.stop()
@@ -228,4 +231,22 @@ async def test_a_slow_follower_stays_announced_longer_than_the_board_keeps_a_qui
     await a1.until_over(300)
     [frame] = spec.science()
     assert sorted(frame["telescopes"]) == ["T1", "T2", "T4"]
+    await a2.stop()
+
+
+async def test_regression_20261219_a_joiner_is_told_when_the_leaders_frame_was_not_taken(
+    make_rig, tmp_path
+):
+    """The leader's exposure fails: its board session ends "failed" and the
+    joiner reports interrupted, so its plan does not count the spectrum."""
+    spec, a1, a2 = two_enclosures(make_rig, tmp_path)
+    spec.fail_next = "readout failed"
+    await a2.start()
+    await a1.start()
+    await a1.until_over(60)
+    await asyncio.sleep(0.5)
+    ended = spec.board.view()["session"]
+    assert ended["outcome"] == "failed"
+    assert [h[2] for h in a2.sequencer.plan.history] == ["interrupted"]
+    assert a2.timeline.events("spectrum_remote_lost", "seq")
     await a2.stop()

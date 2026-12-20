@@ -705,6 +705,11 @@ class _PreemptAbortFailed(DeviceError):
     """A preempted observation stopped, but its abort commands failed."""
 
 
+class _RemoteSpectrumLost(Exception):
+    """Another enclosure's spectrum this telescope fed ended without its
+    frame: reported ``interrupted``, nobody's fault."""
+
+
 class ObservationFailed(Exception):
     """The observation failed but the telescope is fine (an autofocus that
     found no focus): reported ``failed``, with no error backoff."""
@@ -1530,6 +1535,7 @@ class Sequencer:
         #: each spectrum's id on the session board.
         self._site_open = False
         self._board_ids: dict[str, str] = {}
+        self._board_owner: dict[str, str] = {}
         self._board_announcing: dict[tuple[str, str], asyncio.Task] = {}
         self.spectrograph_names = dict(spectrograph_names or {})
         #: The enclosure config's sequences, by name (docs/sequences.md;
@@ -2551,6 +2557,11 @@ class Sequencer:
                     return
                 except Preempted:
                     self._report(unit, obs, "interrupted", taken)
+                except _RemoteSpectrumLost as exc:
+                    self._report(unit, obs, "interrupted", taken)
+                    self._event(
+                        "spectrum_remote_lost", gen=state.gen, telescope=unit.name, why=str(exc)
+                    )
                 except ObservationFailed as exc:
                     # Not the telescope's fault: no backoff, no park.
                     obs.failure = "target"
@@ -4279,7 +4290,9 @@ class Sequencer:
                 await stop_task(announcing, self.config.cancel_ack_timeout)
                 await self._board_feed(sid, unit.name, "left")
             elif leads:
-                await self._board_end(sid, "left")
+                # Its feeders in other enclosures learn whether the frame
+                # was taken (they credit their own plan only if it was).
+                await self._board_end(sid, unit.name, self._spectra_done.get(sid, "left"))
             self._spectrum_preparing.get(sid, set()).discard(unit.name)
             self._spectrum_left.setdefault(sid, set()).add(unit.name)
             session = state.spectra.get(sid)
@@ -6193,8 +6206,9 @@ class Sequencer:
         }
         join_until = time.time() + self.config.spectrum_ready_timeout
         opened = await self._board_call("open_session", info, join_until)
-        if isinstance(opened, dict) and opened.get("id"):
+        if isinstance(opened, dict) and opened.get("id"):  # the last opener owns it
             self._board_ids[sid] = str(opened["id"])
+            self._board_owner[sid] = unit.name
             self._event(
                 "shared_session_open",
                 gen=state.gen,
@@ -6208,7 +6222,12 @@ class Sequencer:
             await self._board_feed(sid, telescope, "announced")
             await asyncio.sleep(self.config.shared_spectra_poll)
 
-    async def _board_end(self, sid: str, outcome: str) -> None:
+    async def _board_end(self, sid: str, telescope: str, outcome: str) -> None:
+        """End the board session of spectrum ``sid`` if ``telescope`` opened
+        it (not a partner that finished first: the outcome is the frame's)."""
+        if self._board_owner.get(sid) != telescope:
+            return
+        del self._board_owner[sid]
         bid = self._board_ids.pop(sid, None)
         if bid is not None:
             await self._board_call("end_session", bid, outcome)
@@ -6273,6 +6292,10 @@ class Sequencer:
             self._spectrum_watch(state, unit, tel, local),
             name=f"{self.name}-{unit.name}-remote-watch",
         )
+        # Whether the leader's frame was taken: the session's end outcome,
+        # else (replaced before this telescope saw it end) whether it was
+        # seen exposing.
+        exposed, ended = False, None
         try:
             misses = 0
             while not watch.done():
@@ -6288,10 +6311,14 @@ class Sequencer:
                     why = "session board unreadable"
                 elif not s or s.get("id") != bid or s.get("state") == "ended":
                     why = None
+                    if s and s.get("id") == bid:
+                        ended = str(s.get("outcome"))
                 else:
                     misses = 0
                     if s.get("state") == "forming":
                         await ready()  # keep this feeder fresh until it exposes
+                    else:
+                        exposed = True
                     continue
                 if why is not None:
                     self._event(
@@ -6315,6 +6342,8 @@ class Sequencer:
                 watch.cancel()
                 await asyncio.gather(watch, return_exceptions=True)
             unit.spectrum = None
+        if ended != "complete" and (ended is not None or not exposed):
+            raise _RemoteSpectrumLost(f"{local.leader}'s spectrum {bid} ended: {ended or 'unseen'}")
 
     def _spec_name(self, telescope: str) -> str:
         return self.spectrograph_names.get(telescope, telescope)

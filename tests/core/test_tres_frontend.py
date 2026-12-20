@@ -259,6 +259,32 @@ async def test_focuser_halt_stops_the_stage(serve):
     assert 0 < await fo.get("Position", timeout=3) < 20000
 
 
+async def test_regression_20261220_a_move_ending_between_reads_is_not_reported_short(serve):
+    """CI (stamps-one-order fast tier, under load): the move ended between
+    the snapshot's position read and its moving read, so the server saw
+    "stopped" beside a mid-move position and reported 9.499 mm. Here the
+    move always ends right after the first read of the snapshot."""
+    s = serve()
+    fw = await connected(wheel(s))
+    calls: list[str] = []
+    for name in ("position", "moving"):
+        orig = getattr(s.stage.axis, name)
+
+        async def read(orig=orig, name=name):
+            v = await orig()
+            calls.append(name)
+            if len(calls) == 1 and s.sim._motion is not None:
+                s.sim._motion.start -= 1e6  # the move finishes now
+            return v
+
+        setattr(s.stage.axis, name, read)
+    await fw.put("Position", timeout=3, Position=1)
+    calls.clear()
+    assert await settle(fw) == 1
+    status = json.loads(await fw.put("Action", timeout=3, Action="Status", Parameters=""))
+    assert not status.get("fault"), status
+
+
 async def test_a_move_that_stops_short_is_reported(serve):
     s = serve()
     s.sim.stop_short = 0.5

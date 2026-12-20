@@ -1003,7 +1003,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--stamp-region",
-        default="894:995,950:1051",
+        default="905:987,950:1051",
         help="the stamps' rows and columns, y0:y1,x0:x1 (0-based, end exclusive)",
     )
     ap.add_argument("--stamp-max", type=int, default=36, help="at most this many stamps")

@@ -1,7 +1,7 @@
 """The morning report's spectrum postage stamps (docs/morning_report.md,
 "Plots"): ``stamps-<night>.png``, a grid of small cutouts of the night's
 KiwiSpec frames, as legacy minerva-control's ``Plot_fits.py`` drew them
-(101 x 101 px, a 5-95 % stretch, each titled by its file), so a glance
+(101 px wide, a 5-95 % stretch, each titled by its file), so a glance
 shows which fibers were lit and whether a frame is blank or saturated.
 
 Which frames: the spectrograph's sidecars (``*.fits.json``, read by
@@ -52,15 +52,21 @@ _BITPIX = {8: ">u1", 16: ">i2", 32: ">i4", 64: ">i8", -32: ">f4", -64: ">f8"}
 @dataclass(frozen=True)
 class Region:
     """The stamp: rows ``y0:y1`` and columns ``x0:x1`` (0-based numpy
-    ``[y, x]``, end exclusive). The default holds MINERVA's four fiber
-    traces mid-detector (at column 1000: T4 row 921, T3 937, T2 953, T1 968)."""
+    ``[y, x]``, end exclusive). The default holds one order's four MINERVA
+    fiber traces mid-detector and nothing of its neighbours. Measured on
+    n20261219.HIP10531.0007 at column 1000: T4 row 923, T3 ~938, T2 954,
+    T1 969; the orders are ~74 rows apart (the next order down has T1 at
+    895, the next up T4 at ~997) and the traces fall ~3.5 rows per 100
+    columns, so rows 905:987 keep >= 8 rows clear of both neighbours across
+    columns 950:1051 (the old 894:995 drew the next order's T1 along the
+    bottom edge)."""
 
-    y0: int = 894
-    y1: int = 995
+    y0: int = 905
+    y1: int = 987
     x0: int = 950
     x1: int = 1051
-    #: Rows to label on the stamps' left edge (the traces).
-    labels: tuple[tuple[str, int], ...] = (("T4", 921), ("T3", 937), ("T2", 953), ("T1", 968))
+    #: Rows to label on the stamps' left edge (the traces, at column 1000).
+    labels: tuple[tuple[str, int], ...] = (("T4", 923), ("T3", 938), ("T2", 954), ("T1", 969))
 
     @classmethod
     def parse(cls, text: str) -> Region:

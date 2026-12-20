@@ -668,6 +668,11 @@ class DispatchScheduler:
         self.site_hold_open: float = 1200.0
         self._site_joined: dict[str, str] = {}
         self._site_last_live: datetime | None = None
+        #: The visit each telescope feeds in another enclosure's spectrum,
+        #: by telescope ((session, visit)), and the sessions already
+        #: credited to their request (once, however many telescopes fed).
+        self._site_visits: dict[str, tuple[str, _Visit]] = {}
+        self._site_credited: set[str] = set()
         #: Telescopes whose camera the sequencer disabled tonight, and why
         #: (:meth:`set_camera_available`): nothing that needs the camera is
         #: scheduled on them.
@@ -850,6 +855,7 @@ class DispatchScheduler:
         }
         if record:
             self._site_joined[telescope] = sid
+            self._site_visits[telescope] = (sid, visit)
             self._record(
                 now,
                 "join_site",
@@ -860,6 +866,55 @@ class DispatchScheduler:
                 session=sid,
             )
         return obs
+
+    def _credit_shared(self, telescope: str, obs: Observation, outcome: str) -> None:
+        """A telescope fed another enclosure's spectrum (shared spectra): a
+        complete one counts for the request here too, once per session, as
+        if this enclosure had taken it (n20261219: Aqawan 1 took HIP117712
+        again right after T1 and T2 fed Aqawan 2's spectrum of it)."""
+        entry = self._site_visits.pop(telescope, None)
+        if entry is None or outcome != "complete":
+            return
+        sid, visit = entry
+        if sid != (obs.spectrum or {}).get("session") or sid in self._site_credited:
+            return
+        self._site_credited.add(sid)
+        if len(self._site_credited) > 200:  # bounded: sessions never repeat
+            self._site_credited = {sid}
+        config, now = visit.config, self.clock()
+        done = self.observed.setdefault(config.id, [])
+        done.append(
+            {
+                "time": now.isoformat(),
+                "telescope": telescope,
+                "observation": obs.name,
+                "instrument_config": visit.ic,
+                "frames": 1,
+                "session": sid,
+            }
+        )
+        del done[: -self.config.history_size]
+        self._progress.pop(config.id, None)
+        if config.status.schedulable:
+            config.status = Status.ATTEMPTED if visit.request.standing else Status.COMPLETED
+        if visit.cfg + 1 >= len(visit.configs):
+            req = visit.request
+            hist = self.visits.setdefault(req.id, [])
+            hist.append(visit.started)
+            del hist[: -self.config.history_size]
+            if req.standing:
+                for c in req.configurations:
+                    if c.status.schedulable:
+                        c.status = Status.PENDING
+        self._record(
+            now,
+            "shared_credit",
+            telescope=telescope,
+            request=visit.request.id,
+            config=config.id,
+            session=sid,
+        )
+        self._save_state()
 
     def set_spectrograph_available(self, available: bool, reason: str = "") -> None:
         """The sequencer's verdict on the spectrograph (module doc): while it
@@ -1148,6 +1203,8 @@ class DispatchScheduler:
                 outcome=outcome,
                 frames=frames,
             )
+            if obs.spectrum.get("remote"):
+                self._credit_shared(telescope, obs, outcome)
             return
         visit = self._current.get(telescope)
         if visit is None or visit.obs is not obs:

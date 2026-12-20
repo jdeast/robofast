@@ -342,9 +342,12 @@ async def test_shadow_closes_when_reads_keep_failing_for_the_staleness_bound(mak
     # passed since the last good read with none since -- then it closes.
     rig = await _shadow_open_and_safe(make_rig)
     rig.sm.fail("weather bridge down")
-    await wait_until(lambda: rig.timeline.events("unsafe"), 3, what="the first failed read")
-    first_fail = rig.timeline.events("unsafe")[0]
-    assert "weather read failed" in first_fail.detail["reason"]
+    await wait_until(
+        lambda: rig.timeline.events("weather_read_failed"), 3, what="the first failed read"
+    )
+    first_fail = rig.timeline.events("weather_read_failed")[0]
+    assert "weather read failed" in first_fail.detail["error"]
+    assert rig.supervisor.safe  # not a verdict (JDE 2026-12-19)
     await asyncio.sleep(0.3)  # < stale_after since the last good read
     assert rig.dome_open() and not rig.timeline.events("shadow_intervened")
     await wait_until(rig.dome_closed, 5, what="closed after stale_after without a read")
@@ -357,7 +360,9 @@ async def test_shadow_closes_when_reads_keep_failing_for_the_staleness_bound(mak
 async def test_shadow_rides_out_a_transient_weather_read_failure(make_rig):
     rig = await _shadow_open_and_safe(make_rig)
     rig.sm.fail("one bad read")
-    await wait_until(lambda: rig.timeline.events("unsafe"), 3, what="the failed read")
+    await wait_until(
+        lambda: rig.timeline.events("weather_read_failed"), 3, what="the failed read"
+    )
     await asyncio.sleep(0.2)
     rig.sm.unfail()  # a good read again well inside stale_after
     await asyncio.sleep(1.5)

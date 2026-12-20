@@ -55,14 +55,49 @@ async def test_frozen_feed_is_unsafe(make_rig):
     await wait_until(rig.dome_closed, 1)
 
 
-async def test_weather_device_error_is_unsafe(make_rig):
+async def test_weather_device_error_is_unsafe_once_reads_fail_for_stale_after(make_rig):
     rig = make_rig()
     await rig.start(sequencer=False)
     lease = await _open(rig)
+    t0 = time.monotonic()
     rig.sm.fail("weather server gone")
-    await asyncio.wait_for(lease.revoked.wait(), 1)
-    assert "read failed" in lease.revoke_reason
+    await asyncio.wait_for(lease.revoked.wait(), 2)
+    assert time.monotonic() - t0 >= 0.6 - 0.1  # stale_after since the last good read
+    assert "no successful weather read for > 0.6 s" in lease.revoke_reason
+    assert "weather server gone" in lease.revoke_reason
     await wait_until(rig.dome_closed, 1)
+
+
+async def test_regression_20261219_a_brief_weather_read_failure_does_not_close(make_rig):
+    """n20261219 03:11 UTC: one safetymonitor.IsSafe read took > 5 s, the
+    next was fine 6 s later; Aqawan 2 closed and sat out the 20-min reopen
+    hold. JDE 2026-12-19: only reads failing for 60 s (stale_after) close."""
+    rig = make_rig()
+    await rig.start(sequencer=False)
+    lease = await _open(rig)
+
+    async def keep_renewing():
+        while True:
+            lease.renew()
+            await asyncio.sleep(0.1)
+
+    renewer = asyncio.create_task(keep_renewing())
+    rig.sm.fail("IsSafe did not complete within 5.0 s")
+    await wait_until(lambda: rig.timeline.events("weather_read_failed"), 1)
+    await asyncio.sleep(0.3)  # < stale_after
+    rig.sm.unfail()
+    await wait_until(lambda: rig.timeline.events("weather_read_recovered"), 1)
+    await asyncio.sleep(1.0)  # well past stale_after from the failure
+    assert not lease.revoked.is_set()
+    assert rig.dome_open() and rig.supervisor.safe
+    assert not rig.timeline.events("unsafe")
+    # A good read resets the count: another short failure is ridden out too.
+    rig.sm.fail("again")
+    await asyncio.sleep(0.4)
+    rig.sm.unfail()
+    await asyncio.sleep(0.6)
+    assert not lease.revoked.is_set()
+    renewer.cancel()
 
 
 async def test_weather_device_hang_is_unsafe_within_read_timeout(make_rig):

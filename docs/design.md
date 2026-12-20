@@ -180,9 +180,13 @@ The only component allowed to open or close an enclosure
 - The enclosure is open only while (a) the weather has been **continuously
   safe for the reopen hold**, and (b) a live sequencer holds an unexpired
   **open lease**.
-- Anything else closes: unsafe weather, a reading that errors or times out,
-  data older than the staleness limit, no successful read within the limit,
-  an unrenewed lease, or no lease.
+- Anything else closes: unsafe weather, data older than the staleness
+  limit, no successful read within the staleness limit (reads that error
+  or time out for that long), an unrenewed lease, or no lease. A read that
+  errors or times out is not a verdict by itself: a good read within the
+  limit resets it (JDE 2026-12-19: the reads are flaky, and the reopen
+  hold also keeps the roof from cycling; MINERVA n20261219 closed Aqawan 2
+  for 20 min on one 5 s timeout).
 - With several weather sources: unsafe if any is unsafe, or if all are
   unknown; each source has its own staleness limit.
 - It never asks before closing. It revokes the lease (telling the sequencer
@@ -1148,7 +1152,7 @@ support is often worse. So:
 |---|---|---|
 | `poll_interval` | 5 s | supervisor weather and enforcement period |
 | `read_timeout` | 5 s | per weather read |
-| `stale_after` | 60 s | weather data or last good read older than this is unsafe |
+| `stale_after` | 60 s | weather data or last good read older than this is unsafe (failed reads close only after this long) |
 | `reopen_hold` | 20 min | continuous safe time before (re)opening |
 | `safe_since_restore_gap` | off | (sites set 120 s) a supervisor restart keeps its continuous-safe time (kept in `<mode file>.safe.json`) when the last safe reading is at most this old; a longer gap starts the hold again |
 | `lease_ttl` | 60 s | an unrenewed lease is revoked and the enclosure closed |

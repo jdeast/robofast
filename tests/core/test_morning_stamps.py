@@ -50,7 +50,7 @@ def test_read_stamp_reads_both_raw_and_legal_files(tmp_path):
 
 
 def test_region_parse():
-    assert Region.parse("894:995,950:1051") == Region()  # the default, labelled
+    assert Region.parse("905:987,950:1051") == Region()  # the default, labelled
     r = Region.parse(REGION)
     assert (r.y0, r.y1, r.x0, r.x1, r.labels) == (10, 41, 5, 36, ())
     for bad in ("10:5,0:3", "1:2", "a:b,c:d"):
@@ -201,3 +201,21 @@ def test_without_raw_dir_no_stamps(tmp_path):
     assert main(["--night", NIGHT, "--data-root", str(tmp_path / "data"), "--out", str(out)]) == 0
     assert not (out / f"stamps-{NIGHT}.png").exists()
     assert "stamps" not in json.loads((out / f"report-{NIGHT}.json").read_text())["plots"]
+
+
+def test_regression_20261220_the_default_stamp_holds_one_order_only():
+    """JDE 12-20: the stamps were too tall and showed the next order's T1
+    along the bottom edge. Trace rows measured on n20261219.HIP10531.0007
+    (column 1000): this order T4 923, T2 954, T1 969; next order down T1
+    895; next order up T4 ~997; slope -3.5 rows per 100 columns."""
+    r = Region()
+
+    def row(at_1000: float, col: int) -> float:
+        return at_1000 - 0.035 * (col - 1000)
+
+    for col in (r.x0, r.x1 - 1):
+        for own in (923, 938, 954, 969):
+            assert r.y0 + 8 <= row(own, col) < r.y1 - 8
+        assert row(895, col) + 2 < r.y0  # next order's T1 (trace half-width ~2)
+        assert row(997, col) - 2 >= r.y1  # next order's T4
+    assert [y for _, y in r.labels] == [923, 938, 954, 969]

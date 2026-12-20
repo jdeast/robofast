@@ -267,12 +267,12 @@ class Calstage:
             snap = self._snap
             if snap is None or time.monotonic() - snap.at > max_age:
                 t = time.monotonic()
-                snap = Snapshot(
-                    await self.axis.position(),
-                    await self.axis.moving(),
-                    await self.axis.referenced(),
-                    t,
-                )
+                # Moving first, then the position: a move that ends between
+                # the two reads is then seen still moving (judged on the next
+                # snapshot), never "stopped" beside a mid-move position.
+                moving = await self.axis.moving()
+                position = await self.axis.position()
+                snap = Snapshot(position, moving, await self.axis.referenced(), t)
                 self._snap = snap
                 await self._check_job(snap)
             return snap

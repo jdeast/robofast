@@ -11,7 +11,7 @@ python -m robofast.morning --night n20261109 --data-root /data \
     [--throughput sites/minerva/throughput.example.json] \
     [--site-config /etc/robofast/aqawan1.json] [--log-timezone UTC] \
     [--weather /var/lib/robofast/telemetry] [--weather-config sites/minerva/weather.yaml] \
-    [--raw-dir /Data/kiwispec-raw [--stamp-region 894:995,950:1051] [--stamp-max 36]] \
+    [--raw-dir /Data/kiwispec-raw [--stamp-region 905:987,950:1051] [--stamp-max 36]] \
     [--no-plots]
 ```
 
@@ -94,9 +94,11 @@ says the plots were skipped. `--no-plots` turns them off.
 
 - `stamps-<night>.png` (with `--raw-dir`, the spectrograph's raw data,
   read only): postage stamps of the night's KiwiSpec frames, as legacy's
-  `Plot_fits.py` drew them: 101 x 101 px cutouts (`--stamp-region
-  y0:y1,x0:x1`, 0-based, end exclusive; the default `894:995,950:1051`
-  holds MINERVA's four fiber traces mid-detector, labelled T1-T4), a 5-95 %
+  `Plot_fits.py` drew them: 82 x 101 px cutouts (`--stamp-region
+  y0:y1,x0:x1`, 0-based, end exclusive; the default `905:987,950:1051`
+  holds one order's four MINERVA fiber traces mid-detector, labelled
+  T1-T4, and none of the neighbouring orders' traces, which are ~74 rows
+  away), a 5-95 %
   stretch, each titled by its file and its IMAGETYP and object; test frames
   (IMAGETYP `test` or "test" in the name) in red. The frames are those the
   spectrograph's sidecars list (every science frame, the first and last of

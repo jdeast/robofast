@@ -132,9 +132,12 @@ mode would (``park_before_close`` included), with a critical alarm and a
 ``shadow_intervened`` event, and goes back to watching once closed. Unknown
 weather counts as a risk (JDE 2026-11-23, "yes, safety first"): no
 successful weather read for ``stale_after`` (reads failing, the bridge
-unreachable), or data older than ``stale_after``. A single failed read
-after a good one is not: it waits out ``stale_after`` from the last good
-read. A supervisor just started counts the same ``stale_after`` from its
+unreachable), or data older than ``stale_after``. A failed read is not:
+it waits out ``stale_after`` (60 s) from the last good read, and any good
+read in between resets it (JDE 2026-12-19: reads are flaky; the 20-min
+reopen hold also keeps the roof from cycling). Each run of failed reads is
+a ``weather_read_failed`` event, its end ``weather_read_recovered``. A
+supervisor just started counts the same ``stale_after`` from its
 start (the startup grace), so a restart does not close what another system
 has open merely because it has not read anything yet. An unreadable fault
 channel and an expired duty are still not risks.
@@ -673,6 +676,11 @@ class SafetySupervisor:
         self._reason = "startup (no weather read yet)"
         self._safe_since: float | None = None
         self._last_good_read: float | None = None
+        #: When the current run of failed weather reads began (None: the
+        #: last read succeeded).
+        self._read_failing: float | None = None
+        #: The last failed read's error (cleared by a good read).
+        self._read_error: str | None = None
         #: When the latest safe reading was *taken* (its read started).
         self._safe_read_at: float | None = None
         #: Safe readings so far, and how many the enclosure loop has seen: an
@@ -1416,7 +1424,26 @@ class SafetySupervisor:
                     return
                 if ok:
                     self._last_good_read = time.monotonic()
-                self._set_safety(safe, reason)
+                    if self._read_failing is not None:
+                        self.timeline.event(
+                            self.name,
+                            "weather_read_recovered",
+                            failed_for=round(self._last_good_read - self._read_failing, 1),
+                        )
+                        self._read_failing = None
+                    self._read_error = None
+                    self._set_safety(safe, reason)
+                else:
+                    # A failed read is not a verdict: the weather is unknown
+                    # only once no read has succeeded for stale_after (the
+                    # enclosure loop's check; JDE 2026-12-19: reads are flaky,
+                    # a 5 s failure closed Aqawan 2 for 20 min on n20261219).
+                    self._read_error = reason
+                    if self._read_failing is None:
+                        self._read_failing = taken
+                        self.timeline.event(
+                            self.name, "weather_read_failed", error=reason, level="warning"
+                        )
                 if safe:
                     self._safe_read_at = taken
                     self._safe_reads += 1
@@ -1744,7 +1771,8 @@ class SafetySupervisor:
         if self._safe and (
             self._last_good_read is None or now - self._last_good_read > cfg.stale_after
         ):
-            self._set_safety(False, f"no successful weather read for > {cfg.stale_after} s")
+            last = f": {self._read_error}" if self._read_error else ""
+            self._set_safety(False, f"no successful weather read for > {cfg.stale_after:g} s{last}")
         lease = self._lease
         if lease is not None and lease.live and lease.expired(now):
             self._revoke_lease(f"lease not renewed within {lease.ttl} s")
@@ -1818,8 +1846,11 @@ class SafetySupervisor:
         if since is None or now - since <= bound:
             return None
         if self._last_good_read is None:
-            return f"no successful weather read in {bound:g} s since start: {self._reason}"
-        return f"no successful weather read for > {bound:g} s: {self._reason}"
+            why = self._read_error or self._reason
+            return f"no successful weather read in {bound:g} s since start: {why}"
+        if self._reason.startswith("no successful weather read"):
+            return self._reason
+        return f"no successful weather read for > {bound:g} s: {self._read_error or self._reason}"
 
     async def _watch(self) -> None:
         """A ``watch`` mode: read the shutter, command nothing -- except

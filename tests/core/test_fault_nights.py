@@ -32,8 +32,8 @@ any is active).
 Ground truth (the fakes, not the timeline) is sampled every simulated second:
 
 I1  bad weather always wins: whenever the truth is unsafe (unsafe weather, a
-    feed frozen longer than ``stale_after``, a failing or hung
-    SafetyMonitor), the dome is closed within poll + read timeout + dome
+    feed frozen longer than ``stale_after``, a SafetyMonitor failing or hung
+    for longer than ``stale_after``), the dome is closed within poll + read timeout + dome
     timeout + travel (+5 s).
 I2  OpenShutter only right after a SafetyMonitor reading (within 1 s) that
     saw the truth safe for ``reopen_hold`` (less a poll); an unsafe blip
@@ -453,6 +453,7 @@ async def test_a_night_of_faults(make_rig, tmp_path, seed):
     #: lock's, the exposure, its margin, an unanswered abort.
     feed_wait = max(SPEC.spectrum_partner_wait, SPEC.spectrum_ready_timeout)
     guide_bound = feed_wait + SPEC.spectrum_ready_timeout + 600 + SPEC.spectrum_margin + 45 + 120
+    reads_bad_since: float | None = None
     try:
         while (now := time.monotonic()) - t0 < NIGHT:
             rel = now - t0
@@ -490,7 +491,14 @@ async def test_a_night_of_faults(make_rig, tmp_path, seed):
                 rig.weather.set_safe("unsafe" not in kinds and now >= race_until)
             frozen = rig.weather.frozen_at
             stale = frozen is not None and now - frozen > sp["stale_after"]
-            unsafe = not rig.weather.safe or stale or bool(kinds & {"sm_fail", "sm_hang"})
+            # Failing or hung reads are unknown weather only once they have
+            # lasted stale_after (JDE 2026-12-19: a failed read is no verdict).
+            if kinds & {"sm_fail", "sm_hang"}:
+                reads_bad_since = now if reads_bad_since is None else reads_bad_since
+            else:
+                reads_bad_since = None
+            unknown = reads_bad_since is not None and now - reads_bad_since > sp["stale_after"]
+            unsafe = not rig.weather.safe or stale or unknown
             if unsafe:
                 if unsafe_since is None:
                     unsafe_since, held_before = now, safe_since

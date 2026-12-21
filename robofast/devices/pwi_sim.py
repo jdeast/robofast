@@ -124,7 +124,11 @@ class _Axis:
         #: ``home_fails`` (it never ends: a stuck home sensor).
         self.homing = False
         self.home_fails = False
+        #: PWI2's ``altaz_derotate``: on by default, and again after a PWI
+        #: restart (a test sets it); ``derotatestop`` clears it unless
+        #: ``derotate_stuck`` (a rotator that keeps derotating).
         self.derotating = True
+        self.derotate_stuck = False
         self.homes = 0
 
     HOME = 0.0
@@ -943,7 +947,9 @@ def pwi2_handle(m: CDK700Model, path: str, q: dict[str, list[str]]) -> str:
         elif device == "m3" and cmd == "stop":
             m.m3_stop()
         elif device in ("rotator1", "rotator2") and cmd == "derotatestop":
-            m.rotators[int(device[-1])].derotating = False
+            r = m.rotators[int(device[-1])]
+            if not r.derotate_stuck:
+                r.derotating = False
         elif device in ("rotator1", "rotator2") and cmd == "findhome":
             a = m.rotators[int(device[-1])]
             a.homing, a.target = True, a.HOME

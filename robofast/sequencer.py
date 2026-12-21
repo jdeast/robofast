@@ -535,6 +535,7 @@ means the twins take turns, each generation ending with its own cleanup.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import json
@@ -1228,6 +1229,13 @@ class SequencerConfig:
 #: The longest wait between PWI status reads for a telescope whose reads
 #: keep failing (module doc, "Telemetry between events").
 PWI_BACKOFF_MAX = 120.0
+
+
+#: The telescope Action that stops the fiber port's rotator derotating
+#: (pwi_server ``RotatorDerotateStop``), sent whenever the sequencer selects a
+#: telescope's ``spectrum_port``, and how long it may take (s).
+FAU_DEROTATE_ACTION = "RotatorDerotateStop"
+FAU_DEROTATE_TIMEOUT = 30.0
 
 
 #: In the error of ``max_acquisition_failures`` failed acquisitions in a
@@ -6058,6 +6066,40 @@ class Sequencer:
         self._event("port_selected", gen=state.gen, telescope=unit.name, port=port)
         if self.imaging is not None:
             self.imaging.port_selected(unit.name, port)
+        if port == unit.spectrum_port:
+            await self._fau_derotate_stop(state, unit, tel, port)
+
+    async def _fau_derotate_stop(
+        self, state: _Generation, unit: TelescopeUnit, tel: Grant, port: str
+    ) -> None:
+        """The fiber port's rotator must not derotate (legacy
+        ``cdk700.acquireTarget``: spectroscopy never derotates; only the
+        imaging port does). PWI2 turns derotation back on when it restarts,
+        so this is sent at every selection of the fiber port. A failure is a
+        warning, not the observation's: the guider's live sky PA still
+        follows a turning rotator, only less well."""
+        try:
+            out = await tel.call(
+                "Action", FAU_DEROTATE_ACTION, port, timeout=FAU_DEROTATE_TIMEOUT
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._event(
+                "fau_derotate_failed",
+                gen=state.gen,
+                telescope=unit.name,
+                port=port,
+                error=f"{type(exc).__name__}: {exc}",
+                level="warning",
+            )
+            return
+        verified = None
+        with contextlib.suppress(TypeError, ValueError, AttributeError):
+            verified = json.loads(out).get("verified")
+        self._event(
+            "fau_derotate_stopped", gen=state.gen, telescope=unit.name, port=port, verified=verified
+        )
 
     async def _select_named(
         self, fw: Grant, unit: TelescopeUnit, name: str, what: str, timeout: float

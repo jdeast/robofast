@@ -285,6 +285,12 @@ With a sky PA configured, the result also reports
    A position-loss event is not a trigger: robofast cannot detect one
    reliably.
 
+   The fiber port's rotator never derotates: the sequencer sends
+   `Action RotatorDerotateStop` at every selection of the spectrum port
+   (event `fau_derotate_stopped`, or `fau_derotate_failed` as a warning;
+   docs/pwi.md). A still rotator keeps the live sky PA's rotator term
+   constant.
+
    **No homing loops, ever** (JDE 2026-12-11). After a home (`POST
    /rotation/homed`) the next acquisition verifies it. If the home fails
    (`rotator_home_failed`), or the next acquisition still disagrees

@@ -400,6 +400,12 @@ class FakeTelescope(FakeDevice):
     port_action: str | None = None
     ports: tuple[str, ...] = ("1", "2")
     port: str | None = None
+    #: PWI2's ``altaz_derotate`` per port (on until ``RotatorDerotateStop``;
+    #: a test sets it again to mimic a PWI restart). ``derotate_error``:
+    #: that Action fails with it. ``derotate_stops``: the ports it stopped.
+    derotating: dict[str, bool] = {}
+    derotate_error: str | None = None
+    derotate_stops: list[str] = []
     #: robofast's PWI server's mount (module doc); None: not a PWI server.
     pwi: FakePWI | None = None
 
@@ -423,6 +429,15 @@ class FakeTelescope(FakeDevice):
     def Action(self, action: str, parameters: str = "") -> str:
         if self.pwi is not None and action.lower() in FakePWI.ACTIONS:
             return self.pwi.action(action, parameters)
+        if self.port_action is not None and action == "RotatorDerotateStop":
+            if self.derotate_error is not None:
+                raise FakeDeviceError(self.derotate_error)
+            port = parameters or self.port or ""
+            if port not in self.ports:
+                raise FakeDeviceError(f"no port {port!r}")
+            self.derotating = {**self.derotating, port: False}
+            self.derotate_stops = [*self.derotate_stops, port]
+            return json.dumps({"port": port, "verified": True})
         if self.port_action is None or action != self.port_action:
             raise FakeDeviceError(f"ActionNotImplemented: {action}")
         if parameters not in self.ports:

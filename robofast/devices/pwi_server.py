@@ -28,8 +28,9 @@ Devices
   MoveAxis.
 * ``focuser/0`` (IFocuserV4, absolute, microns): the focuser **on the current
   M3 port** (PWI2 ``focuserN``; PWI4 the GUI-selected focuser, which follows
-  the M3 with "Select from M3"). ``Move`` refused outside
-  [``focus_min``, ``focus_max``] or while the M3 is between ports.
+  the M3 with "Select from M3"). ``Move`` refused outside the port's
+  ``focus_limits`` pair (else [``focus_min``, ``focus_max``]) or while the M3
+  is between ports.
   ``Halt`` stops it. Off with ``"focuser": false``.
 * ``rotator/0`` (IRotatorV4): the rotator on the current M3 port, in
   mechanical degrees (``Sync`` sets an in-memory offset for ``Position``).
@@ -58,6 +59,16 @@ Actions (telescope)
   PWI2 ``derotatestop`` then ``findhome``, waiting up to
   ``rotator_home_timeout``. Only with ``allow_rotator_home`` and only while
   parked (the sequencer's ``rotator_home``, on evidence: docs/guider.md).
+* ``RotatorDerotateStop`` [port]: stop that port's rotator derotating
+  (default the M3's port): PWI2 ``rotatorN derotatestop``, then reads PWI2's
+  status until it reports ``altaz_derotate`` False (``derotate_verify_timeout``)
+  and fails if it doesn't. Moves nothing, so no park needed. The sequencer
+  sends it whenever it selects the FAU port (legacy ``cdk700.acquireTarget``:
+  spectroscopy never derotates; only the imaging port derotates). PWI2 turns
+  derotation back on when it restarts (T4, 2026-12-21), and a derotating FAU
+  rotator turns the fiber against the pupil and makes the guider's sky PA
+  depend on the rotator's sign. Returns JSON ``{"port", "verified"}``:
+  ``verified`` is null when PWI2 reports no ``altaz_derotate`` for that port.
 * ``FindHome``: ``"both"`` (default), ``"0"`` (azimuth) or ``"1"``
   (altitude; one axis needs PWI4 4.1.7+), with ``allow_find_home`` only.
 * ``Stop``: mount stop, accepted even while not connected.
@@ -229,6 +240,7 @@ TELESCOPE_ACTIONS = (
     "MotorsDisable",
     "FindHome",
     "RotatorFindHome",
+    "RotatorDerotateStop",
     "Stop",
     "Status",
 )
@@ -284,6 +296,13 @@ class PWIConfig:
     #: The focuser's travel, microns (required while ``focuser``).
     focus_min: float = 0.0
     focus_max: float = 0.0
+    #: Per-port focuser limits, ``{"1": [min, max], "2": [min, max]}``
+    #: (MINERVA: legacy T1 has 455 on the imaging port, 100 on the FAU's).
+    #: A port listed here uses its pair; another port uses focus_min/focus_max.
+    focus_limits: dict[int, tuple[float, float]] = field(default_factory=dict)
+    #: RotatorDerotateStop: how long (s) to wait for PWI2 to report
+    #: ``altaz_derotate`` False.
+    derotate_verify_timeout: float = 5.0
     rotator: bool = True
     #: PWI4 reports only Rotator index 0's angle: the port it is on.
     rotator_status_port: int = 1
@@ -470,7 +489,24 @@ class PWIConfig:
         pnames = {f.name for f in dataclasses.fields(PWIEndpoint)}
         if set(pwi) - pnames:
             raise ValueError(f"unknown pwi keys: {sorted(set(pwi) - pnames)}")
-        cfg = cls(pwi=PWIEndpoint(**pwi), **d)
+        limits = d.pop("focus_limits", None) or {}
+        if not isinstance(limits, dict):
+            raise ValueError('focus_limits must be {"<port>": [min, max]}')
+        parsed: dict[int, tuple[float, float]] = {}
+        for k, v in limits.items():
+            if str(k).startswith("_"):
+                continue
+            try:
+                port, (lo, hi) = int(k), v
+                lo, hi = float(lo), float(hi)
+            except (TypeError, ValueError):
+                raise ValueError(f"focus_limits.{k}: need a port 1/2 and [min, max]") from None
+            if port not in (1, 2):
+                raise ValueError(f"focus_limits.{k}: port must be 1 or 2")
+            if lo < 0 or hi <= lo:
+                raise ValueError(f"focus_limits.{k}: need 0 <= min < max")
+            parsed[port] = (lo, hi)
+        cfg = cls(pwi=PWIEndpoint(**pwi), focus_limits=parsed, **d)
         if cfg.backend not in BACKENDS:
             raise ValueError(f"backend must be one of {BACKENDS}")
         if not -5.0 <= cfg.min_alt < cfg.max_alt <= 90.0:
@@ -657,6 +693,23 @@ def _sep_deg(alt1: float, az1: float, alt2: float, az2: float) -> float:
         math.radians(az1 - az2)
     )
     return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
+def _derotate_flag(raw: dict[str, Any], port: int) -> bool | None:
+    """PWI2's derotation flag for this port's rotator: ``rotatorN.altaz_derotate``
+    if PWI reports it, else ``rotator.altaz_derotate`` when the generic
+    ``<rotator>`` is this port's (same position); None when unknown. (Real
+    PWI2 reports the flag only under ``<rotator>``, which follows the rotator
+    PWI last worked, not always the M3's port: T1 2026-12-21.)"""
+    own = raw.get(f"rotator{port}.altaz_derotate")
+    if own is not None:
+        return _truthy(own)
+    generic = raw.get("rotator.altaz_derotate")
+    if generic is None:
+        return None
+    if raw.get("rotator.position") != raw.get(f"rotator{port}.position"):
+        return None
+    return _truthy(generic)
 
 
 def _truthy(v: Any) -> bool:
@@ -1773,6 +1826,37 @@ class PWIMount:
                     " (stopped)",
                 )
 
+    async def rotator_derotate_stop(self, parameters: str) -> str:
+        """Stop one port's rotator derotating (the M3 port's by default) and
+        confirm PWI2 reports it stopped. Moves nothing. The sequencer sends
+        it whenever it selects the FAU port (only the imaging port derotates;
+        PWI2 turns derotation back on when it restarts)."""
+        st = await self.status(0)
+        if st.backend != "pwi2":
+            raise AlpacaException(NOT_IMPLEMENTED, f"RotatorDerotateStop: not on {st.backend}")
+        port = self._port(parameters) if (parameters or "").strip() else st.m3_port
+        if port not in (1, 2):
+            raise AlpacaException(INVALID_OPERATION, "RotatorDerotateStop: the M3 is between ports")
+        rot = f"rotator{port}"
+        await self._send(lambda: self.pwi.rotator_derotate_stop(port), f"{rot} derotatestop")
+        t0 = time.monotonic()
+        while True:
+            st = await self.status(0)
+            flag = _derotate_flag(st.raw, port)
+            if flag is None:
+                log.info("%s derotatestop sent; PWI2 reports no altaz_derotate for it", rot)
+                return json.dumps({"port": port, "verified": None})
+            if not flag:
+                log.info("%s derotation stopped", rot)
+                return json.dumps({"port": port, "verified": True})
+            if time.monotonic() - t0 > self.config.derotate_verify_timeout:
+                raise AlpacaException(
+                    DRIVER_ERROR,
+                    f"RotatorDerotateStop: {rot} still derotating"
+                    f" {self.config.derotate_verify_timeout:.0f} s after derotatestop",
+                )
+            await asyncio.sleep(0.5)
+
     async def mount_connect(self) -> None:
         await self._send(self.pwi.mount_connect, "mount connect")
         with contextlib.suppress(PWIError):
@@ -2320,13 +2404,19 @@ class PWIMount:
     async def focus_moving(self) -> bool:
         return bool((await self.status()).focuser_moving)
 
-    async def focus_move(self, position: int) -> None:
+    def focus_limits(self, port: int) -> tuple[float, float]:
+        """The focuser limits on this M3 port: its ``focus_limits`` pair,
+        else [``focus_min``, ``focus_max``]."""
         cfg = self.config
-        if not cfg.focus_min <= position <= cfg.focus_max:
-            raise AlpacaException(
-                INVALID_VALUE, f"Move: {position} outside [{cfg.focus_min}, {cfg.focus_max}]"
-            )
+        return cfg.focus_limits.get(port, (cfg.focus_min, cfg.focus_max))
+
+    async def focus_move(self, position: int) -> None:
         port = await self._port_now("Move")
+        lo, hi = self.focus_limits(port)
+        if not lo <= position <= hi:
+            raise AlpacaException(
+                INVALID_VALUE, f"Move: {position} outside [{lo}, {hi}] (port {port})"
+            )
         self.focus_target = position
         await self._send(lambda: self.pwi.focuser_goto(port, position), f"focuser{port} {position}")
 
@@ -2795,6 +2885,16 @@ class PWIServer(ThreadingHTTPServer):
                 raise AlpacaException(PWI_TIMEOUT, "RotatorFindHome: timed out") from None
             except PWIError as exc:
                 raise AlpacaException(DRIVER_ERROR, str(exc)) from None
+        if key == "rotatorderotatestop":
+            timeout = self.config.derotate_verify_timeout + self.config.request_timeout + 10.0
+            fut = asyncio.run_coroutine_threadsafe(t.rotator_derotate_stop(parameters), self._loop)
+            try:
+                return fut.result(timeout)
+            except concurrent.futures.TimeoutError:
+                fut.cancel()
+                raise AlpacaException(PWI_TIMEOUT, "RotatorDerotateStop: timed out") from None
+            except PWIError as exc:
+                raise AlpacaException(DRIVER_ERROR, str(exc)) from None
         if key == "status":
             return json.dumps(self._call(t.report, "Status"))
         raise AlpacaException(ACTION_NOT_IMPLEMENTED, f"action {name!r} is not supported")
@@ -2834,8 +2934,8 @@ class PWIServer(ThreadingHTTPServer):
         if verb == "GET":
             static = {
                 "absolute": True,
-                "maxincrement": round(cfg.focus_max),
-                "maxstep": round(cfg.focus_max),
+                "maxincrement": round(max([cfg.focus_max, *(h for _, h in cfg.focus_limits.values())])),
+                "maxstep": round(max([cfg.focus_max, *(h for _, h in cfg.focus_limits.values())])),
                 "stepsize": 1.0,  # microns
                 "tempcomp": False,
                 "tempcompavailable": False,

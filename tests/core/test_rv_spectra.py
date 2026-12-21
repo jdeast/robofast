@@ -601,6 +601,56 @@ async def test_a_spectrum_after_imaging_goes_back_to_the_spectrum_port(make_rig,
         assert mine[-1].t < on_target[-1].t < start
 
 
+async def test_selecting_the_fiber_port_stops_its_rotator_derotating(make_rig, tmp_path):
+    """Only the imaging port derotates (legacy cdk700.acquireTarget; JDE
+    2026-12-21). PWI2 turns derotation back on when it restarts, so every
+    selection of the fiber port stops it again (n20261220: T4's FAU rotator
+    drifted 0 -> 38 deg and its acquisitions failed); the imaging port is
+    left alone."""
+    plan = StaticPlan(
+        [
+            {"name": "img", "exptime": 0.1, "count": 1, "port": "1", "telescopes": ["t1"]},
+            spectrum_target(),
+            spectrum_target(name="second"),
+        ],
+        ["t1", "t2"],
+    )
+    rig = rv_rig(make_rig, tmp_path, plan, port_action="SelectPort")
+    for unit in rig.sequencer.units.values():
+        unit.spectrum_port = "2"
+    for t in rig.tels:  # as after a PWI2 restart: derotation on
+        t.derotating = {"1": True, "2": True}
+    await run_to_end(rig)
+    assert len(rig.spec.science()) == 2
+    stopped = events(rig, "fau_derotate_stopped")
+    for name, t in zip(("t1", "t2"), rig.tels):
+        assert t.derotating == {"1": True, "2": False}  # the imaging port keeps derotating
+        fiber = [
+            e for e in events(rig, "port_selected")
+            if e.detail["telescope"] == name and e.detail["port"] == "2"
+        ]
+        mine = [e for e in stopped if e.detail["telescope"] == name]
+        # Every fiber-port selection, so a restart between spectra is undone.
+        assert len(fiber) == len(mine) == len(t.derotate_stops) >= 2
+        on_target = [e for e in events(rig, "on_target") if e.detail["telescope"] == name]
+        assert mine[0].t < on_target[-1].t
+    assert all(e.detail["port"] == "2" and e.detail["verified"] is True for e in stopped)
+
+
+async def test_a_fiber_rotator_that_will_not_stop_derotating_is_a_warning(make_rig, tmp_path):
+    plan = StaticPlan([spectrum_target()], ["t1", "t2"])
+    rig = rv_rig(make_rig, tmp_path, plan, port_action="SelectPort")
+    for unit in rig.sequencer.units.values():
+        unit.spectrum_port = "2"
+    rig.tels[0].derotate_error = "DriverError: rotator2 still derotating"
+    await run_to_end(rig)
+    [frame] = rig.spec.science()
+    assert sorted(frame["telescopes"]) == ["t1", "t2"]  # the spectrum goes on
+    [failed] = events(rig, "fau_derotate_failed")
+    assert failed.detail["telescope"] == "t1" and "still derotating" in failed.detail["error"]
+    assert failed.detail["level"] == "warning"
+
+
 async def test_without_a_spectrum_port_a_spectrum_leaves_the_m3_alone(make_rig, tmp_path):
     plan = StaticPlan([spectrum_target()], ["t1", "t2"])
     rig = rv_rig(make_rig, tmp_path, plan, port_action="SelectPort")

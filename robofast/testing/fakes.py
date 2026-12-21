@@ -289,6 +289,8 @@ class FakePWI:
 class FakeTelescope(FakeDevice):
     def __init__(self, slew_time: float = 0.3, park_time: float = 0.3) -> None:
         super().__init__()
+        self.derotating: dict[str, bool] = {}
+        self.derotate_stops: list[str] = []
         self._slew_time = slew_time
         self._park_time = park_time
         self._parked = True
@@ -403,9 +405,8 @@ class FakeTelescope(FakeDevice):
     #: PWI2's ``altaz_derotate`` per port (on until ``RotatorDerotateStop``;
     #: a test sets it again to mimic a PWI restart). ``derotate_error``:
     #: that Action fails with it. ``derotate_stops``: the ports it stopped.
-    derotating: dict[str, bool] = {}
+    #: (``derotating`` and ``derotate_stops`` are set per instance in __init__.)
     derotate_error: str | None = None
-    derotate_stops: list[str] = []
     #: robofast's PWI server's mount (module doc); None: not a PWI server.
     pwi: FakePWI | None = None
 

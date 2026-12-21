@@ -2934,7 +2934,9 @@ class PWIServer(ThreadingHTTPServer):
         if verb == "GET":
             static = {
                 "absolute": True,
-                "maxincrement": round(max([cfg.focus_max, *(h for _, h in cfg.focus_limits.values())])),
+                "maxincrement": round(
+                    max([cfg.focus_max, *(h for _, h in cfg.focus_limits.values())])
+                ),
                 "maxstep": round(max([cfg.focus_max, *(h for _, h in cfg.focus_limits.values())])),
                 "stepsize": 1.0,  # microns
                 "tempcomp": False,

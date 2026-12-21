@@ -6079,9 +6079,7 @@ class Sequencer:
         warning, not the observation's: the guider's live sky PA still
         follows a turning rotator, only less well."""
         try:
-            out = await tel.call(
-                "Action", FAU_DEROTATE_ACTION, port, timeout=FAU_DEROTATE_TIMEOUT
-            )
+            out = await tel.call("Action", FAU_DEROTATE_ACTION, port, timeout=FAU_DEROTATE_TIMEOUT)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

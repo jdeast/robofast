@@ -68,12 +68,20 @@ async def test_derotate_stop_is_pwi2_only(make):  # noqa: F811
 
 def test_derotate_flag_reads_the_ports_own_flag_or_a_matching_generic_one():
     # PWI2 as on the telescopes: the flag only under <rotator>.
-    raw = {"rotator.position": "41.372", "rotator2.position": "41.372",
-           "rotator.altaz_derotate": "False", "rotator1.position": "-3.993"}
+    raw = {
+        "rotator.position": "41.372",
+        "rotator2.position": "41.372",
+        "rotator.altaz_derotate": "False",
+        "rotator1.position": "-3.993",
+    }
     assert _derotate_flag(raw, 2) is False
     # <rotator> is the other port's rotator (T1 2026-12-21): unknown, not False.
-    raw = {"rotator.position": "358.603", "rotator1.position": "358.603",
-           "rotator2.position": "1.493", "rotator.altaz_derotate": "True"}
+    raw = {
+        "rotator.position": "358.603",
+        "rotator1.position": "358.603",
+        "rotator2.position": "1.493",
+        "rotator.altaz_derotate": "True",
+    }
     assert _derotate_flag(raw, 2) is None
     assert _derotate_flag(raw, 1) is True
     assert _derotate_flag({"rotator2.altaz_derotate": "True"}, 2) is True

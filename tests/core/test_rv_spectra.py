@@ -623,10 +623,11 @@ async def test_selecting_the_fiber_port_stops_its_rotator_derotating(make_rig, t
     await run_to_end(rig)
     assert len(rig.spec.science()) == 2
     stopped = events(rig, "fau_derotate_stopped")
-    for name, t in zip(("t1", "t2"), rig.tels):
+    for name, t in zip(("t1", "t2"), rig.tels, strict=True):
         assert t.derotating == {"1": True, "2": False}  # the imaging port keeps derotating
         fiber = [
-            e for e in events(rig, "port_selected")
+            e
+            for e in events(rig, "port_selected")
             if e.detail["telescope"] == name and e.detail["port"] == "2"
         ]
         mine = [e for e in stopped if e.detail["telescope"] == name]

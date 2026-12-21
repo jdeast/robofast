@@ -101,6 +101,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import math
 import os
 import random
 import time
@@ -1746,3 +1747,94 @@ async def test_regression_20261218_a_lone_telescope_closes_recovers_and_reopens(
     assert back.t - t_fixed <= SequencerConfig().sit_out_recheck + 60.0
     assert rig.dome.opens > opens and cam.exposures_started > n
     assert not tl.events("giving_up", "seq") and not tl.events("night_over", "seq")
+
+
+@pytest.mark.parametrize("seed", range(3))
+async def test_a_pwi2_status_freeze_forces_the_fau_focus_in_predict_mode(make_rig, tmp_path, seed):
+    """PWI2's status can freeze for hours (constant values republished with
+    fresh times), then report all zeros. With ``fau_autofocus_policy:
+    "predict"`` the FAU focus must then be measured, never skipped on a
+    prediction from frozen values: once a value has not changed for
+    ``focus_value_stale_after`` it is not believed, sigma is infinite, and
+    the measurement is forced; zeros are never believed. Before the freeze
+    the prediction does skip (the scenario has teeth)."""
+    from tests.core.test_focus_predict import PredictingGuider
+
+    rng = random.Random(seed)
+    forever = {"min_interval": 0}
+    born = time.monotonic()
+    rv = _rv_group("rv", priority=2.0)
+    rv["requests"][0].setdefault("extra_params", {}).update(cadence=forever, max_attempts=10**6)
+    plan = make(
+        [rv],
+        limits=_limits(),
+        instruments=KIWISPEC,
+        clock=lambda: MIDNIGHT + timedelta(seconds=(time.monotonic() - born) / 100.0),
+    )
+    seq = {**SHIPPED_SEQ, "fau_autofocus_policy": "predict", "pwi_status_interval": 0}
+    rig = make_rig(safety=SHIPPED_SAFETY, seq=seq, command_timeout=5.0, telescopes=2,
+                   plan=plan)  # fmt: skip
+    rig.dome._travel = TRAVEL
+    for tel in rig.tels:
+        tel._slew_time, tel._park_time = 30.0, 40.0
+    seqr = rig.sequencer
+    seqr.spectrograph = OutageSpectrograph(rig.timeline)
+    seqr.spectra = SpectrumRecorder(tmp_path / "spectra", "minerva", MTHOPKINS, "kiwispec")
+    guiders = {}
+    for name in ("t1", "t2"):
+        guiders[name] = seqr.units[name].guider = PredictingGuider(rig.timeline, name)
+    tl = rig.timeline
+    stale = seqr.config.focus_value_stale_after
+    t0 = time.monotonic()
+    freeze = t0 + rng.uniform(5400.0, 7200.0)  # the status freezes
+    zeros = freeze + stale + rng.uniform(1200.0, 2400.0)  # then reports zeros
+    thaw = zeros + rng.uniform(1200.0, 1800.0)
+    end = thaw + 1800.0
+    frozen: dict[str, tuple[float, float]] = {}
+
+    async def pwi_status() -> None:
+        """PWI's OTA status and altitude every 15 s, as the sequencer's
+        PWI telemetry publishes them (its own loop is off here)."""
+        while True:
+            now = time.monotonic()
+            for i, name in enumerate(("t1", "t2")):
+                h = (now - t0) / 3600.0
+                alt = 60.0 + 10.0 * math.sin(h / 2.0 + i)  # slowly, ~5 deg/h
+                m1 = 12.0 - 0.6 * h + 0.01 * i
+                if freeze <= now < zeros:
+                    alt, m1 = frozen.setdefault(name, (alt, m1))
+                elif zeros <= now < thaw:
+                    alt, m1 = 0.0, 0.0
+                seqr.registry.publish(f"{name}.tel.alt", round(alt, 4), max_age=45.0)
+                seqr.registry.publish(f"{name}.ota.m1_temp", round(m1, 2), max_age=45.0)
+            await asyncio.sleep(15.0)
+
+    serve = asyncio.create_task(plan.serve())
+    pub = asyncio.create_task(pwi_status())
+    await rig.start()
+    try:
+        while time.monotonic() < end:
+            await asyncio.sleep(60.0)
+    finally:
+        serve.cancel()
+        pub.cancel()
+    skips = [
+        e
+        for e in tl.events("fau_autofocus_skipped", "seq")
+        if e.detail.get("reason") == "predicted"
+    ]
+    assert [e for e in skips if e.t < freeze], "no predicted skip before the freeze"
+    bad = [e for e in skips if freeze + stale + 20.0 <= e.t < thaw]
+    assert not bad, [(e.t - freeze, e.detail) for e in bad]
+    forced = [
+        e for e in tl.events("fau_autofocus_forced", "seq") if freeze + stale + 20.0 <= e.t < thaw
+    ]
+    assert forced, "no FAU focus decision in the frozen window"
+    for e in forced:
+        assert "sigma" in e.detail["reasons"] and e.detail["sigma"] == "inf", e.detail
+        assert e.detail["inputs"].get("invalid"), e.detail
+    assert any("exactly 0" in str(e.detail["inputs"]["invalid"]) for e in forced if e.t >= zeros)
+    assert any("stale" in str(e.detail["inputs"]["invalid"]) for e in forced if e.t < zeros)
+    # Spectra went on throughout, measured.
+    assert [e for e in tl.events("spectrum_done", "seq") if e.t > zeros]
+    assert all(g.focus_calls > 0 for g in guiders.values())

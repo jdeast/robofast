@@ -558,7 +558,9 @@ from robofast.autofocus import (
     FOCUS_CONTEXT,
     Autofocus,
     AutofocusSetup,
+    FocusModel,
     FocusStore,
+    ValueGuards,
     publish_result,
     term_source,
 )
@@ -572,6 +574,8 @@ from robofast.cooling import (
     is_cooling_fault,
 )
 from robofast.escalation import DEFAULT_SAFE, AgentResult, Incident, fault_signature, run_agent
+from robofast.focus_predict import POLICIES as FOCUS_POLICIES
+from robofast.focus_predict import FauFocusPredictor, FocusDriftMonitor, SigmaModel
 from robofast.guider.base import AcquisitionFailed, GuiderError
 from robofast.imagebytes import ImageArray, fits_order
 from robofast.imaging import FrameWriteFailed, Imaging, PendingFrame
@@ -885,6 +889,9 @@ class TelescopeUnit:
     #: Targets whose acquisition failed since the last one that succeeded.
     #: The guider said it has no autofocus config (fau_autofocus skipped).
     fau_autofocus_unconfigured: bool = False
+    #: The FAU focus model's terms (docs/autofocus.md, "Predicted FAU
+    #: focus"); None: the prediction is the last accepted measurement.
+    fau_focus_model: FocusModel | None = None
     acquisition_failed_targets: set[str] = field(default_factory=set, init=False)
     #: The observation it last reported ``unsupported`` (cleared by any other
     #: outcome): the same one again counts as an error (module doc).
@@ -1114,6 +1121,53 @@ class SequencerConfig:
     #: pickoff at 15 s; n20261213: HIP103393, V 11.9, "0 usable points of
     #: 9" two nights running, ~450 s each telescope).
     fau_autofocus_max_mag: float | None = None
+    #: Whether a predicted FAU focus may stand in for the measurement
+    #: (docs/autofocus.md, "Predicted FAU focus"). "always" (the default):
+    #: measure before every spectrum, as before, and only log what
+    #: "predict" would have done (``fau_autofocus_shadow`` before the run,
+    #: ``fau_autofocus_shadow_result`` after it). "predict": skip the
+    #: measurement when nothing forces one, moving the focuser to the
+    #: prediction plus the fiber focus offset (``fau_autofocus_skipped``,
+    #: reason "predicted"). Focuser units below (um at 1 um/step).
+    fau_autofocus_policy: str = "always"
+    #: Skip only when the prediction's sigma is at most this.
+    fau_autofocus_max_sigma: float = 150.0
+    #: sigma = sqrt(s0^2 + (per_hour dt_h)^2 + (per_sinalt |d sin alt|)^2
+    #: + (per_m1 |d M1|)^2), each difference from the anchor (the last
+    #: accepted measurement); infinite when a value it needs (a nonzero
+    #: coefficient) is not valid at both ends.
+    fau_autofocus_sigma_s0: float = 100.0
+    fau_autofocus_sigma_per_hour: float = 49.0
+    fau_autofocus_sigma_per_sinalt: float = 188.0
+    fau_autofocus_sigma_per_m1: float = 0.0
+    #: Measure when the anchor is older than this (s).
+    fau_autofocus_max_anchor_age: float = 5400.0
+    #: Measure when the telescope's previous FAU focus decision was longer
+    #: ago than this (s): it was idle (closed, sitting out, other work).
+    fau_autofocus_max_idle: float = 3600.0
+    #: Measure when the focuser is further than this from where it was
+    #: left (moved by something else, or PWI restarted).
+    fau_autofocus_focuser_tolerance: float = 50.0
+    #: Measure after this many skips in a row.
+    fau_autofocus_max_consecutive_skips: int = 2
+    #: The focus-model value guards (robofast.autofocus.ValueGuards):
+    #: temperatures outside [min, max] C, exactly 0.0, and a value unchanged
+    #: for longer than ``focus_value_stale_after`` s (None: never stale) are
+    #: not believed.
+    focus_value_min_temp: float = -30.0
+    focus_value_max_temp: float = 45.0
+    focus_value_zero_invalid: bool = True
+    focus_value_stale_after: float | None = 3600.0
+    #: The guide star's FWHM against its night's baseline (log only;
+    #: ``focus_drift_suspected``): the median over ``focus_drift_window`` s
+    #: above ``focus_drift_ratio`` x the baseline (the
+    #: ``focus_drift_percentile`` percentile of tonight's samples), at most
+    #: every ``focus_drift_interval`` s per telescope. False: off.
+    focus_drift_monitor: bool = True
+    focus_drift_ratio: float = 1.3
+    focus_drift_window: float = 300.0
+    focus_drift_percentile: float = 10.0
+    focus_drift_interval: float = 900.0
     #: Bound on one call to the plan provider's ``next_observation``.
     plan_timeout: float = 30.0
     #: At startup, how often to re-check a predecessor's lease or retry its
@@ -1643,6 +1697,43 @@ class Sequencer:
         )
         if self.config.abort_policy not in ("abort", "stop"):
             raise ValueError(f"abort_policy {self.config.abort_policy!r}")
+        cfg = self.config
+        if cfg.fau_autofocus_policy not in FOCUS_POLICIES:
+            raise ValueError(
+                f"fau_autofocus_policy {cfg.fau_autofocus_policy!r}: one of {FOCUS_POLICIES}"
+            )
+        #: The focus-model value guards (main and FAU autofocus).
+        self.focus_guards = ValueGuards(
+            cfg.focus_value_min_temp,
+            cfg.focus_value_max_temp,
+            cfg.focus_value_zero_invalid,
+            cfg.focus_value_stale_after,
+        )
+        #: The FAU focus prediction and skip decision (docs/autofocus.md).
+        self.fau_focus = FauFocusPredictor(
+            models={
+                n: u.fau_focus_model for n, u in self.units.items() if u.fau_focus_model is not None
+            },
+            sigma=SigmaModel(
+                cfg.fau_autofocus_sigma_s0,
+                cfg.fau_autofocus_sigma_per_hour,
+                cfg.fau_autofocus_sigma_per_sinalt,
+                cfg.fau_autofocus_sigma_per_m1,
+            ),
+            guards=self.focus_guards,
+            max_sigma=cfg.fau_autofocus_max_sigma,
+            max_anchor_age=cfg.fau_autofocus_max_anchor_age,
+            max_idle=cfg.fau_autofocus_max_idle,
+            focuser_tolerance=cfg.fau_autofocus_focuser_tolerance,
+            max_consecutive_skips=cfg.fau_autofocus_max_consecutive_skips,
+        )
+        self.focus_drift = FocusDriftMonitor(
+            ratio=cfg.focus_drift_ratio,
+            window=cfg.focus_drift_window,
+            percentile=cfg.focus_drift_percentile,
+            interval=cfg.focus_drift_interval,
+        )
+        self.registry.subscribe(self._focus_value_seen)
         self.generation = 0
         self.quarantined = False
         #: Every telescope gave up for the night.
@@ -4411,7 +4502,7 @@ class Sequencer:
                 if acq.get("exposure") is not None:
                     extra["exposure"] = float(acq["exposure"])
                 if obs.spectrum:
-                    await self._fau_autofocus(state, unit, obs)
+                    await self._fau_autofocus(state, unit, obs, port)
                 unit.guide_params = {
                     "dec": dec,
                     "target_radec": [ra * 15.0, dec],
@@ -5101,7 +5192,9 @@ class Sequencer:
             return None
         return float(built.cv_rms)
 
-    async def _fau_autofocus(self, state: _Generation, unit: TelescopeUnit, obs: Any) -> None:
+    async def _fau_autofocus(
+        self, state: _Generation, unit: TelescopeUnit, obs: Any, port: str | None = None
+    ) -> None:
         """Focus with the guide camera before a spectrum (``fau_autofocus``);
         never fails the observation (module doc of the setting)."""
         focus = getattr(unit.guider, "autofocus", None)
@@ -5130,13 +5223,27 @@ class Sequencer:
                 why=f"acquisition exposure {exptime:g} s > {limit:g} s",
             )
             return
+        name = unit.name
+        now = time.monotonic()
+        values, invalid = self.fau_focus.clean(name, self._fau_raw_values(name), now)
+        focuser_now = await self._fau_focuser_position(unit)
+        decision = self.fau_focus.decide(name, port, values, focuser_now, now, invalid)
+        policy = self.config.fau_autofocus_policy
+        if policy == "predict" and decision.would_skip:
+            if await self._fau_focus_predicted(state, unit, obs, decision):
+                return
+        else:
+            what = "fau_autofocus_shadow" if policy == "always" else "fau_autofocus_forced"
+            self._event(what, gen=state.gen, target=obs.name, **decision.event())
+        kw: dict[str, Any] = {} if exptime is None else {"target_exptime": float(exptime)}
         try:
-            res = await focus() if exptime is None else await focus(target_exptime=float(exptime))
+            res = await focus(**kw, values=values)
         except GuiderError as exc:
             if "no autofocus config" in str(exc):
                 unit.fau_autofocus_unconfigured = True
                 self._event("fau_autofocus_unconfigured", telescope=unit.name)
                 return
+            self.fau_focus.measured(name, port, {"success": False}, values, time.monotonic())
             self._event(
                 "fau_autofocus_failed",
                 gen=state.gen,
@@ -5146,6 +5253,27 @@ class Sequencer:
                 level="warning",
             )
             return
+        # Re-anchors only on an accepted measurement (success, a finite
+        # focus, not ``accepted: false``): never on a prediction.
+        self.fau_focus.measured(name, port, res, values, time.monotonic())
+        measured = res.get("focus") if res.get("success") else None
+        if decision.predicted is not None:
+            err = (
+                float(measured) - decision.predicted
+                if isinstance(measured, int | float) and math.isfinite(measured)
+                else None
+            )
+            self._event(
+                "fau_autofocus_shadow_result",
+                gen=state.gen,
+                telescope=name,
+                target=obs.name,
+                predicted=round(decision.predicted, 1),
+                measured=measured,
+                error=None if err is None else round(err, 1),
+                sigma=decision.event()["sigma"],
+                would_skip=decision.would_skip,
+            )
         self._event(
             "fau_autofocus",
             gen=state.gen,
@@ -5168,6 +5296,82 @@ class Sequencer:
                 )
             },
         )
+
+    def _fau_raw_values(self, telescope: str) -> dict[str, Any]:
+        """The FAU focus prediction's values from the registry (term name
+        -> the current value, None when missing or stale)."""
+        snap = self.registry.snapshot()
+        return {
+            n: snap.current(term_source(n).replace("{tel}", telescope))
+            for n in self.fau_focus.names(telescope)
+        }
+
+    async def _fau_focuser_position(self, unit: TelescopeUnit) -> float | None:
+        """The FAU focuser's position now (the guider's read), or None."""
+        read = getattr(unit.guider, "focuser_position", None)
+        if read is None:
+            return None
+        try:
+            async with asyncio.timeout(30.0):
+                pos = float(await read())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("%s: %s: FAU focuser position: %r", self.name, unit.name, exc)
+            return None
+        return pos if math.isfinite(pos) else None
+
+    async def _fau_focus_predicted(
+        self, state: _Generation, unit: TelescopeUnit, obs: Any, decision: Any
+    ) -> bool:
+        """``fau_autofocus_policy: "predict"`` with nothing forcing a
+        measurement: the focuser to the prediction plus the fiber focus
+        offset (the guider's ``focus_predicted``, the same move as after an
+        autofocus). True when done; False (measure instead) if it failed."""
+        move = getattr(unit.guider, "focus_predicted", None)
+        try:
+            if move is None:
+                raise GuiderError("the guider cannot move to a predicted focus")
+            rec = await move(float(decision.predicted))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._event(
+                "fau_autofocus_predict_failed",
+                gen=state.gen,
+                telescope=unit.name,
+                target=obs.name,
+                error=str(exc)[:300],
+                level="warning",
+            )
+            return False
+        rec = rec if isinstance(rec, dict) else {}
+        pos = rec.get("focuser_position")
+        self.fau_focus.skipped(unit.name, pos if isinstance(pos, int | float) else None)
+        self._event(
+            "fau_autofocus_skipped",
+            gen=state.gen,
+            target=obs.name,
+            reason="predicted",
+            why=f"predicted focus, sigma {decision.event()['sigma']}",
+            **{
+                k: rec.get(k)
+                for k in ("fiber_focus_offset", "fiber_focus_clamped", "focuser_position")
+            },
+            **decision.event(),
+        )
+        return True
+
+    def _focus_value_seen(self, v: Any) -> None:
+        """A registry listener: each value's last change (the guards'
+        staleness) and the guide star's FWHM (the drift monitor)."""
+        now = time.monotonic()
+        self.focus_guards.observe(v.name, v.value, now)
+        if self.config.focus_drift_monitor and v.name.endswith(".guide_fwhm"):
+            tel = v.name.split(".", 1)[0]
+            hit = self.focus_drift.sample(tel, v.value, now)
+            if hit is not None:
+                self._event("focus_drift_suspected", **hit)
 
     async def _restart_guiding(
         self,
@@ -5859,11 +6063,13 @@ class Sequencer:
         tel_name = unit.name
 
         def values() -> dict[str, float | None]:
+            # Guarded (robofast.autofocus.ValueGuards): a value not believed
+            # is missing, and its term drops out.
             snap = self.registry.snapshot()
             names = {*model.terms, *FOCUS_CONTEXT}
-            return {
-                name: snap.current(term_source(name).replace("{tel}", tel_name)) for name in names
-            }
+            sources = {n: term_source(n).replace("{tel}", tel_name) for n in names}
+            raw = {n: snap.current(src) for n, src in sources.items()}
+            return self.focus_guards.clean(raw, time.monotonic(), sources)[0]
 
         return Autofocus(
             unit.name,

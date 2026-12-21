@@ -1291,9 +1291,12 @@ class FocusingGuider(FakeGuider):
         self.error = error
         self.focus_calls = 0
         self.focus_kw = []
+        self.focus_values = []
 
     async def autofocus(self, **kw):
         self.focus_calls += 1
+        # The focus-model values the sequencer read (docs/autofocus.md).
+        self.focus_values.append(kw.pop("values", None))
         self.focus_kw.append(kw)
         self._log("autofocus")
         if self.error:

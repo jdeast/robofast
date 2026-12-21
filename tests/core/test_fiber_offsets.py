@@ -149,6 +149,36 @@ def test_focus_offset_endpoint_steps_from_the_last_best_focus(monkeypatch, tmp_p
         asyncio.run(s.focus_offset(float("nan")))
 
 
+def test_a_predicted_focus_gets_the_fiber_offset_and_leaves_the_store(monkeypatch, tmp_path):
+    """``POST /focus_predicted`` (the sequencer's predict-mode skip): the
+    same move and offset as after an autofocus, the anchor untouched."""
+    s, foc = _service(monkeypatch, tmp_path, offset=300)
+    out = asyncio.run(s.focus_predicted(16420.0))
+    assert foc.position == 16720.0 and out["focuser_position"] == 16720
+    assert out["fiber_focus_best"] == 16420.0 and out["predicted"] is True
+    assert not (tmp_path / "f.json").exists()  # no store written: no anchor
+    assert asyncio.run(s.focuser_position()) == {"position": 16720.0}
+    with pytest.raises(ValueError):
+        asyncio.run(s.focus_predicted(float("nan")))
+
+
+def test_the_sequencer_s_values_reach_the_fau_autofocus(monkeypatch, tmp_path):
+    """The FAU history had ``model_values: {}``: the guider's Autofocus got
+    no values. The sequencer's (a request's ``values``) are its values now."""
+    import robofast.autofocus as afmod
+
+    seen = {}
+    s, _ = _service(monkeypatch, tmp_path)
+
+    async def run(self, method, start=None):
+        seen.update(self._values())
+        return afmod.AutofocusResult("t1", method, success=False)
+
+    monkeypatch.setattr(afmod.Autofocus, "run", run)
+    asyncio.run(s.autofocus({"values": {"sin:{tel}.tel.alt": 61.0, "{tel}.ota.m1_temp": None}}))
+    assert seen == {"sin:{tel}.tel.alt": 61.0, "{tel}.ota.m1_temp": None}
+
+
 def test_a_non_finite_configured_offset_is_refused(monkeypatch, tmp_path):
     s, _ = _service(monkeypatch, tmp_path, offset="nan")
     with pytest.raises(ValueError):

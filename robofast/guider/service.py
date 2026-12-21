@@ -63,6 +63,11 @@ calibrated) or 503 (a device failed).
   ``guider`` device, docs/recovery.md; legacy ``imager.recover()``'s
   disconnect and reconnect); the state becomes ``idle``. 503 if the camera
   does not open.
+* ``POST /focus_predicted`` ``{"focus"}`` -- the autofocus focuser to a
+  predicted best focus plus ``fiber_focus_offset`` (the sequencer's
+  ``fau_autofocus_policy: "predict"`` skipped a measurement); the
+  FocusStore and its anchor are not touched. ``GET /focuser`` -- the
+  focuser's position (a read). docs/autofocus.md, "Predicted FAU focus".
 * ``POST /calibrate`` ``{"device": "tiptilt"|"mount", "step", "exposure"?,
   "frames"?, "settle"?}`` -- measure and save that device's matrix (for
   this ``port``). 409 while guiding.
@@ -258,7 +263,9 @@ class GuiderServiceConfig:
     #: ``{"focuser": "host:port/n" (the Alpaca focuser of this port),
     #: "store": FocusStore path (calibrations, last focus), "method":
     #: default "vcurve", "exptime": s (default 2), "config": the
-    #: :class:`~robofast.autofocus.AutofocusConfig` fields}``.
+    #: :class:`~robofast.autofocus.AutofocusConfig` fields, "model"?: a
+    #: :class:`~robofast.autofocus.FocusModel` (its start prediction; the
+    #: values come with each request from the sequencer)}``.
     autofocus: dict[str, Any] | None = None
 
     @classmethod
@@ -956,6 +963,8 @@ class GuiderService:
                 raise ValueError("the body must be a JSON object")
             if method == "GET" and parts == ["status"]:
                 return 200, self.status()
+            if method == "GET" and parts == ["focuser"]:
+                return 200, await self.focuser_position()
             if method == "GET" and parts == ["telemetry"]:
                 n = max(1, min(int(query.get("n", 100)), len(g.records) or 1))
                 return 200, {"records": [asdict(r) for r in list(g.records)[-n:]]}
@@ -1026,6 +1035,14 @@ class GuiderService:
                 # Where the star sits relative to the fiber pixel (FAU px);
                 # works while guiding (docs/guider.md, "Fiber offsets").
                 return 200, g.set_fiber_offset(float(args["dx"]), float(args["dy"]))
+            if parts == ["focus_predicted"]:
+                # The FAU focuser to a predicted best focus plus the fiber
+                # focus offset (the sequencer skipped the measurement).
+                self._refuse_if_busy()
+                if g.running:
+                    raise _HTTPError(409, "stop guiding before focusing")
+                async with self._hold("focus_predicted"):
+                    return 200, await self.focus_predicted(float(args["focus"]))
             if parts == ["focus_offset"]:
                 # The FAU focuser to the last autofocus's best focus plus
                 # ``offset`` steps (the fiber-focus sweep); works while
@@ -1099,7 +1116,7 @@ class GuiderService:
         from dataclasses import asdict
 
         from robofast.alpaca_client import AlpacaDevice
-        from robofast.autofocus import Autofocus, AutofocusConfig, FocusStore
+        from robofast.autofocus import Autofocus, AutofocusConfig, FocusModel, FocusStore
         from robofast.config import device_address
 
         spec = dict(self.config.autofocus or {})
@@ -1134,6 +1151,10 @@ class GuiderService:
         # The star must be in the field before focusing on it (onsky
         # 2026-12-11: T2's first FAU autofocus ran 6' off, "0 usable points").
         await self._apply_pointing_offset()
+        # The focus-model values the sequencer read (its registry: the
+        # mount's altitude, the OTA temperatures), recorded with the result
+        # and kept with the model's anchor (docs/autofocus.md).
+        values = _model_values(args.get("values"))
         af = Autofocus(
             self.config.scope,
             cfg,
@@ -1141,6 +1162,8 @@ class GuiderService:
             exposer=expose,
             store=FocusStore(spec.get("store")),
             key=FocusStore.key(self.config.scope, self.config.port, None),
+            model=FocusModel.from_dict(spec.get("model")),
+            values=lambda: values,
             event=event,
         )
         start = args.get("start")
@@ -1227,18 +1250,15 @@ class GuiderService:
         self._fiber_focus_state = dict(rec)
         return rec
 
-    async def focus_offset(self, offset: float) -> dict[str, Any]:
-        """The focuser to the last best focus plus ``offset`` steps (the
-        fiber-focus sweep). Without a best focus from this service's
-        autofocus, from the focuser's position now (``base: "position"``)."""
+    async def _focus_mover(self) -> tuple[Any, Any, Any]:
+        """(Autofocus without exposures, its config, the focuser) for moves
+        to a focus without measuring one."""
         from robofast.alpaca_client import AlpacaDevice
         from robofast.autofocus import Autofocus, AutofocusConfig, FocusStore
         from robofast.config import device_address
 
         if not self.config.autofocus:
             raise _HTTPError(409, "no autofocus config")
-        if not math.isfinite(offset):
-            raise ValueError("offset: not finite")
         spec = dict(self.config.autofocus)
         if self._af_focuser is None:
             address, number = device_address(str(spec["focuser"]))
@@ -1248,7 +1268,7 @@ class GuiderService:
         cfg = AutofocusConfig.from_dict(dict(spec.get("config", {})))
 
         async def no_exposures(t: float) -> np.ndarray:
-            raise RuntimeError("focus_offset takes no exposures")
+            raise RuntimeError("no exposures here")
 
         focuser = _Timeouts(self._af_focuser, 30.0)
         af = Autofocus(
@@ -1259,6 +1279,15 @@ class GuiderService:
             store=FocusStore(spec.get("store")),
             key=FocusStore.key(self.config.scope, self.config.port, None),
         )
+        return af, cfg, focuser
+
+    async def focus_offset(self, offset: float) -> dict[str, Any]:
+        """The focuser to the last best focus plus ``offset`` steps (the
+        fiber-focus sweep). Without a best focus from this service's
+        autofocus, from the focuser's position now (``base: "position"``)."""
+        if not math.isfinite(offset):
+            raise ValueError("offset: not finite")
+        af, cfg, focuser = await self._focus_mover()
         prev = self._fiber_focus_state
         if prev is not None and prev.get("fiber_focus_best") is not None:
             best, base = float(prev["fiber_focus_best"]), "autofocus"
@@ -1267,6 +1296,26 @@ class GuiderService:
         rec = await self._fiber_focus(af, cfg, best, float(offset), always=True)
         log.info("guider %s: fiber focus offset %s", self.config.scope, rec)
         return {**rec, "base": base}
+
+    async def focus_predicted(self, focus: float) -> dict[str, Any]:
+        """The focuser to a *predicted* best focus plus ``fiber_focus_offset``
+        (the sequencer's ``fau_autofocus_policy: "predict"`` skip): the same
+        move, offset and clamp as after an autofocus, but the FocusStore and
+        its model's anchor are not touched (a prediction never re-anchors)."""
+        if not math.isfinite(focus):
+            raise ValueError("focus: not finite")
+        offset = self._focus_offset()
+        af, cfg, _ = await self._focus_mover()
+        rec = await self._fiber_focus(af, cfg, float(focus), offset, always=True)
+        rec["predicted"] = True
+        self._fiber_focus_state = dict(rec)
+        log.info("guider %s: predicted focus %s", self.config.scope, rec)
+        return rec
+
+    async def focuser_position(self) -> dict[str, Any]:
+        """The FAU focuser's position now (a read)."""
+        _, _, focuser = await self._focus_mover()
+        return {"position": float(await focuser.get("Position"))}
 
     def _point_sky(self, ra: float, dec: float) -> None:
         """The simulated sky's star field around the target (``sim.sky``).
@@ -1589,6 +1638,20 @@ def _separation_arcsec(ra1_h: float, dec1: float, ra2_h: float, dec2: float) -> 
     return math.hypot(dra, dec1 - dec2) * 3600.0
 
 
+def _model_values(raw: Any) -> dict[str, float | None]:
+    """The ``values`` of an autofocus request: term name -> number or None."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float | None] = {}
+    for k, v in raw.items():
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            f = math.nan
+        out[str(k)] = f if math.isfinite(f) else None
+    return out
+
+
 class _Timeouts:
     """An AlpacaDevice with a default timeout, as the Grant Autofocus wants."""
 
@@ -1682,6 +1745,7 @@ class GuiderRemote:
         method: str | None = None,
         exptime: float | None = None,
         target_exptime: float | None = None,
+        values: dict[str, Any] | None = None,
         timeout: float = 900.0,
     ) -> dict[str, Any]:
         """Focus with the guide camera (the service's ``autofocus``); the
@@ -1694,10 +1758,21 @@ class GuiderRemote:
                 ("method", method),
                 ("exptime", exptime),
                 ("target_exptime", target_exptime),
+                ("values", values),
             )
             if v is not None
         }
         return await self._call("POST", "/autofocus", body, timeout=timeout)
+
+    async def focus_predicted(self, focus: float, timeout: float = 120.0) -> dict[str, Any]:
+        """The FAU focuser to a predicted best focus plus the fiber focus
+        offset (``POST /focus_predicted``); the anchor is not touched."""
+        return await self._call("POST", "/focus_predicted", {"focus": focus}, timeout=timeout)
+
+    async def focuser_position(self, timeout: float = 30.0) -> float:
+        """The FAU focuser's position now (``GET /focuser``)."""
+        data = await self._call("GET", "/focuser", timeout=timeout)
+        return float(data["position"])
 
     async def focus_offset(self, offset: float, timeout: float = 120.0) -> dict[str, Any]:
         """The FAU focuser to the last best focus plus ``offset`` steps."""

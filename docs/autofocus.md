@@ -284,15 +284,34 @@ non-linearity.
           "reference": {"{tel}.focuser.temperature": 8.95}}
 ```
 
-    focus = zero_point + sum_i c_i (v_i - v_i0)
+    focus = anchor + sum_i c_i (v_i - v_i,anchor)
 
 The `v_i` are value-registry names (`{tel}` becomes the telescope's name).
-A value that is missing or stale counts as its reference value: the term
-drops out, and the result lists it. The model only **predicts the
-starting point**. Each successful autofocus re-anchors the zero point on
-the measured focus, kept in the store per telescope, port and filter, so
-the next prediction starts there. The model **never** replaces a measured
-focus. A failed run changes nothing.
+The **anchor** is the last measured focus, and `v_i,anchor` the values
+when it was measured: each successful autofocus re-anchors, and the store
+keeps the anchor and its values (`models.<key>`: `anchor`, `values`,
+beside `zero_point` and `updated`) per telescope, port and filter. A term
+contributes only when its value is valid **at both ends** (now and at the
+anchor); otherwise it drops out and the result lists it as missing. (Until
+2026-12 a missing value counted as its reference, which silently shifted
+the prediction by `c (v_anchor - v_0)`.) A store written before anchors
+were kept has only `zero_point`; until its next success the prediction is
+the old `zero_point + sum_i c_i (v_i - v_i0)` over the values valid now.
+The model only **predicts the starting point**, and **never** replaces a
+measured focus. A failed run changes nothing. Every result records the
+values it read (`model_values`), the prediction and the terms used
+(`details.model`) and, after a success, the new anchor
+(`details.model_update`), in the store's history too.
+
+**Value guards.** A value is not believed (it counts as missing) when it
+is a temperature (a name containing `temp`) outside -30..45 C, exactly
+0.0 (PWI2 reports all zeros when its status freezes), unchanged for more
+than an hour (PWI2's status can freeze for hours while it is still
+republished with fresh times: the sequencer notes each registry value's
+last change), or a `sin:` term outside 0..1. The sequencer's
+`focus_value_min_temp`, `focus_value_max_temp`, `focus_value_zero_invalid`
+and `focus_value_stale_after` (s; None: never stale) set them
+(`robofast.autofocus.ValueGuards`).
 
 The legacy MINERVA model was
 `F0 + C0 (T_M1 - T0) + C1 (dT - dT0) + C2 (sin alt - G0)`. The temperature
@@ -426,6 +445,110 @@ temperature model's zero point stays the guide camera's; the result adds
 gets no offset. The KiwiSpec header's `DEFOCUSn` carries it in mm.
 Measured with the fiber-focus sweep (`docs/fiber_sweep.md`); details in
 `docs/guider.md`, "Fiber offsets".
+
+### Predicted FAU focus
+
+Focusing the FAU before every spectrum (`fau_autofocus`) costs 4-5 min
+every ~30 min, about 15% of a telescope's night. A study of ~4500 legacy
+runs found that the previous run plus sin(alt) and the primary mirror's
+temperature predict the focus to 90-120 um (a measurement is 40-50 um at
+best). The sequencer predicts it before each FAU autofocus
+(`robofast.focus_predict`) and, with `fau_autofocus_policy: "predict"`,
+skips the measurement when nothing forces one. It ships in **shadow
+mode**: the default `"always"` measures before every spectrum as before
+and only logs what `"predict"` would have done.
+
+The prediction is the FocusModel above, anchored on the last **accepted**
+FAU measurement tonight (success with a finite focus; a result carrying
+`accepted: false` is rejected), with the values guarded as above. Its
+terms are the telescope's `fau_focus_model` entry in the enclosure config
+(`terms`/`reference` as above, coefficients in focuser steps per unit);
+without one the prediction is the anchor itself. Example terms (um per
+unit sin(alt), um/K of M1):
+
+```json
+"fau_focus_model": {"terms": {"sin:{tel}.tel.alt": 635, "{tel}.ota.m1_temp": -82},
+                    "reference": {"sin:{tel}.tel.alt": 0.74, "{tel}.ota.m1_temp": 10.5}}
+```
+
+`{tel}.ota.m1_temp` is the primary mirror's temperature from PWI's OTA
+status (`docs/telemetry.md`). Its uncertainty, each difference measured
+from the anchor:
+
+    sigma = sqrt(s0^2 + (a dt_h)^2 + (b |d sin alt|)^2 + (c |d M1|)^2)
+
+infinite when a value with a nonzero coefficient is not valid at both
+ends. A measurement is **forced** (the decision's `reasons`) by any of:
+
+| reason | when |
+|---|---|
+| `no_anchor` | no accepted measurement tonight (the night's first focus) |
+| `port_changed` | the anchor was measured through another M3 port |
+| `focuser_moved` | the focuser is more than `fau_autofocus_focuser_tolerance` from where it was left (moved by something else, PWI restarted) |
+| `focuser_unread` | the guider could not read the focuser |
+| `last_failed` | the last FAU autofocus failed or was rejected |
+| `anchor_too_old` | the anchor is older than `fau_autofocus_max_anchor_age` |
+| `idle` | the telescope's previous FAU focus decision was longer ago than `fau_autofocus_max_idle` |
+| `max_consecutive_skips` | `fau_autofocus_max_consecutive_skips` skips in a row (in `"always"` every spectrum is measured, so the shadow never reaches it) |
+| `sigma` | sigma > `fau_autofocus_max_sigma` |
+
+With no reason, the measurement may be skipped. In `"predict"` mode the
+guider then moves the focuser to the predicted best focus plus
+`fiber_focus_offset` (`POST /focus_predicted`: the same move, offset and
+clamp as after an autofocus) and the sequencer emits
+`fau_autofocus_skipped` (`reason: "predicted"`). A prediction **never**
+moves the anchor; if the move fails (`fau_autofocus_predict_failed`) the
+FAU is measured instead.
+
+| SequencerConfig field | Default | Meaning |
+|---|---|---|
+| `fau_autofocus_policy` | `"always"` | `"always"` (measure; shadow log) or `"predict"` |
+| `fau_autofocus_max_sigma` | 150 | skip only at or below this sigma (focuser units) |
+| `fau_autofocus_sigma_s0`, `_per_hour`, `_per_sinalt`, `_per_m1` | 100, 49, 188, 0 | s0, a, b, c above (from the data study; c kept at 0) |
+| `fau_autofocus_max_anchor_age` | 5400 s | |
+| `fau_autofocus_max_idle` | 3600 s | |
+| `fau_autofocus_focuser_tolerance` | 50 | focuser units |
+| `fau_autofocus_max_consecutive_skips` | 2 | |
+| `focus_value_min_temp`, `focus_value_max_temp` | -30, 45 C | value guards |
+| `focus_value_zero_invalid`, `focus_value_stale_after` | true, 3600 s | value guards |
+
+Events (timeline):
+
+* `fau_autofocus_shadow` (`"always"`, before the run) and
+  `fau_autofocus_forced` (`"predict"`, a measurement forced):
+  `telescope`, `would_skip`, `reasons`, `predicted`, `sigma` (`"inf"` when
+  infinite), `inputs` (the guarded values, the invalid ones and why, the
+  anchor with its values and age, the differences, the terms used and
+  missing, the focuser now and where it was left, the run of skips).
+* `fau_autofocus_shadow_result` (after a measurement that had a
+  prediction): `telescope`, `predicted`, `measured`, `error` (measured -
+  predicted), `sigma`, `would_skip`.
+* `fau_autofocus_skipped` with `reason: "predicted"` (`"predict"`): the
+  decision's fields plus `fiber_focus_offset`, `fiber_focus_clamped`,
+  `focuser_position`.
+
+The sequencer also passes the values it read to the guider's autofocus
+(`values`), so the FAU's FocusStore history records them and keeps them
+with its anchor (before, the FAU history had `model_values: {}`: the
+guider has no registry of the mount's or the OTA's values).
+
+### Guide star-size drift monitor
+
+While guiding, the guider's FWHM (`{tel}.guide_fwhm`, px, every guider
+status poll) is compared with its night's baseline, a running low
+percentile of every sample tonight. When the median over the last
+`focus_drift_window` s exceeds `focus_drift_ratio` x the baseline, the
+sequencer emits `focus_drift_suspected` (`telescope`, `baseline`,
+`recent`, `ratio`), at most once per `focus_drift_interval` s per
+telescope. It only logs; nothing acts on it.
+
+| SequencerConfig field | Default |
+|---|---|
+| `focus_drift_monitor` | true |
+| `focus_drift_ratio` | 1.3 |
+| `focus_drift_window` | 300 s |
+| `focus_drift_percentile` | 10 |
+| `focus_drift_interval` | 900 s |
 
 ## 9. Accuracy: simulation and the sky
 

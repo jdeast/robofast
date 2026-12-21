@@ -188,13 +188,16 @@ class PortGeometry:
     #: Nasmyth: the field also turns with elevation, sign +1/-1; else 0.
     elevation_sense: int = 0
 
+
 @dataclass(frozen=True)
 class AxisLimits:
-    min_alt: float; max_alt: float
-    ha: tuple[float, float] | None = None      # hours, equatorial
+    min_alt: float
+    max_alt: float
+    ha: tuple[float, float] | None = None  # hours, equatorial
     dec: tuple[float, float] | None = None
-    az: tuple[float, float] | None = None      # cable wrap / neighbours
-    meridian_overlap: float | None = None      # deg past the meridian, GEM
+    az: tuple[float, float] | None = None  # cable wrap / neighbours
+    meridian_overlap: float | None = None  # deg past the meridian, GEM
+
 
 @dataclass(frozen=True)
 class MountGeometry:
@@ -203,14 +206,14 @@ class MountGeometry:
     ports: dict[str, PortGeometry]
     limits: AxisLimits
 
-    def pointing_terms(self) -> dict[str, Term]: ...        # pointing.py tables
-    def model_coords(self, ha, dec) -> tuple: ...           # (HA,Dec) or (Az,El)
+    def pointing_terms(self) -> dict[str, Term]: ...  # pointing.py tables
+    def model_coords(self, ha, dec) -> tuple: ...  # (HA,Dec) or (Az,El)
     def field_angle(self, port, ha, dec, rot_mech, cal) -> float: ...
-    def field_rate(self, port, ha, dec) -> float: ...       # deg/s; 0 if derotated
+    def field_rate(self, port, ha, dec) -> float: ...  # deg/s; 0 if derotated
     def needs_rotation_tracking(self, port) -> bool: ...
     def pier_side(self, ha) -> Literal["east", "west"] | None: ...
-    def flip_between(self, ha0, ha1) -> float | None: ...   # GEM only
-    def reachable(self, ha, dec) -> str | None: ...         # None or the reason
+    def flip_between(self, ha0, ha1) -> float | None: ...  # GEM only
+    def reachable(self, ha, dec) -> str | None: ...  # None or the reason
 ```
 
 `field_angle` is the one sky-PA function:
@@ -248,10 +251,13 @@ Config (enclosure config, per telescope; replaces `pointing.mount`,
 ```python
 @dataclass(frozen=True)
 class ReadoutMode:
-    name: str; index: int                 # Camera.ReadoutModes
-    full_frame_s: float                   # measured
+    name: str
+    index: int  # Camera.ReadoutModes
+    full_frame_s: float  # measured
     read_noise_e: float | None = None
-    gain: int | None = None; offset: int | None = None
+    gain: int | None = None
+    offset: int | None = None
+
 
 @dataclass(frozen=True)
 class CameraProfile:
@@ -261,12 +267,12 @@ class CameraProfile:
     bias: Literal["overscan", "frames", "pedestal"]
     binning: Literal["hardware", "software"]
     roi_saves_readout: bool
-    roi_align: tuple[int, int] = (1, 1)   # ZWO: (8, 2)
+    roi_align: tuple[int, int] = (1, 1)  # ZWO: (8, 2)
     modes: dict[str, ReadoutMode]
     default_mode: str
-    bias_level: float                     # ADU, replaces skyflats' 1000
-    saturation: float                     # ADU, replaces skyflats' 60000
-    cooling: CoolingConfig | None         # cooling.py's, moved here
+    bias_level: float  # ADU, replaces skyflats' 1000
+    saturation: float  # ADU, replaces skyflats' 60000
+    cooling: CoolingConfig | None  # cooling.py's, moved here
     transport: Literal["alpaca", "zwo_sdk", "si_image", "framegrabber"]
     role: Literal["imager", "guider", "acquisition", "spectrograph"]
     quirks: frozenset[str] = frozenset()  # "image_ready_stale", "cooler_off_on_connect"
@@ -274,7 +280,7 @@ class CameraProfile:
     def readout_s(self, mode=None, roi=None, binning=1) -> float: ...
     def frame_overhead(self, mode=None) -> float: ...
     def can_take_dark(self, blank_filter: bool, enclosure_closed: bool) -> bool: ...
-    def focus_binning(self, wanted: int) -> int: ...   # 1 when binning is software
+    def focus_binning(self, wanted: int) -> int: ...  # 1 when binning is software
     def align_roi(self, roi) -> ROI: ...
 ```
 
@@ -306,17 +312,19 @@ Config: the existing `camera` object (`config.py:95`) gains `profile`, so
 ```python
 @dataclass(frozen=True)
 class FocuserProfile:
-    absolute: bool                         # Focuser.Absolute
-    travel: tuple[float, float]            # config, else (0, MaxStep)
-    um_per_step: float                     # StepSize
-    focal_plane_factor: float              # moves instrument 1; secondary ~m^2+1
-    backlash: float; approach_side: int
-    max_increment: float | None            # MaxIncrement
-    temp_comp: Literal["none", "device", "model"]   # TempCompAvailable/TempComp
-    temperature: str | None                # registry key, e.g. "t1.ota.m1_temp"
-    follows_port: bool                     # PWI: the focuser of the current M3 port
+    absolute: bool  # Focuser.Absolute
+    travel: tuple[float, float]  # config, else (0, MaxStep)
+    um_per_step: float  # StepSize
+    focal_plane_factor: float  # moves instrument 1; secondary ~m^2+1
+    backlash: float
+    approach_side: int
+    max_increment: float | None  # MaxIncrement
+    temp_comp: Literal["none", "device", "model"]  # TempCompAvailable/TempComp
+    temperature: str | None  # registry key, e.g. "t1.ota.m1_temp"
+    follows_port: bool  # PWI: the focuser of the current M3 port
+
     def clamp(self, x) -> float: ...
-    def approach(self, cur, target) -> list[float]: ...   # backlash path
+    def approach(self, cur, target) -> list[float]: ...  # backlash path
 ```
 
 Consumers: `autofocus.py`, `autofocus_coarse.py`, `focusmodel.py`, the
@@ -330,11 +338,11 @@ Config: `telescopes.<t>.focuser` (new key; today the values are spread over
 @dataclass(frozen=True)
 class RotatorProfile:
     mode: Literal["derotating", "free", "fixed"]
-    range: tuple[float, float] | None      # mechanical, deg
-    can_reverse: bool                      # Rotator.CanReverse
-    homing: Literal["safe", "fragile", "never"]   # fragile: rotator_home_guard rules
-    port: str                              # which M3 port it serves
-    readable_on_ports: frozenset[str]      # PWI4: only port 1 reports
+    range: tuple[float, float] | None  # mechanical, deg
+    can_reverse: bool  # Rotator.CanReverse
+    homing: Literal["safe", "fragile", "never"]  # fragile: rotator_home_guard rules
+    port: str  # which M3 port it serves
+    readable_on_ports: frozenset[str]  # PWI4: only port 1 reports
 ```
 
 Rule: the core always reads `MechanicalPosition` and converts through
@@ -349,11 +357,11 @@ sky PA. Consumers: `guider/skypa.py`, `guider/rotation.py`,
 @dataclass(frozen=True)
 class SelectorProfile:
     role: Literal["filters", "calstage", "iodine", "cover"]
-    names: tuple[str, ...]                 # Names (must agree)
-    focus_offsets: dict[str, float]        # FocusOffsets, steps; config overrides
-    rests_between: bool                    # calstage: Position may be invalid
+    names: tuple[str, ...]  # Names (must agree)
+    focus_offsets: dict[str, float]  # FocusOffsets, steps; config overrides
+    rests_between: bool  # calstage: Position may be invalid
     move_timeout: float
-    dark_position: str | None              # a blank: makes darks possible on CMOS
+    dark_position: str | None  # a blank: makes darks possible on CMOS
 ```
 
 Consumers: `sequencer._select_named`, autofocus (per-filter offset as the
@@ -366,12 +374,12 @@ start point, still re-measured), `skyflats.py`, `CameraProfile.can_take_dark`.
 class EnclosureProfile:
     kind: Literal["clamshell", "rolloff", "dome", "none"]
     shutters: int
-    collides_with_unparked: bool           # -> require_park_before_close
+    collides_with_unparked: bool  # -> require_park_before_close
     park_before_close: bool
     heartbeat: tuple[float, float] | None  # (interval, device timeout)
     fault_action: str | None
     emergency_endpoint: bool
-    azimuth: Literal["none", "slaved", "robofast"]   # dome only
+    azimuth: Literal["none", "slaved", "robofast"]  # dome only
 ```
 
 Presets `aqawan`, `mearth_rolloff`, `none`; `dome` waits for a site. It

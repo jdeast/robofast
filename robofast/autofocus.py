@@ -111,6 +111,7 @@ __all__ = [
     "FocusPoint",
     "FocusStore",
     "FocuserError",
+    "ValueGuards",
     "camera_exposer",
     "publish_result",
 ]
@@ -388,13 +389,98 @@ def term_source(name: str) -> str:
 
 
 #: Values recorded with every autofocus result whether the model uses them
-#: or not, so a later fit (robofast/focusmodel.py) can add their terms.
-FOCUS_CONTEXT = ("{tel}.focuser.temperature", "sin:{tel}.tel.alt")
+#: or not, so a later fit (robofast/focusmodel.py) can add their terms:
+#: the focuser's temperature, the gravity term and the primary mirror's
+#: temperature (PWI's OTA status, ``ota.m1_temp``: docs/telemetry.md).
+FOCUS_CONTEXT = ("{tel}.focuser.temperature", "sin:{tel}.tel.alt", "{tel}.ota.m1_temp")
+
+
+@dataclass
+class ValueGuards:
+    """Which focus-model values are believed (docs/autofocus.md, "Value
+    guards"). A value failing a guard is treated as missing:
+
+    * a temperature (a name containing ``temp``) outside
+      ``[min_temp, max_temp]`` C;
+    * exactly 0.0, when ``zero_invalid`` (PWI2 reports all zeros when its
+      status freezes);
+    * a value that has not changed for more than ``stale_after`` s (PWI2's
+      status can freeze for hours, still republished with fresh times):
+      :meth:`observe` keeps each name's last change;
+    * a ``sin:`` term outside ``[0, 1]`` (the telescope below the horizon).
+
+    ``stale_after`` None: no staleness check. Times are monotonic seconds.
+    """
+
+    min_temp: float = -30.0
+    max_temp: float = 45.0
+    zero_invalid: bool = True
+    stale_after: float | None = 3600.0
+    _seen: dict[str, tuple[float, float]] = field(default_factory=dict, repr=False)
+
+    def observe(self, name: str, value: Any, now: float) -> None:
+        """Note ``value`` of registry name ``name`` seen at ``now``."""
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(v):
+            return
+        prev = self._seen.get(name)
+        if prev is None or prev[0] != v:
+            self._seen[name] = (v, now)
+
+    def unchanged_for(self, name: str, now: float) -> float | None:
+        prev = self._seen.get(name)
+        return None if prev is None else now - prev[1]
+
+    def check(self, term: str, raw: Any, now: float, source: str | None = None) -> str | None:
+        """Why ``raw`` (the registry value of ``term``'s source) is not
+        believed, or None when it is. ``source``: the registry name the
+        staleness is tracked under (default: the term's source)."""
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            return "missing"
+        if not math.isfinite(v):
+            return "not finite"
+        if self.zero_invalid and v == 0.0:
+            return "exactly 0 (a frozen PWI status)"
+        src = source or term_source(term)
+        if "temp" in src and not (self.min_temp <= v <= self.max_temp):
+            return f"{v:g} C outside [{self.min_temp:g}, {self.max_temp:g}]"
+        if term.startswith("sin:"):
+            s = term_value(term, v)
+            if s is None or not (0.0 <= s <= 1.0):
+                return f"sin {s} outside [0, 1]"
+        if self.stale_after is not None:
+            self.observe(src, v, now)
+            age = self.unchanged_for(src, now)
+            if age is not None and age > self.stale_after:
+                return f"unchanged for {age / 3600.0:.1f} h (stale)"
+        return None
+
+    def clean(
+        self, values: dict[str, Any], now: float, sources: dict[str, str] | None = None
+    ) -> tuple[dict[str, float | None], dict[str, str]]:
+        """``values`` (term name -> raw registry value) with the values that
+        fail a guard set to None, and why each failed."""
+        out: dict[str, float | None] = {}
+        bad: dict[str, str] = {}
+        for name, raw in values.items():
+            why = self.check(name, raw, now, (sources or {}).get(name))
+            if why is None:
+                out[name] = float(raw)
+            else:
+                out[name] = None
+                if raw is not None:
+                    bad[name] = why
+        return out, bad
 
 
 @dataclass
 class FocusModel:
-    """``focus = zero_point + sum(coeff * (value - reference))`` (module doc).
+    """``focus = anchor + sum(coeff * (value - anchor value))`` (module doc).
 
     A term named ``sin:<value>`` uses the sine (degrees) of the value: the
     legacy gravity term ``C2 (sin(alt) - G0)`` is
@@ -403,16 +489,25 @@ class FocusModel:
     ``terms`` maps registry value names (``{tel}`` is replaced by the
     telescope name, e.g. ``"{tel}.focuser.temperature"``) to coefficients
     in steps per unit; ``reference`` gives each term's reference value.
-    A value that is missing or stale counts as its reference (the term
-    contributes nothing), and is reported.
+
+    The **anchor** is the last measured focus (:meth:`update`) and
+    ``anchor_values`` the term values when it was measured. A term
+    contributes ``c (v_now - v_anchor)`` only when the value is valid at
+    both ends; otherwise it contributes nothing and is reported missing.
+    A store written before anchors were kept has only ``zero_point``: then
+    (no ``anchor``) the prediction is ``zero_point + sum(c (v - reference))``
+    over the values valid now, as before.
     """
 
     terms: dict[str, float] = field(default_factory=dict)
     reference: dict[str, float] = field(default_factory=dict)
     zero_point: float | None = None
     updated: str | None = None
+    anchor: float | None = None
+    anchor_values: dict[str, float] = field(default_factory=dict)
 
     def correction(self, values: dict[str, float | None]) -> tuple[float, list[str]]:
+        """The legacy form's sum over references (no anchor values)."""
         total, missing = 0.0, []
         for name, c in self.terms.items():
             v = term_value(name, values.get(name))
@@ -423,15 +518,55 @@ class FocusModel:
             total += c * (v - ref)
         return total, missing
 
+    def explain(self, values: dict[str, float | None]) -> dict[str, Any]:
+        """The prediction and how it was made: ``predicted``, ``used``
+        (term -> [value now, anchor value, contribution]), ``missing``."""
+        if self.anchor is None:
+            if self.zero_point is None:
+                return {"predicted": None, "used": {}, "missing": list(self.terms)}
+            total, missing = self.correction(values)
+            used = {
+                n: [term_value(n, values.get(n)), self.reference.get(n, 0.0)]
+                for n in self.terms
+                if n not in missing
+            }
+            return {
+                "predicted": self.zero_point + total,
+                "base": "zero_point",
+                "used": used,
+                "missing": missing,
+            }
+        total, used, missing = 0.0, {}, []
+        for name, c in self.terms.items():
+            v = term_value(name, values.get(name))
+            a = self.anchor_values.get(name)
+            if v is None or a is None:
+                missing.append(name)
+                continue
+            total += c * (v - a)
+            used[name] = [v, a, c * (v - a)]
+        return {
+            "predicted": self.anchor + total,
+            "base": "anchor",
+            "used": used,
+            "missing": missing,
+        }
+
     def predict(self, values: dict[str, float | None]) -> float | None:
-        if self.zero_point is None:
-            return None
-        return self.zero_point + self.correction(values)[0]
+        return self.explain(values)["predicted"]
 
     def update(
         self, measured: float, values: dict[str, float | None], when: datetime | None = None
     ) -> None:
-        """Re-anchor the zero point on a measured focus (never the reverse)."""
+        """Re-anchor on a measured focus (never the reverse): the anchor and
+        the values (term values: the sine for ``sin:``) valid now."""
+        self.anchor = float(measured)
+        self.anchor_values = {}
+        for name, raw in values.items():
+            v = term_value(name, raw)
+            if v is not None:
+                self.anchor_values[name] = v
+        # Kept for readers of the legacy form.
         self.zero_point = measured - self.correction(values)[0]
         self.updated = (when or datetime.now(UTC)).isoformat()
 
@@ -439,7 +574,7 @@ class FocusModel:
     def from_dict(cls, d: dict[str, Any]) -> FocusModel:
         d = dict(d or {})
         d.pop("_note", None)
-        known = {f.name for f in fields(cls)}
+        known = {"terms", "reference", "zero_point", "updated"}
         if set(d) - known:
             raise ValueError(f"focus model: unknown keys {sorted(set(d) - known)}")
         return cls(
@@ -480,8 +615,21 @@ class FocusStore:
         d = self.data["models"].get(key) or {}
         return d.get("zero_point"), d.get("updated")
 
+    def model_anchor(self, key: str) -> tuple[float | None, dict[str, float]]:
+        """The anchor and its values; (None, {}) for a store written before
+        anchors were kept (it has only the zero point)."""
+        d = self.data["models"].get(key) or {}
+        a = d.get("anchor")
+        vals = d.get("values") or {}
+        return (None if a is None else float(a)), {str(k): float(v) for k, v in vals.items()}
+
     def set_model_zero_point(self, key: str, model: FocusModel) -> None:
-        self.data["models"][key] = {"zero_point": model.zero_point, "updated": model.updated}
+        self.data["models"][key] = {
+            "zero_point": model.zero_point,
+            "updated": model.updated,
+            "anchor": model.anchor,
+            "values": dict(model.anchor_values),
+        }
         self.save()
 
     def last_focus(self, key: str) -> float | None:
@@ -716,6 +864,9 @@ class Autofocus:
         zp, updated = self.store.model_zero_point(self.key)
         if zp is not None:
             self.model.zero_point, self.model.updated = zp, updated
+        anchor, anchor_values = self.store.model_anchor(self.key)
+        if anchor is not None:
+            self.model.anchor, self.model.anchor_values = anchor, anchor_values
         self._values = values or (lambda: {})
         self._event = event or (lambda what, **kw: None)
         self._limits: tuple[float, float] | None = None
@@ -779,7 +930,9 @@ class Autofocus:
             model_values=values,
         )
         self._result = res
-        res.predicted = self.model.predict(values)
+        how = self.model.explain(values)
+        res.predicted = how["predicted"]
+        res.details["model"] = how
         if start is None:
             start = res.predicted
         if start is None:
@@ -830,6 +983,10 @@ class Autofocus:
                 # Only the model's zero point follows the measurement.
                 self.model.update(res.focus, values, self.clock())
                 self.store.set_model_zero_point(self.key, self.model)
+                res.details["model_update"] = {
+                    "anchor": self.model.anchor,
+                    "values": dict(self.model.anchor_values),
+                }
         finally:
             await restore()
             res.duration = time.monotonic() - t0

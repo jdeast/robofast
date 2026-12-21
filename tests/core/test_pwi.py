@@ -540,13 +540,23 @@ async def test_regression_20261129_limit_stop_logs_its_read_history(make, caplog
     assert all(" dt  -" in r and " pwi  -" in r for r in rows[:-1])
     assert " v +" in rows[-1] and " v1 +" in rows[-1]
     alt_new = float(rows[-1].split(" alt ")[1].split()[0])
-    assert alt_new > 79.23 + 1.0
+    # Past goto + goto_margin; the log rounds to 3 decimals, so a stop read
+    # just past it (80.2301) logs as 80.230 (failed once as ">").
+    assert alt_new >= 79.23 + 1.0
     traces = [m for lv, m in msgs if m.startswith("slew trace: ")]
     if not trace:
         assert not traces
     else:
-        assert len(traces) >= 5
         assert all(lv == "INFO" for lv, m in msgs if m.startswith("slew trace: "))
+        # Every read of the slew is traced: the history's reads from the
+        # first traced one on (the slew's) all appear, in order, ending with
+        # the stop read. Matched read for read, not counted: a loaded host
+        # reads less often (a count of 5 failed under load).
+        traced = [m.split(" pwi ", 1)[1].split(" ", 1)[1].rsplit(" goto ", 1)[0] for m in traces]
+        seen = [r.split(" pwi ", 1)[1].strip().split(" ", 1)[1] for r in rows]
+        first = next(i for i, f in enumerate(seen) if f in traced)
+        assert first < len(seen) - 1  # the stop read and one before it, at least
+        assert traced[-len(seen) + first :] == seen[first:]
         assert " pwi 24" in traces[-1] and " goto 79.230/" in traces[0]
         # Still, after the stop: no motion of ours, no more trace lines.
         await asyncio.sleep(0.5)

@@ -30,7 +30,8 @@ All three are device number 0 on one server (`/api/v1/telescope/0`,
   `FindHome` (only with `allow_find_home`; see "Homing"), `Tracking`, `PulseGuide` (as a PWI RA/Dec offset of
   `guide_rate` arcsec/s, RA in coordinate arcsec). No sync, no MoveAxis.
 * **Focuser** (absolute, microns): the focuser **on the current M3 port**.
-  `Move` refused outside [`focus_min`, `focus_max`] or while the M3 moves.
+  `Move` refused outside the M3 port's `focus_limits` pair (else
+  [`focus_min`, `focus_max`]) or while the M3 moves.
 * **Rotator**: the rotator on the current M3 port, mechanical degrees
   (`Sync`/`Reverse` only change `Position`, in memory). With PWI4 it reads
   only while the M3 is on `rotator_status_port` (below).
@@ -45,6 +46,7 @@ Actions on the telescope:
 | `MountDisconnect` | | PWI2: PWI disconnects from it (legacy `mountDisconnect`; the recovery ladder's `reenable` rung); refused while the mount tracks or homes |
 | `MotorsEnable` / `MotorsDisable` | | both axis motors |
 | `FindHome` | `"both"`, `"0"` (azimuth) or `"1"` (altitude) | home; only with `allow_find_home`; one axis needs PWI4 4.1.7+ |
+| `RotatorDerotateStop` | port (`"1"`, `"2"`, a `ports` name; default the M3's) | PWI2 only: `rotatorN derotatestop`, then waits up to `derotate_verify_timeout` (5 s) for PWI2 to report `altaz_derotate` False (fails if it stays True; `verified` null when PWI2 reports no flag for that port, e.g. its `<rotator>` is the other port's). Moves nothing, no park needed. The sequencer sends it whenever it selects a telescope's `spectrum_port`: only the imaging port derotates (legacy `cdk700.acquireTarget`), and PWI2 turns derotation back on when it restarts (T4 2026-12-21). A derotating fiber-port rotator turns the fiber against the pupil and makes the guider's sky PA depend on the rotator's sign. |
 | `Stop` | | mount stop; works without `Connected` |
 | `Status` | | JSON: PWI's typed status and the server's state (`model_busy`: a `setmodel` is due, sent or being verified; the recovery ladder waits for it before `MotorsEnable`) |
 
@@ -466,7 +468,10 @@ way. Without `az_wrap_min`/`az_wrap_max` PWI chooses, as before.
 `sites/minerva/remote/t1_pwi2.json` (and `t2_pwi2`, `t1_pwi4`, `t2_pwi4`):
 `name`, `backend`, `latitude`, `longitude`, `elevation`, `min_alt`,
 `max_alt`, `park_alt`, `park_az` are required (no defaults, design.md
-3.10); with a focuser also `focus_min`, `focus_max`. Optional: `pwi`
+3.10); with a focuser also `focus_min`, `focus_max`. Optional: `focus_limits`
+(`{"1": [min, max], "2": [min, max]}`: a listed M3 port's focuser limits;
+MINERVA T1's legacy limits differ by port, 455 imager, 100 FAU),
+`derotate_verify_timeout`, `pwi`
 (`host`, `port`, `timeout`, `connect_timeout`), `allow_hardware`, `listen`,
 `focuser`, `rotator`, `rotator_status_port`, `ports`, `m3_timeout`,
 `m3_resend_after`, `m3_retries`, `max_offset`, `guide_rate`,

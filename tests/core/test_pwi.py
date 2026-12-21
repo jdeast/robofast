@@ -540,7 +540,9 @@ async def test_regression_20261129_limit_stop_logs_its_read_history(make, caplog
     assert all(" dt  -" in r and " pwi  -" in r for r in rows[:-1])
     assert " v +" in rows[-1] and " v1 +" in rows[-1]
     alt_new = float(rows[-1].split(" alt ")[1].split()[0])
-    assert alt_new > 79.23 + 1.0
+    # Past goto + goto_margin; the log rounds to 3 decimals, so a stop read
+    # just past it (80.2301) logs as 80.230 (failed once as ">").
+    assert alt_new >= 79.23 + 1.0
     traces = [m for lv, m in msgs if m.startswith("slew trace: ")]
     if not trace:
         assert not traces

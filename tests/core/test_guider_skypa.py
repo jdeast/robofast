@@ -161,7 +161,7 @@ def test_the_guider_focuses_with_its_own_camera(monkeypatch, tmp_path):
     seen = {}
 
     class AF:
-        def __init__(self, tel, cfg, focuser, *, exposer, store, key, event):
+        def __init__(self, tel, cfg, focuser, *, exposer, store, key, event, **kw):
             seen.update(tel=tel, exptime=cfg.exptime, key=key, focuser=focuser.dev.where)
             self.exposer = exposer
 

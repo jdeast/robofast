@@ -43,6 +43,10 @@ and optionally:
   through, selected before the slew (needs ``port_action``; without it the
   M3 stays where it is for spectra; robofast.sequencer, "Filters and M3
   ports").
+* per telescope, ``fau_focus_model``: the FAU focus prediction's model
+  (a :class:`~robofast.autofocus.FocusModel` ``terms``/``reference``;
+  docs/autofocus.md, "Predicted FAU focus"); without it the prediction is
+  the last accepted FAU measurement.
 * per telescope, ``calstage``: the TRES front end's calibration stage (an
   Alpaca FilterWheel whose ``Names`` are its positions,
   ``docs/tres_frontend.md``); an observation's ``calstage`` is selected by
@@ -247,6 +251,7 @@ TELESCOPE_KEYS = {
     "focuser",
     "rotator",
     "autofocus",
+    "fau_focus_model",
     "guider",
     "pointing",
     "pa_calibration",
@@ -328,6 +333,14 @@ def build_units(
                 autofocus = AutofocusSetup.from_dict(entry["autofocus"], base)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"telescope {name!r}: {exc}") from exc
+        fau_focus_model = None
+        if entry.get("fau_focus_model") is not None:
+            from robofast.autofocus import FocusModel
+
+            try:
+                fau_focus_model = FocusModel.from_dict(entry["fau_focus_model"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"telescope {name!r}: fau_focus_model: {exc}") from exc
         pointing = None
         if entry.get("pointing") is not None:
             from robofast.pointmodel import PointingCorrector
@@ -401,6 +414,7 @@ def build_units(
                 focuser=owners.get("focuser") if autofocus is not None else None,
                 autofocus=autofocus,
                 guider=guider,
+                fau_focus_model=fau_focus_model,
                 pointing=pointing,
                 rotator=owners.get("rotator") if pa_cal is not None else None,
                 pa_calibration=pa_cal,

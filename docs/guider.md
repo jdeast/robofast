@@ -483,6 +483,16 @@ defocused, its sweep points are too faint to measure. MINERVA uses 11.4,
 the 2% pickoff's limit at 15 s (n20261213: HIP103393, V 11.9, "0 usable
 points of 9" on both telescopes two nights running, ~450 s each).
 
+The measurement can be predicted instead (`fau_autofocus_policy`,
+default `"always"`: measure, and only log the would-be decision as
+`fau_autofocus_shadow` and `fau_autofocus_shadow_result`; `"predict"`:
+skip it when nothing forces one, the focuser moved to the prediction plus
+the fiber focus offset by `POST /focus_predicted`). The sequencer reads
+the focuser through `GET /focuser` and sends the focus-model values with
+each `POST /autofocus` (`values`). `docs/autofocus.md`, "Predicted FAU
+focus"; the guide star-size drift monitor (`focus_drift_suspected`) is
+described there too.
+
 On T4's FAU (2026-12-11, HR 179, 2 s exposures, started 900 steps out):
 calibrate (17 points) 24397 +- 38 in 279 s; vcurve 24436 +- 153 in 75 s
 (3 exposures); donut 24273 +- 287 in 62 s (2 exposures).

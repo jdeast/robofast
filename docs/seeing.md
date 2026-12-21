@@ -98,6 +98,7 @@ seeing:
 ```python
 from robofast.seeing import SEEING_SOURCES, Seeing
 
+
 class Dimm:
     name = "mysite.dimm"
 
@@ -106,8 +107,9 @@ class Dimm:
         self.clock = clock
 
     def current(self, now):
-        value, age = read_my_dimm(self.url)   # arcsec, seconds
+        value, age = read_my_dimm(self.url)  # arcsec, seconds
         return None if age > 600 else Seeing(value, self.name, samples=1, age=age)
+
 
 def register():
     SEEING_SOURCES.register("mysite.dimm", Dimm)

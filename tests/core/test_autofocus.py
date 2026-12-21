@@ -444,6 +444,31 @@ def test_missing_model_values_count_as_reference():
     assert FocusModel().predict({}) is None
 
 
+async def test_the_values_used_are_recorded_with_the_result_and_the_anchor(calibrated):
+    """The FAU history had ``model_values: {}`` (the guider's runs got no
+    values): every result now records the values, the prediction and the
+    terms used, and the store keeps the anchor's values (docs/autofocus.md)."""
+    model = FocusModel(terms={"sin:{tel}.tel.alt": 600.0}, reference={"sin:{tel}.tel.alt": 0.8})
+    vals = {"sin:{tel}.tel.alt": 60.0, "{tel}.ota.m1_temp": 9.5}
+    store = FocusStore()
+    store.data["calibrations"] = calibrated.data["calibrations"]
+    rig = Rig(scene(2.0, seed=18), position=TRUE_FOCUS)
+    res = await rig.autofocus(store=store, model=model, values=lambda: vals).run(
+        "vcurve", start=TRUE_FOCUS
+    )
+    assert res.success
+    [h] = store.data["history"]
+    assert h["model_values"] == vals
+    assert h["details"]["model"]["missing"] == ["sin:{tel}.tel.alt"]  # no anchor yet
+    anchor, avals = store.model_anchor(FocusStore.key("t1"))
+    assert anchor == pytest.approx(res.focus)
+    assert avals["{tel}.ota.m1_temp"] == 9.5
+    assert avals["sin:{tel}.tel.alt"] == pytest.approx(math.sin(math.radians(60.0)))
+    # The next run predicts from the anchor and its values.
+    af2 = rig.autofocus(store=store, model=model, values=lambda: vals)
+    assert af2.model.predict(vals) == pytest.approx(res.focus)
+
+
 # -- binning, region, registry -----------------------------------------------------------
 
 

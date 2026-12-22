@@ -1501,8 +1501,8 @@ class Autofocus:
             async with asyncio.timeout(cfg.move_timeout):
                 t0, started, last = time.monotonic(), False, None
                 while True:
-                    moving = bool(await self.focuser.get("IsMoving"))
-                    pos = float(await self.focuser.get("Position"))
+                    moving = bool(await self._poll("IsMoving"))
+                    pos = float(await self._poll("Position"))
                     started = started or moving or pos != before
                     if not moving:
                         if abs(pos - target) <= cfg.position_tolerance:
@@ -1523,10 +1523,36 @@ class Autofocus:
             raise FocuserError(
                 f"{self.telescope}: focuser still moving after {cfg.move_timeout} s (to {target})"
             ) from None
-        pos = float(await self.focuser.get("Position"))
+        pos = float(await self._poll("Position"))
         if abs(pos - target) > cfg.position_tolerance:
             raise FocuserError(f"{self.telescope}: focuser at {pos:g}, commanded {target}")
         self._approached = None
+
+    #: Reads in a row that may fail while a move is polled before it is a
+    #: focuser fault (n20261221: one PWI2 ReadTimeout on IsMoving killed T2's
+    #: and T4's autofocus runs).
+    POLL_READ_TRIES = 3
+
+    async def _poll(self, member: str) -> Any:
+        """A focuser read during a move: retry a failed read (a transient
+        PWI2 timeout) up to :attr:`POLL_READ_TRIES` times in all."""
+        for attempt in range(1, self.POLL_READ_TRIES + 1):
+            try:
+                return await self.focuser.get(member)
+            except DeviceError as exc:
+                if attempt == self.POLL_READ_TRIES:
+                    raise FocuserError(
+                        f"{self.telescope}: focuser {member} unreadable ({attempt} tries): {exc}"
+                    ) from exc
+                log.warning(
+                    "%s: focuser %s read failed (try %d): %s; retrying",
+                    self.telescope,
+                    member,
+                    attempt,
+                    exc,
+                )
+                await asyncio.sleep(self.config.poll_interval)
+        raise AssertionError("unreachable")
 
     # -- the camera --------------------------------------------------------------------
 

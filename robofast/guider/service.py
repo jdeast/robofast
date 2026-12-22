@@ -192,6 +192,7 @@ from robofast.guider.sim import (
 from robofast.guider.tiptilt import (
     MountOffset,
 )
+from robofast.owner import DeviceError
 from robofast.registry import ValueRegistry
 
 log = logging.getLogger(__name__)
@@ -1103,10 +1104,16 @@ class GuiderService:
             return exc.status, {"error": str(exc)}
         except HardwareNotAllowed as exc:
             return 409, {"error": str(exc)}
-        except (GuiderError, TipTiltError, TimeoutError) as exc:
+        except (GuiderError, TipTiltError, TimeoutError, DeviceError) as exc:
+            # DeviceError: a device under the request failed (n20261221: a
+            # PWI2 ReadTimeout inside /autofocus escaped and dropped the
+            # connection; the sequencer saw RemoteProtocolError).
             return 503, {"error": f"{type(exc).__name__}: {exc}"}
         except (ValueError, TypeError, KeyError) as exc:
             return 400, {"error": f"bad request: {exc!r}"}
+        except Exception as exc:  # noqa: BLE001 - answer, never drop the connection
+            log.exception("%s %s failed", method, target)
+            return 500, {"error": f"{type(exc).__name__}: {exc}"}
 
     async def autofocus(self, args: dict[str, Any]) -> dict[str, Any]:
         """One autofocus run with this camera (config ``autofocus``):

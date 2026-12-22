@@ -343,3 +343,35 @@ async def test_the_sequencer_raises_the_guiders_forwarded_alarm(make_rig):
     assert unit.alarms == ["guider t1: offset_high: star 2.10 arcsec from the setpoint"]
     [ev] = rig.timeline.events("alarm")
     assert ev.detail["telescope"] == "t1"
+
+
+async def test_regression_20261221_a_device_error_in_autofocus_is_answered(tmp_path):
+    """n20261221: a PWI2 ReadTimeout (DriverException) inside POST /autofocus
+    escaped the handler; the service dropped the connection ("Unhandled
+    exception in client_connected_cb") and the sequencer saw
+    RemoteProtocolError. It must answer 503 with the error and keep serving
+    on the same connection; any other exception answers 500."""
+    from robofast.alpaca_client import DriverException
+
+    svc = await GuiderService(_service_config(tmp_path)).start()
+    svc.config.autofocus = {"stub": True}  # past the 409 "no autofocus config"
+    raised: list[BaseException] = [
+        DriverException("focuser/0 GET IsMoving: PWI 127.0.0.1:7102: ReadTimeout", 0x502),
+        RuntimeError("unexpected"),
+    ]
+
+    async def boom(args):
+        raise raised.pop(0)
+
+    svc.autofocus = boom  # type: ignore[method-assign]
+    try:
+        async with httpx.AsyncClient(base_url=svc.url, trust_env=False, timeout=10) as http:
+            r = await http.post("/autofocus", json={})
+            assert r.status_code == 503, r.text
+            assert "ReadTimeout" in r.json()["error"]
+            r = await http.post("/autofocus", json={})
+            assert r.status_code == 500, r.text
+            assert "unexpected" in r.json()["error"]
+            assert (await http.get("/status")).status_code == 200
+    finally:
+        await svc.stop()

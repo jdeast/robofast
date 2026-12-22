@@ -6,10 +6,10 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
-from pathlib import Path
 
 from robofast.guider.base import (
     ROI,

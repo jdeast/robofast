@@ -1111,7 +1111,7 @@ class GuiderService:
             return 503, {"error": f"{type(exc).__name__}: {exc}"}
         except (ValueError, TypeError, KeyError) as exc:
             return 400, {"error": f"bad request: {exc!r}"}
-        except Exception as exc:  # noqa: BLE001 - answer, never drop the connection
+        except Exception as exc:  # answer; never drop the connection
             log.exception("%s %s failed", method, target)
             return 500, {"error": f"{type(exc).__name__}: {exc}"}
 

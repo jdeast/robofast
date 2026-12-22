@@ -9,6 +9,7 @@ import math
 
 import numpy as np
 import pytest
+from pathlib import Path
 
 from robofast.guider.base import (
     ROI,
@@ -65,6 +66,8 @@ from robofast.sites.minerva.guider_calibration import from_sx_legacy
 from robofast.testing.alpaca_server import FakeAlpacaServer
 from robofast.testing.fakes import FakeCamera
 from robofast.testing.tunnel import FakeTunnel
+
+ROOT = Path(__file__).parents[2]
 
 ROI32 = ROI(100, 200, 32, 32)
 
@@ -233,6 +236,36 @@ def test_sinusoid_rejection_falls_with_frequency():
     slow, fast = rejection(1.0), rejection(20.0)
     assert slow < 0.1  # 1 Hz at 200 Hz frames: strongly rejected
     assert slow < fast
+
+
+def _late_loop_noise_gain(gains: Gains, n: int = 20000, seed: int = 1) -> float:
+    """rms of the guide error / rms of white centroid jitter, for a loop whose
+    correction lands one frame late (the MINERVA FAU loop: the move is still
+    settling when the next frame is exposed)."""
+    rng = np.random.default_rng(seed)
+    c = Controller(gains)
+    c.set_target(0.0, 0.0)
+    act = np.zeros(2)
+    pending = np.zeros(2)
+    errs = np.empty((n, 2))
+    for k in range(n):
+        star = rng.normal(size=2) + act
+        errs[k] = star
+        act = act + pending
+        pending = c.update(star, 1.0)
+    return float(errs[200:].std() / 1.0)
+
+
+def test_minerva_guide_gains_do_not_ring_with_a_late_correction():
+    """n20261218-21: kp 0.5 with ki 0.1 and i_max 5 (legacy's KI copied
+    without its Imax 0.3 clamp) rang with an 8-9 frame period and amplified
+    the centroid noise ~1.5x. The example gains must stay near 1x."""
+    old = _late_loop_noise_gain(Gains(kp=0.5, ki=0.1, i_max=5.0))
+    assert old > 1.4
+    for name in ("guider_t1.example.json", "guider_t2.example.json"):
+        cfg = json.loads((ROOT / "sites/minerva" / name).read_text())
+        g = Gains.from_dict(cfg["guide"]["gains"])
+        assert _late_loop_noise_gain(g) < 1.2, name
 
 
 def test_changing_the_setpoint_keeps_the_integrator():

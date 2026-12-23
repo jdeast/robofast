@@ -6,9 +6,11 @@ reading *taken* after the hold ended and acted on in the enclosure pass that
 reading wakes (so an open never goes out on a verdict older than a weather
 change; it waits for the next poll), and (b) a live
 sequencer holds an unexpired, unrevoked :class:`OpenLease`. Anything else
--- unsafe weather, a weather reading that errors or times out, weather data
-older than ``stale_after``, no successful read for ``stale_after``, a lease
-that was not renewed, or no lease at all -- means "close". The supervisor
+-- unsafe weather, weather data older than ``stale_after``, no successful
+read for ``stale_after`` (a weather read that errors or times out closes
+only then: JDE 2026-12-19, roof wear), a lease that was not renewed, or no
+lease at all -- means "close". An unsafe verdict closes even when the data's
+age cannot be read. The supervisor
 never asks anyone before closing; it revokes the lease (which tells the
 sequencer to stop and clean up) and closes in the same step.
 
@@ -705,6 +707,9 @@ class SafetySupervisor:
         #: When an unreadable shutter, last read CLOSED, was last re-closed
         #: (monotonic; ``unreadable_reclose_interval``).
         self._unreadable_reclose_at: float | None = None
+        #: OpenShutter was sent and no shutter read has succeeded since, so
+        #: the last good read (CLOSED) says nothing about the roof now.
+        self._open_sent_since_read = False
         #: The first read of a not-CLOSED shutter while closing was wanted
         #: (``close_stuck_critical``); its critical text once that has lasted.
         self._close_wanted_since: float | None = None
@@ -1380,7 +1385,9 @@ class SafetySupervisor:
         try:
             is_safe = await self._sm.get("IsSafe", timeout=to)
             age = None
-            if self._oc is not None:
+            # An unsafe verdict stands without the data's age: a failed age
+            # read must not discard it.
+            if is_safe is True and self._oc is not None:
                 age = await self._oc.call("TimeSinceLastUpdate", "", timeout=to)
         except DeviceError as exc:
             return False, f"weather read failed: {exc}", False
@@ -1462,6 +1469,7 @@ class SafetySupervisor:
             self._alarm(f"cannot read shutter: {exc}")
             return None
         self.shutter = int(status)
+        self._open_sent_since_read = False
         return self.shutter
 
     #: An alarm among the last few is not raised again within this many
@@ -1918,7 +1926,12 @@ class SafetySupervisor:
         status = await self._shutter_status()
         now = time.monotonic()
         every = cfg.unreadable_reclose_interval
-        if status is None and every and self.shutter == Shutter.CLOSED:
+        if (
+            status is None
+            and every
+            and self.shutter == Shutter.CLOSED
+            and not self._open_sent_since_read
+        ):
             # Unknown counts as not closed, so it is closed again; but the
             # last good read was CLOSED and nothing is opening it, so not on
             # every pass: once per interval (a not-CLOSED read acts at once).
@@ -2217,6 +2230,7 @@ class SafetySupervisor:
         # (a lease grant's, a poll's) the weather may have changed since it.
         if not self._fresh_reading:
             return
+        self._open_sent_since_read = True
         try:
             await self._dome.call("OpenShutter", timeout=cfg.dome_timeout)
         except DeviceError as exc:

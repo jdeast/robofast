@@ -390,7 +390,7 @@ jobs:
   test:
     name: test
     if: always()
-    needs: [pytest, alpaca-sim, conformu, conformu-pwi, conformu-kiwispec-aux, conformu-no-enclosure, e2e, lint, install]
+    needs: [pytest, alpaca-sim, conformu, conformu-pwi, conformu-kiwispec-aux, conformu-no-enclosure, e2e, fault-nights, lint, install]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any required job did not succeed
@@ -402,6 +402,7 @@ jobs:
           echo "conformu-kiwispec-aux: ${{ needs.conformu-kiwispec-aux.result }}"
           echo "conformu-no-enclosure: ${{ needs.conformu-no-enclosure.result }}"
           echo "e2e:        ${{ needs.e2e.result }}"
+          echo "fault-nights: ${{ needs.fault-nights.result }}"
           echo "lint:       ${{ needs.lint.result }}"
           echo "install:    ${{ needs.install.result }}"
           test "${{ needs.pytest.result }}" = "success"
@@ -411,5 +412,6 @@ jobs:
           test "${{ needs.conformu-kiwispec-aux.result }}" = "success"
           test "${{ needs.conformu-no-enclosure.result }}" = "success"
           test "${{ needs.e2e.result }}" = "success"
+          test "${{ needs.fault-nights.result }}" = "success"
           test "${{ needs.lint.result }}" = "success"
           test "${{ needs.install.result }}" = "success"

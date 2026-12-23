@@ -543,3 +543,40 @@ async def test_a_focuser_that_never_starts_fails_after_the_grace(calibrated):
     af = rig.autofocus(config(move_start_grace=0.5), store=calibrated)
     with pytest.raises(FocuserError, match="commanded"):
         await af.move(TRUE_FOCUS + 500)
+
+
+def _flaky(rig: Rig, member: str, failures: int) -> list[int]:
+    """Make the first ``failures`` reads of ``member`` raise a PWI2-style
+    DriverException (0x502 ReadTimeout); returns the failure count so far."""
+    from robofast.alpaca_client import DriverException
+
+    real = rig.focuser.get
+    seen = [0]
+
+    async def get(m, **kw):
+        if m == member and seen[0] < failures:
+            seen[0] += 1
+            raise DriverException(f"focuser/0 GET {m}: PWI 127.0.0.1:7102: ReadTimeout", 0x502)
+        return await real(m, **kw)
+
+    rig.focuser.get = get  # type: ignore[method-assign]
+    return seen
+
+
+async def test_regression_20261221_one_focuser_read_timeout_does_not_kill_a_move(calibrated):
+    # n20261221 (T2 19:45 MST, T4 03:38 MST): one PWI2 ReadTimeout on the
+    # IsMoving poll escaped the move and ended the autofocus run.
+    rig = Rig(scene(2.0), position=TRUE_FOCUS, speed=2000.0)
+    seen = _flaky(rig, "IsMoving", 1)
+    af = rig.autofocus(store=calibrated)
+    await af.move(TRUE_FOCUS + 500)
+    assert seen[0] == 1
+    assert rig.focuser.Position == TRUE_FOCUS + 500
+
+
+async def test_a_focuser_that_stays_unreadable_is_a_focuser_error(calibrated):
+    rig = Rig(scene(2.0), position=TRUE_FOCUS, speed=2000.0)
+    _flaky(rig, "IsMoving", 100)
+    af = rig.autofocus(store=calibrated)
+    with pytest.raises(FocuserError, match="IsMoving unreadable"):
+        await af.move(TRUE_FOCUS + 500)

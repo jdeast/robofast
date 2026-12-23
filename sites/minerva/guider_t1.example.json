@@ -37,7 +37,7 @@
     "target": [949.3, 618.8],
     "fiber_radius": 3.0,
     "centroider": {"kind": "com"},
-    "gains": {"kp": 0.5, "ki": 0.1, "deadband": 0.0},
+    "gains": {"kp": 0.3, "ki": 0.0, "deadband": 0.0},
     "capture_radius": 8,
     "plate_scale": 0.265
   },

@@ -599,7 +599,15 @@ async def test_regression_20261129_a_watch_error_is_logged_and_the_watch_carries
         sim.model.goto_altaz(5.0, 90.0)
     await until(lambda: _async(mount.watch_stops >= 1), timeout=8, what="watch stop")
     await until(lambda: _async(not sim.model.state()["slewing"]), timeout=3, what="stopped")
-    assert 26.0 < sim.model.state()["alt"] < 28.6
+    # The watch (not the slew's own end at 5 deg) stopped it, after the
+    # error: a LIMIT stop is logged after the injected fault. Not the stop
+    # band of test_limit_watch_stops_a_mount_going_low: a read 0.6 s late
+    # at 15 deg/s ended at 17.9 deg (12-23, a nice'd -n 2 run beside a
+    # night's sequencers).
+    msgs = [r.getMessage() for r in caplog.records]
+    fault = next(i for i, m in enumerate(msgs) if m.startswith("limit watch: unexpected"))
+    assert any(m.startswith("LIMIT: altitude") for m in msgs[fault + 1 :])
+    assert sim.model.state()["alt"] > 10.0
     tel = await device(server)
     st = json.loads(await tel.call("Action", "Status", "", timeout=T))
     assert st["watch_state"] == "running" and st["watch_error"] is None

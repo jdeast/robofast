@@ -95,13 +95,25 @@ fails the rung at once, so ``home`` comes next), and no ``clock_error``
 ``reconnect`` cannot fix it, the ``restart`` rung's PWI restart does). Every rung is bounded
 (``step_timeout``; ``home``: ``home_timeout``) and alarmed (the sequencer's
 :meth:`alarm`). A rung that
-worked is remembered: if the same device fails again within
-``escalate_window`` the ladder starts one rung higher (that rung did not
-hold), but never past the top rung: a repeat fault after the top rung
-worked, or after a climb that failed, runs the top rung again. The ladder
-is **exhausted** only when a rung ran in this climb and every rung from
-there up failed or was refused by its guards (the power-cycle guards are
-the brake on a device that keeps failing). A quiet ``escalate_window`` resets it. What an
+worked has only **provisionally** fixed the device: it reported itself
+working, it has not yet proven it (JDE 2026-12-26; MINERVA T4 n20261224/25:
+``reconnect`` read a healthy status, the slew fault came back, and the
+restart rung never ran). The device proves itself by completing its next
+science step (the sequencer calls :meth:`RecoveryLadder.proven`: a slew to a
+science target for the telescope, an observation that ended well for
+every device); only that resets its ladder. Until then a repeat fault starts
+one rung above the last that worked, and once every rung has run since the
+device last proved itself, a repeat fault exhausts the ladder at once (its
+:attr:`RecoveryResult.tried` is the climb since then): escalate. The
+ladder is also **exhausted** when every rung from where this climb started
+failed or was refused by its guards (the power-cycle guards are the brake
+on a device that keeps failing). Two exceptions keep the time-based rule
+(a quiet ``escalate_window`` resets the ladder; a repeat after the top
+rung runs the top rung again): the guider (clouds look like a guider that
+stops guiding, and nothing proves it under them; fault nights, I16) and a
+climb asked for with ``again=True`` (the sequencer's rechecks of a
+telescope already escalated: sitting out, or unparked while waiting for a
+lease). What an
 exhausted ladder means for the telescope is the sequencer's
 (docs/recovery.md, "When recovery fails").
 
@@ -406,9 +418,15 @@ class RecoveryResult:
     #: The rungs tried and how each went.
     tried: list[tuple[str, str]]
     recovered: bool
-    #: A rung ran in this climb and every rung from there up failed: escalate
-    #: (the telescope then sits out: robofast/sequencer.py).
+    #: Every rung from where this climb started failed, or every rung has
+    #: run since the device last proved itself: escalate (the telescope then
+    #: sits out: robofast/sequencer.py).
     exhausted: bool
+    #: Exhausted because the device failed again before proving itself
+    #: after every rung (module doc): a device that answers but does not
+    #: work, so (as the same error three times) only a retry or a readmit
+    #: lets the telescope back in.
+    unproven: bool = False
 
 
 class PDUSwitch:
@@ -514,6 +532,9 @@ class RecoveryLadder:
         #: Per device: did the current powercycle attempt's PDU cycle happen.
         self._cycled: dict[str, bool] = {}
         self.history: list[RecoveryResult] = []
+        #: Per device: the rungs tried since it last proved itself (module
+        #: doc), for the escalation when a repeat fault finds none left.
+        self.climb: dict[str, list[tuple[str, str]]] = {}
         #: Devices whose ladder the config skips on purpose (a ``_``-prefixed
         #: entry named after the device, e.g. ``_camera_skipped_dead_cooler``)
         #: -> that entry's key: reported as skipped, not as missing.
@@ -558,10 +579,24 @@ class RecoveryLadder:
         return self.policies[kind].escalation
 
     def reset(self, kind: str) -> None:
-        """Start ``kind``'s ladder from its first rung again (after an
-        escalation brought it back)."""
+        """Start ``kind``'s ladder from its first rung again."""
         self.level.pop(kind, None)
         self.last_failure.pop(kind, None)
+        self.climb.pop(kind, None)
+
+    def proven(self, kind: str | None = None) -> list[str]:
+        """``kind`` (None: every device) completed a science step: whatever
+        rung last brought it back held (module doc), so its ladder starts
+        from the first rung again. Returns the devices whose ladder was
+        reset (those with a climb pending)."""
+        kinds = list(self.policies) if kind is None else [kind]
+        done = [k for k in kinds if self.level.get(k, 0) > 0]
+        for k in done:
+            tried = self.climb.get(k, [])
+            self.reset(k)
+            self.event("recovery_proven", device=k, tried=[f"{r}: {o}" for r, o in tried])
+            log.info("%s %s: proven by a science step; ladder reset", self.telescope, k)
+        return done
 
     def restore_cycles(self, kind: str, ages: list[float]) -> None:
         """Tonight's earlier power cycles of ``kind``, ``ages`` s ago (an
@@ -628,6 +663,7 @@ class RecoveryLadder:
         mount: MountAccess | None = None,
         check: Callable[[], Awaitable[Any]] | None = None,
         check_time: float = 0.0,
+        again: bool = False,
     ) -> RecoveryResult:
         """Climb ``kind``'s ladder (module doc). ``reconnect()`` drops its
         client (it may return an awaitable: the guider's asks its service);
@@ -639,23 +675,38 @@ class RecoveryLadder:
         with ``requires_pwi_stop``. ``check()``, if given, runs after each
         rung's verify and must pass too (a camera's cooling fault: the CCD
         back at its setpoint, robofast/cooling.py), bounded by a further
-        ``check_time`` s."""
+        ``check_time`` s. ``again``: a recheck of a device already
+        escalated (module doc): past the top rung it runs the top rung
+        again instead of escalating once more."""
         pol = self.policies[kind]
         now = self.clock()
-        if now - self.last_failure.get(kind, -1e18) > pol.escalate_window:
+        timed = again or kind == "guider"
+        if timed and now - self.last_failure.get(kind, -1e18) > pol.escalate_window:
             self.level[kind] = 0
+            self.climb.pop(kind, None)
         self.last_failure[kind] = now
-        # A repeat fault within escalate_window starts one rung above the
-        # last that worked (it did not hold), but never past the top rung: a
-        # repeat fault after the top rung worked (or after a climb that
-        # failed) runs the top rung again, its own guards (min_interval,
-        # max_powercycles, max_failed_powercycles) the brake. So the ladder
-        # is exhausted only by a rung that ran in this climb (MINERVA T4
-        # 2026-12-18, the guiders 2026-12-17: a fault soon after a power
-        # cycle that worked was "exhausted" with no rung tried).
-        start = min(self.level.get(kind, 0), len(pol.steps) - 1)
-        tried: list[tuple[str, str]] = []
         who = f"{self.telescope} {kind}"
+        level = self.level.get(kind, 0)
+        if level >= len(pol.steps) and not timed:
+            # Every rung has run since the device last proved itself, and it
+            # failed again: none held (module doc; JDE 2026-12-26).
+            tried = list(self.climb.get(kind, []))
+            res = RecoveryResult(kind, tried, False, True, unproven=True)
+            self.history.append(res)
+            self.event("recovery_unproven", device=kind, tried=[f"{r}: {o}" for r, o in tried])
+            self.alarm(
+                f"{who}: failed again before proving itself after every rung "
+                f"({', '.join(pol.steps)}): escalating"
+            )
+            return res
+        # The guider and a recheck (``timed``): never past the top rung, a
+        # repeat after the top rung worked runs it again, its own guards
+        # (min_interval, max_powercycles, max_failed_powercycles) the brake
+        # (MINERVA T4 2026-12-18, the guiders 2026-12-17: a fault soon after
+        # a power cycle that worked was "exhausted" with no rung tried).
+        start = min(level, len(pol.steps) - 1)
+        tried: list[tuple[str, str]] = []
+        climb = self.climb.setdefault(kind, [])
         for i in range(start, len(pol.steps)):
             rung = pol.steps[i]
             self.level[kind] = i + 1
@@ -682,6 +733,7 @@ class RecoveryLadder:
             except Skipped as exc:
                 why = str(exc)
                 tried.append((rung, f"skipped: {why}"))
+                climb.append(tried[-1])
                 log.warning("%s: recovery %s skipped: %s", who, rung, why)
                 self.event("recovery_step", device=kind, step=rung, ok=False, skipped=why[:200])
                 self.alarm(f"{who}: recovery {rung} unavailable: {why[:120]}")
@@ -689,10 +741,12 @@ class RecoveryLadder:
             except Exception as exc:
                 why = str(exc) or type(exc).__name__
                 tried.append((rung, f"failed: {why}"))
+                climb.append(tried[-1])
                 self.event("recovery_step", device=kind, step=rung, ok=False, error=why[:200])
                 self.alarm(f"{who}: recovery {rung} failed: {why[:120]}")
                 continue
             tried.append((rung, "ok"))
+            climb.append(tried[-1])
             self.event("recovery_step", device=kind, step=rung, ok=True)
             self.alarm(f"{who}: recovered by {rung}")
             res = RecoveryResult(kind, tried, True, False)

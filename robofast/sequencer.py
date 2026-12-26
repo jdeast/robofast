@@ -67,8 +67,11 @@ in. docs/recovery.md, "When recovery fails", is the full rule; in short:
   **rejoins** (``rejoined``); fail: its ladder again, at most every
   ``sit_out_recheck`` s, within the ladder's guards.
 * The same error (:func:`~robofast.escalation.fault_signature`)
-  ``max_consecutive_errors`` times in a row (a guider error its ladder
-  recovered never makes the last: clouds): an incident (``repeat``),
+  ``max_consecutive_errors`` times in a row (an error its ladder recovered
+  never makes the last: that is provisional, and a repeat before a science
+  step proves the device climbs on; JDE 2026-12-26), or a ladder exhausted
+  by a device that failed again before proving itself after every rung
+  (robofast/recovery.py): an incident (``repeat``),
   the agent if allowed, a summary for a person; it sits out with
   ``readmit_required``: no automatic check, only the agent's retry
   (verified) or an operator's :meth:`Sequencer.readmit` (the console's
@@ -2726,6 +2729,9 @@ class Sequencer:
                 else:
                     self._report(unit, obs, "complete", taken)
                     unit.no_errors()
+                    # Every device did its part: proven (robofast/recovery.py).
+                    if unit.recovery is not None:
+                        unit.recovery.proven()
                 unit.last_unsupported = None
         finally:
             unit.idle = unit.exposing = False
@@ -3221,6 +3227,7 @@ class Sequencer:
                 probe=lambda member: tel.get(member),
                 others=others,
                 call=lambda member, *args: tel.call(member, *args),
+                again=True,
             )
         except GrantRevoked:
             return False
@@ -3541,7 +3548,7 @@ class Sequencer:
             state.extra_grants.extend(mine)
         try:
             return await self._recover_device(
-                scratch, unit, tel, cam, unit.sitting_out or "", kind=kind
+                scratch, unit, tel, cam, unit.sitting_out or "", kind=kind, again=True
             )
         except Exception as exc:  # a check must never end the sequencer
             log.exception("%s: %s: the %s ladder while sitting out", self.name, unit.name, kind)
@@ -3674,26 +3681,31 @@ class Sequencer:
             await self._camera_cooling_failed(state, unit, tel, cam, error)
             return
         result = await self._recover_device(state, unit, tel, cam, error)
-        # Counted whether or not the ladder brought the device back: a fault
-        # that a rung "fixes" without fixing comes back, and the third time
-        # in a row it escalates (JDE 2026-12-18). Except the guider's: clouds
-        # look like a guider that stops guiding, the guider ladder brings it
-        # back each time, and nobody can let a telescope back in from under
-        # clouds (fault nights, I16), so a guider error the ladder recovered
-        # never makes the third.
+        # The same error in a row is counted, and the third time it escalates
+        # (JDE 2026-12-18) -- unless the ladder brought the device back: that
+        # is only provisional, and a fault that comes back before the device
+        # proves itself climbs on to the next rung and escalates when none is
+        # left (robofast/recovery.py; JDE 2026-12-26: T4 n20261224/25, the
+        # third repeat escalated before the restart rung ran). The guider's
+        # ladder keeps its own time rule (clouds; fault nights, I16).
         same = self._count_error(unit, error)
-        if result is not None and result.recovered and result.device == "guider":
+        if result is not None and result.recovered:
             same = unit.same_errors = min(same, cfg.max_consecutive_errors - 1)
         repeat = same >= cfg.max_consecutive_errors
         if result is not None and result.exhausted:
             # The ladder's last step: escalate; the telescope sits out (module
-            # doc, "Sitting out").
+            # doc, "Sitting out"). Failed again before proving itself after
+            # every rung: it answers but does not work, so its own check
+            # would let it straight back in: as a repeat, only a retry or a
+            # readmit does.
+            repeat = repeat or result.unproven
+            how = "failed again before proving itself" if result.unproven else "exhausted"
             why = self._escalate(unit, result.device, error, result.tried, repeat=repeat)
             if why is None:
                 return  # an agent is at work: the telescope is out of the plan meanwhile
             self._sit_out(
                 unit,
-                f"recovery ladder exhausted ({result.device}); {why}",
+                f"recovery ladder {how} ({result.device}); {why}",
                 result.device,
                 readmit_required=repeat,
             )
@@ -3772,15 +3784,15 @@ class Sequencer:
         the agent's retry or an operator (its errors in a row start again);
         else its own check passed, and the same error again still counts
         towards ``max_consecutive_errors`` until an observation ends well."""
-        why, device = unit.sitting_out, unit.sit_out_device
+        why = unit.sitting_out
         unit.sitting_out = unit.sit_out_device = None
         unit.readmit_required = False
         unit.restored.pop("sitting_out", None)  # sitting out again is this run's
         if let_in:
             unit.no_errors()
         unit.retry_at = time.monotonic()
-        if unit.recovery is not None and device in unit.recovery.policies:
-            unit.recovery.reset(device)
+        # Its ladder is not reset: back in is not proven (robofast/recovery.py);
+        # failing again before a science step escalates again.
         self._event("rejoined", telescope=unit.name, how=how, was=why, level="warning")
         log.warning("%s: %s rejoins (%s); it sat out: %s", self.name, unit.name, how, why)
         self._night_changed(unit)
@@ -4013,9 +4025,11 @@ class Sequencer:
         error: str,
         *,
         kind: str | None = None,
+        again: bool = False,
     ) -> RecoveryResult | None:
         """Climb the failed device's recovery ladder, if it has one
-        (docs/recovery.md); ``kind``: that device's (else from ``error``).
+        (docs/recovery.md); ``kind``: that device's (else from ``error``);
+        ``again``: a recheck of a device already escalated (the ladder's).
         A cooling fault's rungs must also bring the CCD back to its
         setpoint (module doc)."""
         ladder = unit.recovery
@@ -4068,6 +4082,7 @@ class Sequencer:
                 mount=None if kind == "telescope" else mount,
                 check=check,
                 check_time=check_time,
+                again=again,
             )
         except GrantRevoked:
             return None  # fenced: the generation's cleanup takes over
@@ -4312,8 +4327,8 @@ class Sequencer:
         unit.escalation = None
         if why is None:
             inc.finish("recovered", "the device answered robofast's own check")
-            if unit.recovery is not None and inc.device in unit.recovery.policies:
-                unit.recovery.reset(inc.device)
+            # The ladder is not reset: the agent's fix is proven by the next
+            # science step, as a rung's is (robofast/recovery.py).
             if unit.sitting_out is not None:
                 self._rejoin(unit, f"escalation {inc.id}: the agent's retry, verified", let_in=True)
             else:
@@ -4659,6 +4674,10 @@ class Sequencer:
             self.config.slew_timeout,
             what=_member(tel, "Slewing"),
         )
+        # The mount slewed where it was sent: a science step, so a rung that
+        # brought it back held (robofast/recovery.py; JDE 2026-12-26).
+        if unit.recovery is not None:
+            unit.recovery.proven("telescope")
 
     async def _follow(
         self, state: _Generation, unit: TelescopeUnit, tel: Grant, obs: Observation, index: int
@@ -4775,6 +4794,10 @@ class Sequencer:
             finally:
                 unit.exposing = False
             taken.append(frame)
+            # A science frame read out: the camera proved itself (a rung that
+            # brought it back held: robofast/recovery.py; JDE 2026-12-26).
+            if unit.recovery is not None:
+                unit.recovery.proven("camera")
             self.frames.append(
                 {
                     "gen": gen,

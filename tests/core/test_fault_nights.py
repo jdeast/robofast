@@ -1024,6 +1024,85 @@ async def test_a_mount_drive_fault_mid_night(make_rig):
     assert m.enables[-1][1] is False
 
 
+async def test_regression_20261226_a_rung_that_did_not_hold_climbs_on_instead_of_escalating(
+    make_rig,
+):
+    """JDE 2026-12-26 (T4 n20261224/25): ``reconnect`` read a healthy mount,
+    so the ladder called it recovered; the fault came back, and the same
+    error counted to the 12-18 limit escalated before the PWI2 restart rung
+    ever ran. A rung that worked is only provisional until the device
+    completes a science step; until then a repeat climbs on.
+
+    Here T2's ladder is ``reconnect`` then ``restart`` and the limit is 2
+    (the T4 case one rung shorter): its slews stop finishing 2 h into the
+    night; reconnect "works" and changes nothing; the repeat runs the
+    restart (the cure), with no escalation, and T2's next slew proves it."""
+    plan = make(
+        [
+            group(
+                "a", telescopes=["t1"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+            group(
+                "b", telescopes=["t2"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+        ]
+    )  # fmt: skip
+    rig = make_rig(
+        safety={**SHIPPED_SAFETY, "park_before_close": True},
+        seq={**SHIPPED_SEQ, "max_consecutive_errors": 2},
+        command_timeout=5.0,
+        telescopes=2,
+        plan=plan,
+    )
+    rig.dome._travel = TRAVEL
+    for tel in rig.tels:
+        tel._slew_time, tel._park_time = 30.0, 40.0
+    t2tel, t2cam = rig.tels[1], rig.cams[1]
+    restarts: list[float] = []
+
+    async def hook(h: dict, timeout: float) -> str:
+        restarts.append(time.monotonic())
+        t2tel._slew_time, t2tel._park_time = 30.0, 40.0  # PWI2 restarted: the mount obeys again
+        t2tel.AbortSlew()
+        t2tel._parked, t2tel._park_until = False, 0.0  # the restart dropped the unfinished park
+        return "ok"
+
+    t2 = rig.sequencer.units["t2"]
+    t2.recovery = RecoveryLadder.from_config(
+        "t2",
+        {"telescope": {"steps": ["reconnect", "restart"], "restart": {"command": ["pwi"]}}},
+        hook=hook,
+    )
+    serve = asyncio.create_task(plan.serve())
+    await rig.start()
+    t0 = time.monotonic()
+    try:
+        await asyncio.sleep(2 * 3600.0)
+        assert rig.dome_open() and t2cam.exposures_started > 0
+        t2tel._slew_time = t2tel._park_time = 10.0**7  # the mount creeps: nothing finishes
+        t_fault, n2 = time.monotonic(), t2cam.exposures_started
+        await asyncio.sleep(t0 + 5 * 3600.0 - time.monotonic())
+    finally:
+        serve.cancel()
+    tl = rig.timeline
+    steps = [
+        (e.detail["step"], e.detail["ok"])
+        for e in tl.events("recovery_step", "seq")
+        if e.detail["telescope"] == "t2" and e.detail["device"] == "telescope"
+    ]
+    assert steps[:2] == [("reconnect", True), ("restart", True)], steps
+    assert len(restarts) == 1 and restarts[0] > t_fault, restarts
+    assert not tl.events("escalation_start", "seq") and not tl.events("sitting_out", "seq")
+    assert not t2.gave_up and t2.sitting_out is None
+    assert t2cam.exposures_started > n2, "T2: no exposure after the restart"
+    proven = [
+        e.detail for e in tl.events("recovery_proven", "seq") if e.detail["telescope"] == "t2"
+    ]
+    assert proven and proven[0]["tried"] == ["reconnect: ok", "restart: ok"], proven
+
+
 async def test_regression_20261224_a_slew_that_never_ends_climbs_the_telescope_ladder(make_rig):
     """n20261224 06:38 UTC (T4): the mount accepted a goto and crept at
     ~12"/s instead of slewing; ``Slewing`` stayed true, the slew wait timed

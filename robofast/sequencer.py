@@ -647,6 +647,14 @@ def _parsed_follow(
     return Orbit(**dict(orbit)), sky.Site(*site).location
 
 
+def _member(device: Any, member: str) -> str:
+    """``"<owner name>.<member>"`` for a timeout message, so the recovery
+    ladder can tell which device failed; just ``member`` when the device
+    has no named owner (never raise: this only labels an error)."""
+    name = getattr(getattr(device, "owner", None), "name", None)
+    return f"{name}.{member}" if name else member
+
+
 def _fault_text(error: str) -> str:
     """A cooling fault's own text from the sequencer's error text (its
     exception's repr): from "camera cooling fault" on."""
@@ -2796,7 +2804,9 @@ class Sequencer:
         try:
             if not await tel.get("AtPark"):
                 await tel.call("Park", timeout=cfg.park_timeout)
-                await self._wait_for(lambda: tel.get("AtPark"), bool, cfg.park_timeout)
+                await self._wait_for(
+                    lambda: tel.get("AtPark"), bool, cfg.park_timeout, what=_member(tel, "AtPark")
+                )
             out = await tel.call(
                 "Action",
                 "RotatorFindHome",
@@ -3108,7 +3118,9 @@ class Sequencer:
                 return True, False, None
             moved = True
             await tel.call("Park", timeout=cfg.park_timeout)
-            await self._wait_for(lambda: tel.get("AtPark"), bool, cfg.park_timeout)
+            await self._wait_for(
+                lambda: tel.get("AtPark"), bool, cfg.park_timeout, what=_member(tel, "AtPark")
+            )
             return True, True, None
         except (DeviceError, GrantRevoked, TimeoutError) as exc:
             return False, moved, repr(exc)[:300]
@@ -4342,14 +4354,29 @@ class Sequencer:
         )
 
     async def _wait_for(
-        self, probe: Callable[[], Awaitable[Any]], done: Callable[[Any], bool], timeout: float
+        self,
+        probe: Callable[[], Awaitable[Any]],
+        done: Callable[[Any], bool],
+        timeout: float,
+        *,
+        what: str,
     ) -> Any:
-        async with asyncio.timeout(timeout):
-            while True:
-                value = await probe()
-                if done(value):
-                    return value
-                await asyncio.sleep(self.config.poll_interval)
+        """Poll ``probe()`` until ``done(value)``; ``what``: the device member
+        waited on, as ``"<owner name>.<member>"`` (``"t4.telescope.Slewing"``).
+        On timeout the TimeoutError names it: the recovery ladder finds the
+        failed device in the error text (RecoveryLadder.device_for), and a bare
+        ``TimeoutError()`` names none, so no ladder ran and the third one
+        escalated with nothing tried (T4 n20261224, 06:43 UTC: a mount that
+        crept instead of slewing)."""
+        try:
+            async with asyncio.timeout(timeout):
+                while True:
+                    value = await probe()
+                    if done(value):
+                        return value
+                    await asyncio.sleep(self.config.poll_interval)
+        except TimeoutError as exc:
+            raise TimeoutError(f"{what}: not done within {timeout:g} s") from exc
 
     async def _observe(
         self,
@@ -4626,7 +4653,12 @@ class Sequencer:
             self._event("follow_rates_reset", gen=state.gen, telescope=unit.name, late=True)
         await self.slew_guard.check_slew(unit.name, ra, dec)
         await tel.call("SlewToCoordinatesAsync", ra, dec)
-        await self._wait_for(lambda: tel.get("Slewing"), lambda s: not s, self.config.slew_timeout)
+        await self._wait_for(
+            lambda: tel.get("Slewing"),
+            lambda s: not s,
+            self.config.slew_timeout,
+            what=_member(tel, "Slewing"),
+        )
 
     async def _follow(
         self, state: _Generation, unit: TelescopeUnit, tel: Grant, obs: Observation, index: int
@@ -4731,7 +4763,10 @@ class Sequencer:
                         ids=self._ids(unit.name),
                     )
                 await self._wait_for(
-                    lambda: image_ready(cam.get), bool, obs.exptime + cfg.readout_margin
+                    lambda: image_ready(cam.get),
+                    bool,
+                    obs.exptime + cfg.readout_margin,
+                    what=_member(cam, "ImageReady"),
                 )
                 frame: Any = i
                 if exposure is not None:
@@ -5052,7 +5087,10 @@ class Sequencer:
             await grant.call("SetSwitch", await sw.id(grant, "tracking"), True)
             settled = await sw.id(grant, "settled")
             await self._wait_for(
-                lambda: grant.call("GetSwitch", settled), bool, cfg.adc_settle_timeout
+                lambda: grant.call("GetSwitch", settled),
+                bool,
+                cfg.adc_settle_timeout,
+                what=_member(grant, "GetSwitch"),
             )
         except (DeviceError, TimeoutError) as exc:
             why = "not settled in time" if isinstance(exc, TimeoutError) else repr(exc)
@@ -5596,7 +5634,10 @@ class Sequencer:
                     ids=self._ids(unit.name),
                 )
             await self._wait_for(
-                lambda: image_ready(cam.get), bool, exptime + self.config.readout_margin
+                lambda: image_ready(cam.get),
+                bool,
+                exptime + self.config.readout_margin,
+                what=_member(cam, "ImageReady"),
             )
             if exposure is not None:
                 assert imaging is not None
@@ -5822,7 +5863,12 @@ class Sequencer:
         async def move(angle: float) -> None:
             assert rot is not None
             await rot.call("MoveMechanical", angle)
-            await self._wait_for(lambda: rot.get("IsMoving"), lambda m: not m, setup.move_timeout)
+            await self._wait_for(
+                lambda: rot.get("IsMoving"),
+                lambda m: not m,
+                setup.move_timeout,
+                what=_member(rot, "IsMoving"),
+            )
             if setup.settle:
                 await asyncio.sleep(setup.settle)
             self._event("rotator_moved", telescope=unit.name, mechanical=angle)
@@ -6165,7 +6211,10 @@ class Sequencer:
                         ids=self._ids(unit.name),
                     )
                 await self._wait_for(
-                    lambda: image_ready(cam.get), bool, exptime + cfg.readout_margin
+                    lambda: image_ready(cam.get),
+                    bool,
+                    exptime + cfg.readout_margin,
+                    what=_member(cam, "ImageReady"),
                 )
                 if exposure is not None:
                     assert imaging is not None
@@ -6323,7 +6372,12 @@ class Sequencer:
         if current != position:
             await fw.set("Position", position)
             # Position reads -1 while the wheel moves.
-            await self._wait_for(lambda: fw.get("Position"), lambda p: p == position, timeout)
+            await self._wait_for(
+                lambda: fw.get("Position"),
+                lambda p: p == position,
+                timeout,
+                what=_member(fw, "Position"),
+            )
         return position
 
     async def _select_calstage(self, state: _Generation, unit: TelescopeUnit, name: str) -> None:
@@ -7767,7 +7821,9 @@ class Sequencer:
         try:
             if not await tel.get("AtPark"):
                 await tel.call("Park", timeout=cfg.park_timeout)
-                await self._wait_for(lambda: tel.get("AtPark"), bool, cfg.park_timeout)
+                await self._wait_for(
+                    lambda: tel.get("AtPark"), bool, cfg.park_timeout, what=_member(tel, "AtPark")
+                )
             report.parked.append(name)
         except (DeviceError, TimeoutError) as exc:
             report.errors.append(f"{name}: telescope park: {exc!r}")

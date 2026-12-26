@@ -79,8 +79,9 @@ async def test_an_exhausted_ladder_sits_out_and_rejoins_at_the_next_observation(
 
 
 async def test_the_same_error_three_times_waits_for_a_readmit(make_rig, tmp_path):
-    """The same error max_consecutive_errors (3) times in a row, each one
-    "recovered" by the ladder: escalated (no agent: a person), out until let
+    """The same error again and again, each one "recovered" by the ladder
+    (reconnect, its only rung) but never proven by a science step (JDE
+    2026-12-26): the second is escalated (no agent: a person), out until let
     back in -- no automatic check, even with the device answering. The
     console's readmit (through the command box) lets it back in."""
     rig, cam, unit = camera_rig(make_rig, max_consecutive_errors=3, sit_out_min_gap=0.1)
@@ -100,7 +101,8 @@ async def test_the_same_error_three_times_waits_for_a_readmit(make_rig, tmp_path
     fails["on"] = True
     await wait_until(lambda: unit.readmit_required, timeout=30)
     [out] = rig.timeline.events("sitting_out")
-    assert out.detail["readmit_required"] and "3 times in a row" in out.detail["reason"]
+    assert out.detail["readmit_required"] and "before proving itself" in out.detail["reason"]
+    assert len(rig.timeline.events("recovery_start")) == 2
     [inc] = rig.timeline.events("incident")
     assert inc.detail["outcome"] == "dropped" and "until let back in" in inc.detail["summary"]
     fails["on"] = False
@@ -116,6 +118,51 @@ async def test_the_same_error_three_times_waits_for_a_readmit(make_rig, tmp_path
     await wait_until(lambda: cam.exposures_started > n, timeout=20)
     assert unit.sitting_out is None and not unit.readmit_required
     assert rig.timeline.events("readmit")[0].detail["operator"] == "jde"
+
+
+async def test_regression_20261226_the_same_error_climbs_on_instead_of_escalating(make_rig):
+    """JDE 2026-12-26 (T4 n20261224/25): the same error counted to the limit
+    escalated while the ladder still had a rung that would fix it. A rung
+    that worked is provisional until a science step proves it; a repeat
+    before then climbs on, and the count does not cut the ladder short.
+    Here the limit is 2 and the ladder reconnect, restart: reconnect "works"
+    and changes nothing, the same error comes back, and the restart (the
+    cure) runs: no escalation, and the next exposure proves it."""
+    rig, cam, unit = camera_rig(make_rig, max_consecutive_errors=2)
+    fails = {"on": False}
+    orig = cam.StartExposure
+
+    def start(*a, **kw):
+        if fails["on"]:
+            raise FakeDeviceError("readout lost")
+        return orig(*a, **kw)
+
+    cam.StartExposure = start
+
+    async def hook(h, timeout):
+        fails["on"] = False  # the vendor software restarted: it works again
+        return "ok"
+
+    unit.recovery = RecoveryLadder.from_config(
+        "t1",
+        {"camera": {"steps": ["reconnect", "restart"], "restart": {"command": ["x"]},
+                    "verify_timeout": 0.1}},
+        sleep=no_sleep,
+        hook=hook,
+    )  # fmt: skip
+    await rig.start()
+    await wait_until(lambda: cam.exposures_started >= 1, timeout=10)
+    fails["on"] = True
+    tl = rig.timeline
+    await wait_until(lambda: tl.events("recovery_proven") or tl.events("sitting_out"), timeout=30)
+    steps = [(e.detail["step"], e.detail["ok"]) for e in tl.events("recovery_step")]
+    assert steps == [("reconnect", True), ("restart", True)], steps
+    errors = [e.detail["error"] for e in tl.events("telescope_error")]
+    assert len(errors) == 2 and errors[0] == errors[1], errors
+    assert not tl.events("escalation_start") and not tl.events("sitting_out")
+    assert unit.sitting_out is None and not unit.readmit_required
+    [proven] = tl.events("recovery_proven")
+    assert proven.detail["device"] == "camera"
 
 
 async def test_after_three_the_agents_retry_lets_it_back_in(make_rig, tmp_path):

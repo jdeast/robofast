@@ -166,23 +166,38 @@ PWI restart the `restart` rung fails with "the mount is not homed" and
 `restart` (or a power cycle with `requires_pwi_stop`), which restarts PWI.
 With no such rung the ladder is exhausted and escalated. Every rung is
 bounded (`step_timeout` + `verify_timeout`) and raises an alarm (status
-snapshot, console, notifier) saying what was tried and how it went. A
-device that fails again within `escalate_window` (1 h) starts one rung
-above the last that worked (that rung did not hold), but never past the
-top rung: a repeat fault after a power cycle that worked, or after a climb
-that failed, goes to the power cycle again, and its guards (`min_interval`, `max_powercycles`,
-`max_failed_powercycles`) are the brake. The ladder is exhausted only when
-a rung ran in that climb and every rung from there up failed or was
-refused (MINERVA T4 2026-12-18 and the guiders 2026-12-17: a fault soon
-after a power cycle that worked used to be "exhausted" with no rung tried
-at all). An exhausted ladder is **escalated**
+snapshot, console, notifier) saying what was tried and how it went.
+
+**A rung that worked is provisional until the device proves itself**
+(JDE 2026-12-26; MINERVA T4 n20261224/25: `reconnect` read a healthy
+mount, the fault came back, and the same-error limit escalated before the
+PWI restart rung ever ran). A device reporting itself working is not
+proof; completing its next science step is: the telescope's slew to a
+target, the camera's science frame read out, or an observation that ends
+well (every device). Only that resets the ladder (event
+`recovery_proven`, with the rungs climbed). Until then a repeat fault,
+however much later, starts one rung above the last that worked; once
+every rung has run and the device fails again before proving itself, the
+ladder is exhausted at once (event `recovery_unproven`; the escalation
+lists the whole climb) and the telescope sits out until let back in
+(below), since it answers and its own check would let it straight back.
+The ladder is also exhausted when every rung from where a climb started
+failed or was refused. Two exceptions keep the time rule (a quiet
+`escalate_window`, 1 h, resets the ladder; past the top rung the top rung
+runs again, its guards `min_interval`, `max_powercycles` and
+`max_failed_powercycles` the brake; MINERVA T4 2026-12-18, the guiders
+2026-12-17): the **guider** (clouds look like a guider that stops guiding,
+and nothing proves it under them) and robofast's **rechecks** of a
+telescope already escalated (sitting out, or unparked while waiting for a
+lease). An exhausted ladder is **escalated**
 (below): an agent hook, if configured, may try to fix it, and a person is
 always told. A telescope that is not brought back **sits out** (below,
 "When recovery fails": `sitting_out`, reason "recovery ladder exhausted
 (...); escalation: ..."): the other telescopes observe on, and robofast
 checks it again at the next observation and lets it back in when the
-check passes. A recovered device gets another try; the same error three
-times in a row, recovered or not (except the guider's, below), escalates
+check passes. A recovered device gets another try (provisionally:
+above); the same error three times in a row escalates only when the
+ladder did not bring the device back, or the device has no ladder (below),
 and the telescope sits out until let back in.
 
 Power cycling is guarded: at most `max_powercycles` (1) a night per device
@@ -479,20 +494,24 @@ already) and the telescope sits on until the next check.
 blanked; e.g. "the mount froze", whatever its coordinates). An
 observation that ends well clears the count, and errors of different kinds
 only back off (`error_backoff`) one after another. The third error of the
-same kind in a row opens an incident (even with the ladder working each
-time, or with no ladder for that device) and escalates: the agent, if one
+same kind in a row opens an incident (when the ladder could not bring the
+device back, or there is no ladder for that device) and escalates: the agent, if one
 is configured and its limits allow, and always one summary for a person
 (the incident's `repeat` is true). The telescope then sits out **until let
 back in**, and there is no automatic check: this is a fault that a rung
 "fixes" without fixing (a mount that answers again after a power cycle and
 freezes again), and robofast's own check would let it straight back.
 
-The one exception is a **guider error that its ladder recovered**: it
-never makes the third. Clouds look like a guider that stops guiding
-("not guiding after 60 s"), the guider ladder brings it back each time,
-and nobody could let the telescope back in from under clouds (the fault
-nights' invariant I16: clouds never put a telescope out). A guider error
-the ladder could not recover counts as any other.
+An error that its ladder **recovered** never makes the third (JDE
+2026-12-26): a rung that worked is provisional, and a repeat before the
+device proves itself climbs on to the next rung and, with none left, is
+escalated as above (until let back in, too). The count would otherwise cut
+the ladder short (T4 n20261224/25). The guider's ladder keeps its time
+rule (clouds look like a guider that stops guiding, "not guiding after
+60 s", the guider ladder brings it back each time, and nobody could let
+the telescope back in from under clouds: the fault nights' invariant I16,
+clouds never put a telescope out). A guider error the ladder could not
+recover counts as any other.
 
 It is let back in by:
 

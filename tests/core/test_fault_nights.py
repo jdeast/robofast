@@ -1024,6 +1024,88 @@ async def test_a_mount_drive_fault_mid_night(make_rig):
     assert m.enables[-1][1] is False
 
 
+async def test_regression_20261224_a_slew_that_never_ends_climbs_the_telescope_ladder(make_rig):
+    """n20261224 06:38 UTC (T4): the mount accepted a goto and crept at
+    ~12"/s instead of slewing; ``Slewing`` stayed true, the slew wait timed
+    out, and the park in the cleanup timed out too. The wait raised a bare
+    ``TimeoutError()``: the ladder finds the failed device in the error text,
+    found none, and ran no rung; the third such error escalated with nothing
+    tried (also T4 12-18). A PWI2 restart (the escalation agent's) stopped it.
+
+    Here, at the shipped timings, T2's slews and parks stop finishing 2 h into
+    the night (T1 observes on). The slew wait's timeout names
+    ``t2.telescope.Slewing``, T2's telescope ladder runs its ``restart`` rung
+    (the hook stands for the PWI2 restart that cures it), and T2 observes on:
+    no escalation, no sitting out."""
+    plan = make(
+        [
+            group(
+                "a", telescopes=["t1"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+            group(
+                "b", telescopes=["t2"], exptime=300.0, count=3, cadence={"min_interval": 0},
+                max_attempts=10**6,
+            ),
+        ]
+    )  # fmt: skip
+    rig = make_rig(
+        safety={**SHIPPED_SAFETY, "park_before_close": True},
+        seq=SHIPPED_SEQ,
+        command_timeout=5.0,
+        telescopes=2,
+        plan=plan,
+    )
+    rig.dome._travel = TRAVEL
+    for tel in rig.tels:
+        tel._slew_time, tel._park_time = 30.0, 40.0
+    t2tel, t2cam = rig.tels[1], rig.cams[1]
+    restarts: list[float] = []
+
+    async def hook(h: dict, timeout: float) -> str:
+        restarts.append(time.monotonic())
+        t2tel._slew_time, t2tel._park_time = 30.0, 40.0  # PWI2 restarted: the mount obeys again
+        t2tel.AbortSlew()
+        t2tel._parked, t2tel._park_until = False, 0.0  # the restart dropped the unfinished park
+        return "ok"
+
+    t2 = rig.sequencer.units["t2"]
+    t2.recovery = RecoveryLadder.from_config(
+        "t2", {"telescope": {"steps": ["restart"], "restart": {"command": ["pwi", "restart"]}}},
+        hook=hook,
+    )  # fmt: skip
+    serve = asyncio.create_task(plan.serve())
+    await rig.start()
+    t0 = time.monotonic()
+    try:
+        await asyncio.sleep(2 * 3600.0)
+        assert rig.dome_open() and t2cam.exposures_started > 0
+        t2tel._slew_time = t2tel._park_time = 10.0**7  # the mount creeps: nothing finishes
+        t_fault, n2 = time.monotonic(), t2cam.exposures_started
+        await asyncio.sleep(t0 + 5 * 3600.0 - time.monotonic())
+    finally:
+        serve.cancel()
+    tl = rig.timeline
+    errors = [
+        e.detail["error"]
+        for e in tl.events("telescope_error", "seq")
+        if e.detail["telescope"] == "t2"
+    ]
+    assert errors and "t2.telescope.Slewing" in errors[0], errors
+    starts = [
+        e.detail["device"]
+        for e in tl.events("recovery_start", "seq")
+        if e.detail["telescope"] == "t2"
+    ]
+    assert starts and starts[0] == "telescope", starts
+    assert len(restarts) == 1 and restarts[0] > t_fault, restarts
+    assert not tl.events("escalation_start", "seq") and not tl.events("sitting_out", "seq")
+    assert not t2.gave_up and t2.sitting_out is None
+    assert t2cam.exposures_started > n2, (
+        f"T2: no exposure after its mount stopped slewing at {t_fault - t0:.0f} s"
+    )
+
+
 #: MINERVA's calibration plan (sites/calibration.example.json's shape):
 #: biases and darks on both telescopes and the spectrograph's own biases and
 #: darks, one job, led by t1.

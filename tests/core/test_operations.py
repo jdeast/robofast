@@ -187,9 +187,9 @@ async def test_a_lease_granted_to_a_withdrawn_remote_request_is_released(make_ri
     sup = rig.supervisor
     real = sup.request_open
 
-    async def slow(holder):
+    async def slow(holder, excused=None):
         await asyncio.sleep(0.2)  # the grant lands after the client gave up
-        return await real(holder)
+        return await real(holder, excused)
 
     sup.request_open = slow
     request = asyncio.ensure_future(rig.remote.request_open("seq"))

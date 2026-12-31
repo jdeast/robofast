@@ -54,7 +54,7 @@ is random per process start, so after a restart every old token is unknown
 (404) and its holder must stop.
 
 * ``GET /status`` -- the supervisor's state (read-only).
-* ``POST /leases`` ``{"holder", "wait", "request"}`` -- wait up to ``wait``
+* ``POST /leases`` ``{"holder", "wait", "request", "excused"}`` -- wait up to ``wait``
   seconds for a lease; answers ``{"granted": true, "lease": {...}}`` or
   ``{"granted": false}`` (ask again). Repeating a ``request`` id returns the
   lease already granted to it, so a lost answer does not strand a lease.
@@ -320,7 +320,15 @@ class SupervisorServer:
                 return {"granted": True, "lease": lease_state(lease, self._token(lease))}
         wait = min(float(args.get("wait", 0)), MAX_WAIT)
         try:
-            lease = await asyncio.wait_for(self.supervisor.request_open(holder), wait)
+            excused = args.get("excused") or {}
+            if not isinstance(excused, dict):
+                raise ValueError("excused must be an object (telescope -> why)")
+            lease = await asyncio.wait_for(
+                self.supervisor.request_open(
+                    holder, excused={str(k): str(v) for k, v in excused.items()}
+                ),
+                wait,
+            )
         except TimeoutError:
             return {"granted": False}
         self._leases[lease.id] = (lease, request)

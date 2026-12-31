@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 import httpx
@@ -78,10 +79,15 @@ class RemoteSupervisor:
         task.add_done_callback(self._tasks.discard)
         return task
 
-    async def request_open(self, holder: str) -> RemoteLease:
-        """Wait until the supervisor grants a lease (retrying through errors)."""
+    async def request_open(
+        self, holder: str, excused: Mapping[str, str] | None = None
+    ) -> RemoteLease:
+        """Wait until the supervisor grants a lease (retrying through errors).
+        ``excused``: telescopes out of the holder's night (name -> why)."""
         request = uuid.uuid4().hex
-        body = {"holder": holder, "wait": self.poll, "request": request}
+        body: dict[str, Any] = {"holder": holder, "wait": self.poll, "request": request}
+        if excused:
+            body["excused"] = dict(excused)
         while True:
             call = asyncio.ensure_future(self._call("POST", "/leases", self.poll, json=body))
             try:

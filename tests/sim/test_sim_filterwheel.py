@@ -26,7 +26,7 @@ class NoLeases:
     async def recover(self, lease_id, holder):
         return False
 
-    async def request_open(self, holder):
+    async def request_open(self, holder, excused=None):
         raise AssertionError("dark frames must not request a lease")
 
 

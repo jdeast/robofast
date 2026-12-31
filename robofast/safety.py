@@ -202,7 +202,12 @@ sequencer *quarantined* (its task ignored cancellation) is never recovered,
 only cleared. And no lease is granted until every configured telescope
 reports ``AtPark`` (an unreadable one counts as unparked, and alarms), so
 nothing reopens on a telescope that a crash or a failed cleanup left
-unparked.
+unparked. The one exception: an unreadable telescope the requesting
+sequencer has taken out of its night (sitting out or given up: its
+``excused`` list) does not hold the lease back, with a warning -- one dead
+control PC must not keep the other telescopes under the roof closed all
+night (JDE 2026-12-31, after n20261230). One that answers and reports
+unparked still blocks: it can be parked.
 """
 
 from __future__ import annotations
@@ -217,7 +222,7 @@ import os
 import re
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1154,12 +1159,25 @@ class SafetySupervisor:
         lease = self.outstanding()
         return None if lease is None else lease.state()
 
-    async def _telescopes_parked(self) -> bool:
+    async def _telescopes_parked(self, excused: Mapping[str, str] | None = None) -> bool:
         """True if every configured telescope reports AtPark (read-only, all
         read at once); otherwise alarm, naming the ones that are not, or
-        cannot be read."""
+        cannot be read.
+
+        ``excused`` (telescope name -> why) are the telescopes the requesting
+        sequencer has taken out of the night (sitting out, given up): one of
+        them that *cannot be read* does not hold the lease back (a warning
+        names it), so a dead control PC on one telescope does not keep the
+        others under the roof closed all night (MINERVA n20261230: T1's PC
+        down, T2 never observed). An excused telescope that answers and
+        reports *unparked* still blocks: the supervisor can park it."""
         if not self._tels:
             return True
+        excused = dict(excused or {})
+
+        def is_excused(tel: Grant) -> str | None:
+            name = tel.owner.name
+            return excused.get(name, excused.get(name.partition(".")[0]))
 
         async def parked(tel: Grant) -> bool | DeviceError:
             try:
@@ -1168,23 +1186,41 @@ class SafetySupervisor:
                 return exc
 
         states = await asyncio.gather(*(parked(t) for t in self._tels))
-        unparked = [t.owner.name for t, s in zip(self._tels, states, strict=True) if s is False]
+        pairs = list(zip(self._tels, states, strict=True))
+        unparked = [t.owner.name for t, s in pairs if s is False]
         unknown = [
             f"{t.owner.name} ({s})"
-            for t, s in zip(self._tels, states, strict=True)
-            if isinstance(s, DeviceError)
+            for t, s in pairs
+            if isinstance(s, DeviceError) and is_excused(t) is None
+        ]
+        waived = [
+            f"{t.owner.name} ({is_excused(t)})"
+            for t, s in pairs
+            if isinstance(s, DeviceError) and is_excused(t) is not None
         ]
         problems = ([f"not parked: {', '.join(unparked)}"] if unparked else []) + (
             [f"cannot confirm parked: {', '.join(unknown)}"] if unknown else []
         )
         if problems:
             self._alarm(f"telescope {'; '.join(problems)}; no lease is granted until all are")
+        elif waived:
+            self._alarm(
+                f"telescope cannot confirm parked but is out of the night: {', '.join(waived)};"
+                " not holding the lease back",
+                level="warning",
+            )
         return not problems
 
-    async def request_open(self, holder: str) -> OpenLease:
+    async def request_open(
+        self, holder: str, excused: Mapping[str, str] | None = None
+    ) -> OpenLease:
         """Wait until opening is allowed, no earlier lease is outstanding, and
-        every configured telescope is parked."""
-        while not (self._grantable() and await self._telescopes_parked() and self._grantable()):
+        every configured telescope is parked (an unreadable one the holder
+        has ``excused`` -- out of its night -- does not count:
+        :meth:`_telescopes_parked`)."""
+        while not (
+            self._grantable() and await self._telescopes_parked(excused) and self._grantable()
+        ):
             # The second check, after the awaited park check and with no await
             # between it and the grant: _ensure_closed commits to a close
             # (``_close_committed``) synchronously too, so a grant and a close

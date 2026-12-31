@@ -227,3 +227,48 @@ def test_the_night_state_keeps_who_sits_out(tmp_path):
         "telescope",
         True,
     )
+
+
+async def test_regression_20261230_a_dead_pc_on_one_telescope_does_not_close_the_other(make_rig):
+    """n20261230 (JDE 2026-12-31 "T2 shouldn't depend on t1"): T1's camera
+    hung, the ladder and the escalation agent's PC reboot failed, and
+    telcom1 never came back: T1's camera *and* mount unreadable. T1 sat out
+    (rightly), but the supervisor refused every lease because it could not
+    confirm T1 parked: Aqawan 1 stayed closed all night and T2 never
+    observed (265 ``lease_waiting``).
+
+    Here: two telescopes, the supervisor checking park before every lease.
+    T1's camera breaks and its PC dies (the mount fails too); T1 sits out.
+    The weather closes the roof and clears: the sequencer excuses T1 when
+    it asks for the lease, the roof reopens, and T2 observes again."""
+    rig = make_rig(
+        exptime=0.05,
+        count=10_000,
+        telescopes=2,
+        supervise_parking=True,
+        safety=dict(reopen_hold=0.1),
+        seq={"error_backoff": 0.1, "sit_out_min_gap": 0.5, "sit_out_recheck": 1.0},
+    )
+    cam = BreakableCamera()
+    unit = rig.sequencer.units["t1"]
+    unit.camera = DeviceOwner("t1.camera", lambda: cam, rig.timeline, default_timeout=0.5)
+    unit.recovery = RecoveryLadder.from_config(
+        "t1", {"camera": {"steps": ["reconnect"], "verify_timeout": 0.1}}, sleep=no_sleep
+    )
+    t2cam = rig.cams[1]
+    await rig.start()
+    await wait_until(lambda: cam.exposures_started >= 1, timeout=10)
+    cam.broken = True
+    rig.tels[0].fail("telcom1 down")  # the PC: the mount is unreadable too
+    await wait_until(lambda: unit.sitting_out is not None, timeout=20)
+    rig.weather.set_safe(False)
+    await wait_until(lambda: rig.dome_closed(), timeout=20)
+    n = t2cam.exposures_started
+    rig.weather.set_safe(True)
+    await wait_until(lambda: t2cam.exposures_started > n, timeout=20, what="T2 observing again")
+    assert rig.dome_open()
+    assert unit.sitting_out is not None
+    waived = [
+        e for e in rig.timeline.events("alarm") if "out of the night" in e.detail.get("msg", "")
+    ]
+    assert waived and "t1.telescope" in waived[-1].detail["msg"]

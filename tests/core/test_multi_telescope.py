@@ -356,3 +356,58 @@ async def test_roll_off_closes_anyway_when_one_telescope_hangs(make_rig):
     assert time.monotonic() - t0 < park_wait + 1.0
     assert rig.parked(1) and not rig.parked(0)
     assert any("t1.telescope not confirmed parked" in a for a in rig.supervisor.alarms)
+
+
+async def test_an_excused_unreadable_telescope_does_not_hold_the_lease(make_rig):
+    """n20261230 (JDE 2026-12-31 "T2 shouldn't depend on t1"): T1's control
+    PC went down (camera and mount unreadable), T1 sat out, and the
+    supervisor refused every lease all night ("cannot confirm parked:
+    t1.telescope"), so T2 never observed. A telescope the holder has taken
+    out of its night (``excused``) that cannot be read no longer blocks; a
+    warning names it."""
+    rig = make_rig(telescopes=2, supervise_parking=True, safety=dict(reopen_hold=0.1))
+    rig.tels[0].fail("mount PC down")
+    await rig.start(sequencer=False)
+    lease = await asyncio.wait_for(
+        rig.supervisor.request_open("x", excused={"t1": "sitting out: camera"}), 3
+    )
+    alarm = rig.supervisor.alarms[-1]
+    assert "out of the night: t1.telescope (sitting out: camera)" in alarm
+    assert "not holding the lease back" in alarm
+    warn = [
+        e for e in rig.timeline.events("alarm") if "out of the night" in e.detail.get("msg", "")
+    ]
+    assert warn and warn[-1].detail["level"] == "warning"
+    lease.release()
+
+
+async def test_an_excused_telescope_that_reports_unparked_still_blocks(make_rig):
+    """Only an *unreadable* excused telescope is waived: one that answers and
+    reports unparked can be parked, and still holds the lease back."""
+    rig = make_rig(telescopes=2, supervise_parking=True, safety=dict(reopen_hold=0.1))
+    rig.tels[0].Unpark()
+    await rig.start(sequencer=False)
+    req = asyncio.create_task(rig.supervisor.request_open("x", excused={"t1": "gave up"}))
+    await wait_until(lambda: rig.supervisor.alarms, 2, what="alarm")
+    await asyncio.sleep(0.5)
+    assert not req.done()
+    assert "not parked: t1.telescope" in rig.supervisor.alarms[-1]
+    rig.tels[0].Park()
+    lease = await asyncio.wait_for(req, 3)
+    lease.release()
+
+
+@pytest.mark.parametrize("lease_path", ["remote"])
+async def test_excused_travels_through_the_supervisor_service(make_rig):
+    """The remote lease client sends ``excused`` and the service hands it to
+    the supervisor (the sequencers run against the service on MINERVA)."""
+    rig = make_rig(telescopes=2, supervise_parking=True, safety=dict(reopen_hold=0.1))
+    rig.tels[0].fail("mount PC down")
+    await rig.start(sequencer=False)
+    req = asyncio.create_task(rig.remote.request_open("seq"))
+    await wait_until(lambda: rig.supervisor.alarms, 2, what="alarm")
+    await asyncio.sleep(0.5)
+    assert not req.done(), "unexcused: still refused"
+    req.cancel()
+    lease = await asyncio.wait_for(rig.remote.request_open("seq", excused={"t1": "gave up"}), 5)
+    lease.release()

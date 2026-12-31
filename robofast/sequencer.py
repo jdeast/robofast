@@ -546,7 +546,7 @@ import logging
 import math
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -764,10 +764,13 @@ class _LeaderDropped(Exception):
 class LeaseSource(Protocol):
     """Where open leases come from (a supervisor, local or remote)."""
 
-    async def request_open(self, holder: str) -> OpenLease:
+    async def request_open(
+        self, holder: str, excused: Mapping[str, str] | None = None
+    ) -> OpenLease:
         """Wait for a lease. Cancel-safe: a cancelled request leaves no lease
         outstanding (the sequencer withdraws one when its plan has no light
-        work left)."""
+        work left). ``excused``: telescopes out of the holder's night (name ->
+        why); one the supervisor cannot read does not hold the lease back."""
         ...
 
     async def lease_status(self) -> dict[str, Any] | None:
@@ -2330,7 +2333,9 @@ class Sequencer:
         (module doc, "The closed phase")."""
         started = time.monotonic()
         tried: set[str] = set()  # parked while waiting (once each per wait)
-        request = asyncio.ensure_future(self.supervisor.request_open(self.name))
+        request = asyncio.ensure_future(
+            self.supervisor.request_open(self.name, excused=self._excused())
+        )
         try:
             while True:
                 done, _ = await asyncio.wait({request}, timeout=self.config.lease_wait_recheck)
@@ -2350,6 +2355,18 @@ class Sequencer:
             raise
         await self._withdraw(request)
         return None
+
+    def _excused(self) -> dict[str, str]:
+        """Telescopes out of the night (sitting out or given up), name -> why:
+        the supervisor does not wait for one of them it cannot read before it
+        grants a lease (n20261230: T1's PC down kept T2 closed all night)."""
+        out: dict[str, str] = {}
+        for u in self.units.values():
+            if u.gave_up:
+                out[u.name] = "gave up"
+            elif u.sitting_out is not None:
+                out[u.name] = f"sitting out: {u.sitting_out}"
+        return out
 
     async def _withdraw(self, request: asyncio.Future[OpenLease]) -> None:
         """Cancel a lease request; a lease it was granted anyway is released."""
